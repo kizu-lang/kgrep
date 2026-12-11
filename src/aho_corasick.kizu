@@ -301,8 +301,8 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
     if options.multiline and out.px.active and ((!options.null_data and out.px.can_nl) or (options.null_data and (engine == 1 or out.px.can_nul))) { out.multiline = true; }
     out.repl_swap = options.null_data and !options.json and !out.multiline;
     if out.multiline and options.null_data and engine != 1 {
-        try px_nul_lines(var out.px);
         out.ml_lines = !out.px.eats_nul;
+        if out.ml_lines { try px_nul_lines(var out.px); }
     }
     if out.literal {
         for 0..out.literals.len() |i| {

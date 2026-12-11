@@ -455,6 +455,28 @@ for name, flags in [
 ]: case(name, *flags,
         native_rg=not (name.startswith("qa3-p0") or any(flag in {"-PU", "-P"} for flag in flags)))
 for name, flags in [
+    ("qa4-p0-nul-ml-caret-eats", ["-U", "--null-data", "-nob", r"^tail|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-start-eats", ["-U", "--null-data", "-nob", r"\Atail|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-caret-eats-count", ["-U", "--null-data", "-c", r"^tail|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-start-eats-term", ["-U", "--null-data", "-nob", r"\Atail|zz\x00", "qa4/term"]),
+    ("qa4-p0-nul-ml-dollar-eats", ["-U", "--null-data", "-nob", r"one$|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-end-eats", ["-U", "--null-data", "-nob", r"one\z|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-end-eats-tail", ["-U", "--null-data", "-nob", r"tail\z|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-end-eats-term", ["-U", "--null-data", "-nob", r"tail\z|zz\x00", "qa4/term"]),
+    ("qa4-p0-nul-ml-caret-eats-nl", ["-U", "--null-data", "-nob", r"^c|zz\x00", "qa4/nl"]),
+    ("qa4-p0-nul-ml-dollar-eats-nl", ["-U", "--null-data", "-nob", r"b$|zz\x00", "qa4/nl"]),
+    ("qa4-p0-nul-ml-multi-eats-nl", ["-U", "--null-data", "-nob", r"(?m)^c|zz\x00", "qa4/nl"]),
+    ("qa4-p0-nul-ml-nul-then-caret", ["-U", "--null-data", "-nob", r"one\x00^tail", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-nul-then-start", ["-U", "--null-data", "-nob", r"one\x00\Atail", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-caret-lines", ["-U", "--null-data", "-nob", r"^c", "qa4/nl"]),
+    ("qa4-p0-nul-ml-dollar-lines", ["-U", "--null-data", "-nob", r"b$", "qa4/nl"]),
+    ("qa4-p0-nul-ml-end-lines", ["-U", "--null-data", "-nob", r"tail\z", "qa4/term"]),
+    ("qa4-p0-nul-ml-pcre-caret-eats", ["-PU", "--null-data", "-nob", r"^tail|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-pcre-start-eats", ["-PU", "--null-data", "-nob", r"\Atail|two\x00", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-pcre-caret", ["-PU", "--null-data", "-nob", r"^tail", "qa4/mixed"]),
+    ("qa4-p0-nul-ml-pcre-end-eats", ["-PU", "--null-data", "-nob", r"one\z|two\x00", "qa4/mixed"]),
+]: case(name, *flags, native_rg=False)
+for name, flags in [
     ("qa-p1-hyperlink-file-encoded", ["-Hn", "--color=always", "--hyperlink-format", "file", "hit", "qa/strange #%.txt"]),
     ("qa-p1-hyperlink-path-encoded", ["--color", "always", "--hyperlink-format", "x://{path}", "-l", "hit", "qa/strange #%.txt", "qa/odd q?&=+,;@$!'()*[]~.txt"]),
 ]: case(name, *flags, posix_only=True)
@@ -661,6 +683,9 @@ def fixture(root):
         write(f"qa2/t5.{ext}", whole[:-5])
         write(f"qa2/flip.{ext}", whole[:-2] + bytes([whole[-2] ^ 0x80]) + whole[-1:])
         write(f"qa2/two.{ext}", whole + whole[:-5])
+    write("qa4/mixed", b"one\0tail")
+    write("qa4/term", b"one\0tail\0")
+    write("qa4/nl", b"a\nb\0c\nd\0e")
     write("qa3/records", b"one\nmiddle\0two\0tail\nend")
     write("qa3/short", b"c\0c\nc\0\0c")
     write("qa3/columns", b"abcdef\nxyz abcdef\n")
