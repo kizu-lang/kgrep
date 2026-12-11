@@ -239,7 +239,7 @@ test "Teddy 5-way and 8-way SIMD match every position and respect priority" {
     var opt5 = options_new(a); defer opt5.deinit(a);
     try add_patterns(a, var opt5, "PyObject|PyDict|PyList|PyTuple|PyLong", false);
     let m5 = try make_matcher(a, opt5); defer m5.deinit(a);
-    testing::expect(m5.teddy.active and (m5.teddy.kind == 1 or m5.teddy.kind == 2));
+    testing::expect(m5.teddy.active and m5.teddy.kind == 4);
     var vm = vm_new(a); defer vm.deinit(a);
     var data = [193]u8{};
     for 0..193 |i| { data[i] = 'x'; }
@@ -256,7 +256,7 @@ test "Teddy 5-way and 8-way SIMD match every position and respect priority" {
     var opt8 = options_new(a); defer opt8.deinit(a);
     try add_patterns(a, var opt8, "fn |struct |enum |let |pub |const |match |return ", false);
     let m8 = try make_matcher(a, opt8); defer m8.deinit(a);
-    testing::expect(m8.teddy.active and (m8.teddy.kind == 6 or m8.teddy.kind == 7));
+    testing::expect(m8.teddy.active and (m8.teddy.kind == 2 or m8.teddy.kind == 3));
     for 0..185 |pos| {
         let needle = "return ";
         for 0..7 |k| { data[pos + k] = needle[k]; }
@@ -295,7 +295,7 @@ test "Teddy nibble fallback and 1-byte mode match all byte ranges" {
     var opt1 = options_new(a); defer opt1.deinit(a);
     try add_patterns(a, var opt1, "a|b|c|d|e", false);
     let m1 = try make_matcher(a, opt1); defer m1.deinit(a);
-    testing::expect(m1.teddy.active and m1.teddy.kind == 8);
+    testing::expect(m1.teddy.active and m1.teddy.kind == 1);
     if try matcher_find(a, m1, var vm, "zzzzzzzzzzzzzzzzzzzzzzzzdzzz", 0) |span| { testing::expect(span.start == 24 and span.end == 25); }
     else { testing::fail("missing 1-byte Teddy match"); }
 }
@@ -381,4 +381,113 @@ test "DFA cache flushes cleanly on large input without permanent disable" {
         testing::expect((try regex_has(a, regex, var vm, var dfa, input)) == expected);
     }
     testing::expect(dfa.flushes > 0 and !dfa.disabled and dfa.states.len() <= 256);
+}
+
+test "u8x32 128B and 32B boundary edges across scan1 find_nl rfind1 count_newlines and packed_pair" {
+    var data = [321]u8{};
+    for 0..321 |pos| {
+        data[pos] = '\n';
+        {
+            let bytes = data.as_bytes();
+            testing::expect(scan1(bytes, 0, '\n') == pos);
+            testing::expect(find_nl(bytes, 0) == pos);
+            testing::expect(rfind1(bytes, 0, 321, '\n') == pos + 1);
+            testing::expect(count_newlines(bytes) == 1);
+        }
+        data[pos] = 0;
+    }
+    for 0..321 |i| { data[i] = '\n'; }
+    testing::expect(count_newlines(data.as_bytes()) == 321);
+    for 0..321 |i| { data[i] = 'z'; }
+    for 0..314 |pos| {
+        data[pos] = 'P'; data[pos + 1] = 'y';
+        {
+            let bytes = data.as_bytes();
+            testing::expect(packed_pair(bytes, 0, "Py", 0, 1) == pos);
+            testing::expect(packed_pair_fold(bytes, 0, "pY", 0, 1) == pos);
+        }
+        data[pos + 2] = 'X';
+        {
+            let bytes = data.as_bytes();
+            testing::expect(packed_pair(bytes, 0, "PyX", 0, 2) == pos);
+            testing::expect(packed_pair_fold(bytes, 0, "pYx", 0, 2) == pos);
+        }
+        data[pos + 3] = 'O'; data[pos + 4] = 'b'; data[pos + 5] = 'j'; data[pos + 6] = '!';
+        {
+            let bytes = data.as_bytes();
+            testing::expect(packed_pair(bytes, 0, "PyXObj!", 0, 6) == pos);
+            testing::expect(packed_pair_fold(bytes, 0, "pyxobj!", 0, 6) == pos);
+        }
+        for 0..7 |k| { data[pos + k] = 'z'; }
+    }
+}
+
+test "hardware 256-bit Teddy 2 3 5 8 16 way literal parity overlapping and folded" {
+    let a = mem::page_allocator();
+    var vm = vm_new(a); defer vm.deinit(a);
+    var data = [305]u8{};
+    for 0..305 |i| { data[i] = 'q'; }
+
+    var opt2f = options_new(a); defer opt2f.deinit(a);
+    opt2f.case_mode = 1;
+    try add_patterns(a, var opt2f, "Alpha|Bravo", false);
+    let m2f = try make_matcher(a, opt2f); defer m2f.deinit(a);
+    testing::expect(m2f.teddy.active);
+    for 0..295 |pos| {
+        let needle = "bRaVo";
+        for 0..5 |k| { data[pos + k] = needle[k]; }
+        {
+            let bytes = data.as_bytes();
+            if try matcher_find(a, m2f, var vm, bytes, 0) |span| { testing::expect(span.start == pos and span.end == pos + 5); }
+            else { testing::fail("missing 2-way folded Teddy match"); }
+        }
+        for 0..5 |k| { data[pos + k] = 'q'; }
+    }
+
+    var opt3 = options_new(a); defer opt3.deinit(a);
+    try add_patterns(a, var opt3, "fn |struct |enum ", false);
+    let m3 = try make_matcher(a, opt3); defer m3.deinit(a);
+    testing::expect(m3.teddy.active and m3.teddy.kind == 3);
+    for 0..295 |pos| {
+        let needle = "enum ";
+        for 0..5 |k| { data[pos + k] = needle[k]; }
+        {
+            let bytes = data.as_bytes();
+            if try matcher_find(a, m3, var vm, bytes, 0) |span| { testing::expect(span.start == pos and span.end == pos + 5); }
+            else { testing::fail("missing 3-way Teddy match"); }
+        }
+        for 0..5 |k| { data[pos + k] = 'q'; }
+    }
+
+    var opt3_ov = options_new(a); defer opt3_ov.deinit(a);
+    try add_patterns(a, var opt3_ov, "foo|foobar|foobaz", false);
+    let m3_ov = try make_matcher(a, opt3_ov); defer m3_ov.deinit(a);
+    testing::expect(m3_ov.teddy.active and m3_ov.teddy.kind == 5);
+    if try matcher_find(a, m3_ov, var vm, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxfoobar", 0) |span| {
+        testing::expect(span.start == 32 and span.end == 35);
+    } else { testing::fail("missing overlapping shared-prefix Teddy match"); }
+
+    var opt16 = options_new(a); defer opt16.deinit(a);
+    try add_patterns(a, var opt16, "k00|k01|k02|k03|k04|k05|k06|k07|k08|k09|k10|k11|k12|k13|k14|k15", false);
+    let m16 = try make_matcher(a, opt16); defer m16.deinit(a);
+    testing::expect(m16.teddy.active);
+    for 0..295 |pos| {
+        let needle = "k15";
+        for 0..3 |k| { data[pos + k] = needle[k]; }
+        {
+            let bytes = data.as_bytes();
+            if try matcher_find(a, m16, var vm, bytes, 0) |span| { testing::expect(span.start == pos and span.end == pos + 3); }
+            else { testing::fail("missing 16-way Teddy match"); }
+        }
+        for 0..3 |k| { data[pos + k] = 'q'; }
+    }
+
+    var opt16f = options_new(a); defer opt16f.deinit(a);
+    opt16f.case_mode = 1;
+    try add_patterns(a, var opt16f, "alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu_x|nu_x|xi_x|omicron|pi_x", false);
+    let m16f = try make_matcher(a, opt16f); defer m16f.deinit(a);
+    testing::expect(m16f.teddy.active);
+    if try matcher_find(a, m16f, var vm, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz OmIcRoN zzz", 0) |span| {
+        testing::expect(span.start == 41 and span.end == 48);
+    } else { testing::fail("missing 16-way folded Teddy match"); }
 }

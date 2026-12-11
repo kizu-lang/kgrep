@@ -386,6 +386,60 @@ def main():
                 ok = code == 0 and sorted(output.splitlines()) == sorted(ref.splitlines())
                 reports.append(dict(name=f"parallel-hidden-neg-{jobs}", passed=ok))
                 if not ok: failures.append(f"parallel-hidden-neg-{jobs}"); print("FAIL hidden-neg", jobs, error[:300])
+            for suite_name, golden_key, suite_dir in [
+                ("nested", "nested-repo", "nested"),
+                ("many-rules", "ignore-225-rules", "many-rules"),
+                ("ignored", "ignore-default", "ignored"),
+            ]:
+                ref = platform_expected(base64.b64decode(goldens[golden_key]["stdout"]), ["--files", suite_dir], root)
+                for jobs in (1, 4, 8):
+                    code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "--files", suite_dir], root)
+                    ok = code == 0 and sorted(output.splitlines()) == sorted(ref.splitlines())
+                    reports.append(dict(name=f"parallel-{suite_name}-{jobs}", passed=ok))
+                    if not ok: failures.append(f"parallel-{suite_name}-{jobs}"); print("FAIL parallel", suite_name, jobs, error[:300])
+            bigfile = root / "parallel_readat.txt"
+            unit = (
+                "filler line 0123456789 abcdefghijklmnopqrstuvwxyz\n"
+                "fn alpha_beta(x: i64) -> i64 { return x; }\n"
+                "PyObject *o = PyDict_New(); PyList_New(0); PyTuple_Pack(1, o); PyLong_FromLong(1);\n"
+                "struct Node { next: i64 } enum Kind { A, B } foo foobar oo\n"
+                "k00 k07 k08 k15 OmIcRoN pyobject\n"
+            )
+            bigfile.write_bytes((unit * 10500 + "final line without newline fn tail_edge(z)").encode())
+            assert bigfile.stat().st_size >= 2 * 1024 * 1024
+            pf_cases = [
+                ("normal", ["fn "]),
+                ("line-num", ["-n", "fn "]),
+                ("offset-col", ["-n", "-b", "--column", "fn "]),
+                ("col-no-linenum", ["--column", "-N", "fn "]),
+                ("count", ["-c", "fn "]),
+                ("count-matches", ["--count-matches", "PyObject|PyDict|PyList|PyTuple|PyLong"]),
+                ("list-hit", ["-l", "PyTuple"]),
+                ("list-miss", ["-l", "ABSENT_NEEDLE_999"]),
+                ("without-hit", ["--files-without-match", "PyTuple"]),
+                ("without-miss", ["--files-without-match", "ABSENT_NEEDLE_999"]),
+                ("quiet-hit", ["-q", "PyTuple"]),
+                ("quiet-miss", ["-q", "ABSENT_NEEDLE_999"]),
+                ("multi3", ["-n", "fn |struct |enum "]),
+                ("multi5", ["-n", "PyObject|PyDict|PyList|PyTuple|PyLong"]),
+                ("multi5-fold", ["-in", "pyobject|pydict|pylist|pytuple|pylong"]),
+                ("multi16", ["-n", "k00|k01|k02|k03|k04|k05|k06|k07|k08|k09|k10|k11|k12|k13|k14|k15"]),
+                ("overlap-only", ["-o", "foo|foobar|oo"]),
+                ("regex", ["-n", r"fn [a-z_]+\("]),
+                ("invert-count", ["-v", "-c", "filler"]),
+            ]
+            for pf_name, pf_flags in pf_cases:
+                c1, o1, e1 = run(binary, ["-j", "1", *pf_flags, "parallel_readat.txt"], root)
+                for jobs in (4, 8):
+                    cj, oj, ej = run(binary, ["-j", str(jobs), *pf_flags, "parallel_readat.txt"], root)
+                    ok = cj == c1 and oj == o1
+                    if rg and jobs == 8:
+                        cr, or_, _ = run(rg, [*pf_flags, "parallel_readat.txt"], root)
+                        ok = ok and cj == cr and oj == or_
+                    reports.append(dict(name=f"readat-{pf_name}-j{jobs}", passed=ok))
+                    if not ok:
+                        failures.append(f"readat-{pf_name}-j{jobs}")
+                        print("FAIL readat", pf_name, jobs, "rc:", c1, cj, "lens:", len(o1), len(oj), ej[:300])
     if args.record_goldens:
         golden_path.write_text(json.dumps(goldens, indent=2) + "\n")
         print(f"Recorded {len(goldens)} independent goldens from {subprocess.check_output([rg, '--version']).decode().splitlines()[0]}")

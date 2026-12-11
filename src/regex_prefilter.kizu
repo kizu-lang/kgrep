@@ -138,7 +138,7 @@ fn extract_literals(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, 
                         for 0..alts.len() |i| {
                             if alts.at(i) |item| { try add_text(a, var regex.prefix_alts, item.as_bytes()); }
                         }
-                        if alts.len() <= 4 {
+                        if alts.len() == 2 and !alt_fold {
                             regex.prefix_multi = build_multi_pair_strings(regex.prefix_alts, alt_fold);
                         } else {
                             regex.prefix_teddy = build_teddy_strings(a, regex.prefix_alts, alt_fold);

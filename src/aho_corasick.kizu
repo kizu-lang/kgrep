@@ -103,7 +103,7 @@ fn ac_build(a: Allocator, var aho: Aho, literals: array::Array<Literal>, fold: b
 }
 fn build_multi_pair_literals(literals: array::Array<Literal>, fold: bool) -> MultiPair {
     let count = literals.len();
-    if count < 2 or count > 4 { return multi_pair_empty(); }
+    if count != 2 or fold { return multi_pair_empty(); }
     var min_len: i64 = 9223372036854775807;
     for 0..count |i| {
         if literals.at(i) |lit| {
@@ -112,7 +112,7 @@ fn build_multi_pair_literals(literals: array::Array<Literal>, fold: bool) -> Mul
         }
     }
     if min_len <= 0 { return multi_pair_empty(); }
-    var mp = MultiPair { count: count, d0: 0, d1: 0, d2: -1, min_len: min_len, f: [4]u8{}, g: [4]u8{}, h: [4]u8{}, fold: fold };
+    var mp = MultiPair { count: count, d0: 0, d1: 0, d2: -1, min_len: min_len, f: [4]u8{}, g: [4]u8{}, h: [4]u8{}, fold: false };
     if min_len >= 2 {
         let window = minimum(min_len, 8);
         var best_score: i64 = 9223372036854775807;
@@ -132,31 +132,17 @@ fn build_multi_pair_literals(literals: array::Array<Literal>, fold: bool) -> Mul
         }
         mp.d0 = best_d0;
         mp.d1 = best_d1;
-        if min_len >= 3 {
-            best_score = 9223372036854775807;
-            for 0..window |i| {
-                if i != best_d0 and i != best_d1 {
-                    var score: i64 = 0;
-                    for 0..count |k| {
-                        if literals.at(k) |lit| { let b = lit.text.as_bytes(); score = score + byte_frequency(b[i]); }
-                    }
-                    if score < best_score { best_score = score; mp.d2 = i; }
-                }
-            }
-        }
     }
     for 0..count |k| {
         if literals.at(k) |lit| {
             let b = lit.text.as_bytes();
             mp.f[k] = b[mp.d0];
             mp.g[k] = b[mp.d1];
-            if mp.d2 >= 0 { mp.h[k] = b[mp.d2]; }
         }
     }
     for count..4 |k| {
         mp.f[k] = mp.f[0];
         mp.g[k] = mp.g[0];
-        mp.h[k] = mp.h[0];
     }
     return mp;
 }
@@ -187,12 +173,12 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
                 if scan1(bytes, 0, '\n') < mem::len(bytes) { out.has_newline = true; }
             }
         }
-        if out.literals.len() >= 5 and out.literals.len() <= 64 {
+        if (out.literals.len() >= 3 and out.literals.len() <= 64) or (out.literals.len() == 2 and out.fold) {
             out.teddy = build_teddy_literals(a, out.literals, out.fold);
-            if !out.teddy.active { try ac_build(a, var out.aho, out.literals, out.fold); }
+            if !out.teddy.active and out.literals.len() > 4 { try ac_build(a, var out.aho, out.literals, out.fold); }
         } else if out.literals.len() > 64 {
             try ac_build(a, var out.aho, out.literals, out.fold);
-        } else if out.literals.len() >= 2 {
+        } else if out.literals.len() == 2 {
             out.multi = build_multi_pair_literals(out.literals, out.fold);
         }
     }
@@ -323,6 +309,44 @@ fn teddy_literal_find_inner(matcher: Matcher, t: Teddy, bytes: []u8, from: i64) 
 fn teddy_literal_find(matcher: Matcher, bytes: []u8, from: i64) -> ?Span {
     return teddy_literal_find_inner(matcher, matcher.teddy, bytes, from);
 }
+fn single_literal_find(matcher: Matcher, literal: Literal, bytes: []u8, from: i64) -> ?Span {
+    let length = mem::len(bytes);
+    let needle = literal.text.as_bytes();
+    let nlen = mem::len(needle);
+    if nlen == 0 {
+        var at = from;
+        while at <= length {
+            let span = Span { start: at, end: at };
+            if allowed_span(matcher, bytes, span) { return span; }
+            at = at + 1;
+        }
+        return null;
+    }
+    var at = from;
+    if nlen >= 2 {
+        while at <= length - nlen {
+            let hit = if matcher.fold { packed_pair_fold(bytes, at, needle, literal.first, literal.second) } else { packed_pair(bytes, at, needle, literal.first, literal.second) };
+            if hit >= length { return null; }
+            let span = Span { start: hit, end: hit + nlen };
+            if !matcher.words and !matcher.whole { return span; }
+            if allowed_span(matcher, bytes, span) { return span; }
+            at = hit + 1;
+        }
+        return null;
+    }
+    let b0 = needle[0];
+    let lo0 = lower(b0);
+    let hi0 = upper(b0);
+    while at < length {
+        let hit = if matcher.fold and lo0 != hi0 { scan2(bytes, at, lo0, hi0) } else { scan1(bytes, at, b0) };
+        if hit >= length { return null; }
+        let span = Span { start: hit, end: hit + 1 };
+        if !matcher.words and !matcher.whole { return span; }
+        if allowed_span(matcher, bytes, span) { return span; }
+        at = hit + 1;
+    }
+    return null;
+}
 fn matcher_find(a: Allocator, matcher: Matcher, var vm: Vm, bytes: []u8, from: i64) -> Failure!?Span {
     if from > mem::len(bytes) { return null; }
     if !matcher.literal { return regex_find(a, matcher.regex, var vm, bytes, from); }
@@ -330,6 +354,10 @@ fn matcher_find(a: Allocator, matcher: Matcher, var vm: Vm, bytes: []u8, from: i
     if matcher.literals.len() > 4 { return ac_find(matcher, bytes, from); }
     if matcher.literals.len() == 0 { return null; }
     if matcher.multi.count >= 2 { return small_literal_find(matcher, bytes, from); }
+    if matcher.literals.len() == 1 {
+        if matcher.literals.at(0) |literal| { return single_literal_find(matcher, literal, bytes, from); }
+        return null;
+    }
     var at = from;
     while at <= mem::len(bytes) {
         var candidate = mem::len(bytes) + 1;

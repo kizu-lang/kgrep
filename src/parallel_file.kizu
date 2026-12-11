@@ -1,0 +1,699 @@
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::thread;
+
+struct PfLineRec {
+    local_line: i64,
+    start: i64,
+    end: i64,
+}
+
+struct PfSlot {
+    done: bool,
+    newlines: i64,
+    selected: i64,
+    matches: i64,
+    output: string::String,
+    records: array::Array<PfLineRec>,
+}
+
+struct PfWindow {
+    win_start: i64,
+    win_end: i64,
+    slots: array::Array<PfSlot>,
+}
+
+resource struct PfCtx {
+    file: fs::File,
+    options: Options,
+    matcher: Matcher,
+    display: string::String,
+    file_size: i64,
+    workers: i64,
+    show_filename: bool,
+    need_line_num: bool,
+    need_spans: bool,
+    window: sync::Mutex<PfWindow>,
+    stop: sync::AtomicBool,
+    matched: sync::AtomicBool,
+    errors: sync::AtomicBool,
+}
+
+pub fn (move self: PfSlot) deinit(a: Allocator) -> void {
+    self.output.deinit(a);
+    self.records.deinit(a);
+    return;
+}
+
+pub fn (move self: PfWindow) deinit(a: Allocator) -> void {
+    self.slots.deinit(a);
+    return;
+}
+
+pub fn (move self: PfCtx) deinit(a: Allocator) -> void {
+    let qalloc = mem::page_allocator();
+    self.file.deinit();
+    self.options.deinit(a);
+    self.matcher.deinit(a);
+    self.display.deinit(a);
+    let win = self.window.into_inner();
+    win.deinit(qalloc);
+    return;
+}
+
+fn pf_slot_new(a: Allocator) -> PfSlot {
+    return PfSlot {
+        done: false,
+        newlines: 0,
+        selected: 0,
+        matches: 0,
+        output: string::new_alloc(a),
+        records: array::new_alloc<PfLineRec>(a),
+    };
+}
+
+fn fill_zero_bytes(a: Allocator, var buf: array::Array<u8>, count: i64) -> mem::Error!void {
+    try buf.reserve_alloc(a, count);
+    var zeros = [4096]u8{};
+    let zview = zeros.as_bytes();
+    var rem = count;
+    while rem >= 4096 {
+        try buf.push_bytes_alloc(a, zview);
+        rem = rem - 4096;
+    }
+    if rem > 0 {
+        try buf.push_bytes_alloc(a, zview[0..rem]);
+    }
+    return;
+}
+
+fn pf_find_line_boundary(handle: Io, ctx: PfCtx, raw_pos: i64, limit: i64) -> Failure!i64 {
+    if raw_pos <= 0 { return 0; }
+    if raw_pos >= limit { return limit; }
+    var probe = [4096]u8{};
+    var pos = raw_pos;
+    while pos < limit {
+        let want = minimum(4096, limit - pos);
+        var got: i64 = 0;
+        {
+            let writable = probe.as_mut_bytes();
+            got = try ctx.file.read_at(handle, cast<u64>(pos), var writable[0..want]);
+        }
+        if got <= 0 { return limit; }
+        let view = probe.as_bytes();
+        for 0..got |k| {
+            if view[k] == '\n' { return pos + k + 1; }
+        }
+        pos = pos + got;
+    }
+    return limit;
+}
+
+fn pf_collect_matches(a: Allocator, ctx: PfCtx, var vm: Vm, var dfa: DfaCache, var spans: array::Array<Span>, bytes: []u8) -> Failure!bool {
+    spans.clear(a);
+    let all = ctx.options.only or ctx.options.vimgrep or ctx.options.mode == Mode::CountMatches or ctx.options.color == 1;
+    let need_spans = all or ctx.options.column;
+    if !ctx.matcher.literal and (ctx.options.invert or !need_spans or ctx.options.mode == Mode::Count or ctx.options.mode == Mode::FilesWith or ctx.options.mode == Mode::FilesWithout or ctx.options.mode == Mode::Quiet) {
+        if try regex_has(a, ctx.matcher.regex, var vm, var dfa, bytes) {
+            try spans.push_alloc(a, Span { start: 0, end: 0 });
+            return true;
+        }
+        return false;
+    }
+    var at: i64 = 0;
+    var last_end: i64 = -1;
+    while at <= mem::len(bytes) {
+        if try matcher_find(a, ctx.matcher, var vm, bytes, at) |span| {
+            if span.start != span.end or span.start != last_end { try spans.push_alloc(a, span); }
+            if !all { return true; }
+            last_end = span.end;
+            at = span.end; if span.end == span.start { at = at + 1; }
+        } else { break; }
+    }
+    return spans.len() > 0;
+}
+
+fn pf_append_after_linenum_prefix(a: Allocator, var out: string::String, options: Options, column: i64, offset: i64) -> Failure!void {
+    if options.column { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, ':'); }
+    if options.byte_offset { try colored_number(a, var out, offset, options.color == 1, false); try out.append_byte_alloc(a, ':'); }
+    return;
+}
+
+fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset: i64, raw: []u8, spans: array::Array<Span>, var out: string::String, var recs: array::Array<PfLineRec>) -> Failure!void {
+    let path = ctx.display.as_bytes();
+    var length = mem::len(raw);
+    if length > 0 and raw[length - 1] == '\n' { length = length - 1; }
+    if direct {
+        let line_num = local_line + 1;
+        if ctx.options.only {
+            for 0..spans.len() |i| {
+                let span = spans.get_or_panic(i);
+                try format_prefix(a, var out, ctx.options, ctx.show_filename, path, line_num, span.start + 1, offset + span.start, true);
+                if ctx.options.color == 1 { try out.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                try out.append_bytes_alloc(a, raw[span.start..span.end]);
+                if ctx.options.color == 1 { try out.append_bytes_alloc(a, "\x1b[0m"); }
+                try out.append_byte_alloc(a, '\n');
+            }
+        } else if ctx.options.vimgrep {
+            for 0..spans.len() |i| {
+                let span = spans.get_or_panic(i);
+                try format_prefix(a, var out, ctx.options, true, path, line_num, span.start + 1, offset, true);
+                try out.append_bytes_alloc(a, raw[0..length]);
+                try out.append_byte_alloc(a, '\n');
+            }
+        } else {
+            var column: i64 = 1;
+            if spans.len() > 0 { column = spans.get_or_panic(0).start + 1; }
+            try format_prefix(a, var out, ctx.options, ctx.show_filename, path, line_num, column, offset, true);
+            if ctx.options.color == 1 {
+                var at: i64 = 0;
+                for 0..spans.len() |i| {
+                    let span = spans.get_or_panic(i);
+                    try out.append_bytes_alloc(a, raw[at..span.start]);
+                    try out.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
+                    try out.append_bytes_alloc(a, raw[span.start..span.end]);
+                    try out.append_bytes_alloc(a, "\x1b[0m");
+                    at = span.end;
+                }
+                try out.append_bytes_alloc(a, raw[at..length]);
+            } else {
+                try out.append_bytes_alloc(a, raw[0..length]);
+            }
+            try out.append_byte_alloc(a, '\n');
+        }
+        return;
+    }
+    if ctx.options.only {
+        for 0..spans.len() |i| {
+            let span = spans.get_or_panic(i);
+            let rec_start = out.len();
+            try pf_append_after_linenum_prefix(a, var out, ctx.options, span.start + 1, offset + span.start);
+            if ctx.options.color == 1 { try out.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+            try out.append_bytes_alloc(a, raw[span.start..span.end]);
+            if ctx.options.color == 1 { try out.append_bytes_alloc(a, "\x1b[0m"); }
+            try out.append_byte_alloc(a, '\n');
+            try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
+        }
+    } else if ctx.options.vimgrep {
+        for 0..spans.len() |i| {
+            let span = spans.get_or_panic(i);
+            let rec_start = out.len();
+            try pf_append_after_linenum_prefix(a, var out, ctx.options, span.start + 1, offset);
+            try out.append_bytes_alloc(a, raw[0..length]);
+            try out.append_byte_alloc(a, '\n');
+            try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
+        }
+    } else {
+        var column: i64 = 1;
+        if spans.len() > 0 { column = spans.get_or_panic(0).start + 1; }
+        let rec_start = out.len();
+        try pf_append_after_linenum_prefix(a, var out, ctx.options, column, offset);
+        if ctx.options.color == 1 {
+            var at: i64 = 0;
+            for 0..spans.len() |i| {
+                let span = spans.get_or_panic(i);
+                try out.append_bytes_alloc(a, raw[at..span.start]);
+                try out.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
+                try out.append_bytes_alloc(a, raw[span.start..span.end]);
+                try out.append_bytes_alloc(a, "\x1b[0m");
+                at = span.end;
+            }
+            try out.append_bytes_alloc(a, raw[at..length]);
+        } else {
+            try out.append_bytes_alloc(a, raw[0..length]);
+        }
+        try out.append_byte_alloc(a, '\n');
+        try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
+    }
+    return;
+}
+
+fn pf_emit_fast_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset: i64, bytes: []u8, start: i64, newline: i64, var out: string::String, var recs: array::Array<PfLineRec>) -> Failure!void {
+    if direct {
+        if !ctx.show_filename and ctx.options.color == 0 and !ctx.options.column and !ctx.options.byte_offset {
+            if ctx.options.line_number {
+                try append_number(a, var out, local_line + 1);
+                try out.append_byte_alloc(a, ':');
+            }
+        } else {
+            try format_prefix(a, var out, ctx.options, ctx.show_filename, ctx.display.as_bytes(), local_line + 1, 1, offset, true);
+        }
+        try out.append_bytes_alloc(a, bytes[start..newline]);
+        try out.append_byte_alloc(a, '\n');
+        return;
+    }
+    let rec_start = out.len();
+    if ctx.options.byte_offset {
+        try colored_number(a, var out, offset, ctx.options.color == 1, false);
+        try out.append_byte_alloc(a, ':');
+    }
+    try out.append_bytes_alloc(a, bytes[start..newline]);
+    try out.append_byte_alloc(a, '\n');
+    try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
+    return;
+}
+
+fn pf_scan_buf(a: Allocator, ctx: PfCtx, direct: bool, var vm: Vm, var dfa: DfaCache, var spans: array::Array<Span>, bytes: []u8, from: i64, base: i64, eof: bool, var local_line: i64, var selected: i64, var matches: i64, var stopped: bool, var out: string::String, var recs: array::Array<PfLineRec>) -> Failure!i64 {
+    var at = from;
+    let length = mem::len(bytes);
+    let need_line_num = ctx.need_line_num;
+    let need_spans = ctx.need_spans;
+    let mode = ctx.options.mode;
+    let early_mode = mode == Mode::FilesWith or mode == Mode::Quiet or mode == Mode::FilesWithout;
+    let simple_lit = ctx.matcher.literal and !ctx.matcher.has_newline and !ctx.options.invert and !ctx.options.whole;
+    let simple_re = !ctx.matcher.literal and ctx.matcher.regex.chunk_prefilter > 0 and !ctx.options.invert;
+    if simple_lit {
+        while at < length {
+            if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
+            if try matcher_find(a, ctx.matcher, var vm, bytes, at) |span| {
+                if (eof or !ctx.matcher.words or span.end < length) and early_mode {
+                    selected = 1; matches = 1; stopped = true;
+                    if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                    ctx.stop.store(true, sync::Ordering::Release);
+                    return at;
+                }
+                let newline = find_nl(bytes, span.end);
+                if newline == length and !eof {
+                    let start = rfind1(bytes, at, span.start, '\n');
+                    if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+                    return start;
+                }
+                if early_mode {
+                    selected = 1; matches = 1; stopped = true;
+                    if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                    ctx.stop.store(true, sync::Ordering::Release);
+                    return at;
+                }
+                let end = minimum(newline + 1, length);
+                if mode == Mode::Count {
+                    selected = selected + 1;
+                    matches = matches + 1;
+                    at = end;
+                    continue;
+                }
+                let start = rfind1(bytes, at, span.start, '\n');
+                if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+                if mode == Mode::Lines and !need_spans {
+                    try pf_emit_fast_line(a, ctx, direct, local_line, base + start, bytes, start, newline, var out, var recs);
+                    selected = selected + 1;
+                    matches = matches + 1;
+                } else {
+                    let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var spans, bytes[start..newline]);
+                    if matched {
+                        selected = selected + 1;
+                        matches = matches + spans.len();
+                        if mode == Mode::Lines {
+                            try pf_emit_line(a, ctx, direct, local_line, base + start, bytes[start..end], spans, var out, var recs);
+                        }
+                    }
+                }
+                at = end;
+                if need_line_num { local_line = local_line + 1; }
+            } else {
+                var stop = length;
+                if !eof { stop = rfind1(bytes, at, length, '\n'); }
+                if need_line_num and stop > at { local_line = local_line + count_newlines(bytes[at..stop]); }
+                return stop;
+            }
+        }
+        return at;
+    }
+    if simple_re {
+        let prefix_jump = ctx.matcher.regex.chunk_prefilter <= 2;
+        while at < length {
+            if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
+            let hit = regex_chunk_hit(ctx.matcher.regex, bytes, at);
+            if hit >= length {
+                var stop = length;
+                if !eof { stop = rfind1(bytes, at, length, '\n'); }
+                if need_line_num and stop > at { local_line = local_line + count_newlines(bytes[at..stop]); }
+                return stop;
+            }
+            let start = rfind1(bytes, at, hit, '\n');
+            let newline = find_nl(bytes, hit);
+            if newline == length and !eof {
+                if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+                return start;
+            }
+            if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+            let end = minimum(newline + 1, length);
+            if !need_spans {
+                var start_at: i64 = 0;
+                if prefix_jump { start_at = hit - start; }
+                if try regex_has_from(a, ctx.matcher.regex, var vm, var dfa, bytes[start..newline], start_at, true) {
+                    if early_mode {
+                        selected = 1; matches = 1; stopped = true;
+                        if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                        ctx.stop.store(true, sync::Ordering::Release);
+                        return start;
+                    }
+                    selected = selected + 1;
+                    matches = matches + 1;
+                    if mode == Mode::Lines {
+                        try pf_emit_fast_line(a, ctx, direct, local_line, base + start, bytes, start, newline, var out, var recs);
+                    }
+                }
+            } else {
+                let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var spans, bytes[start..newline]);
+                if matched {
+                    if early_mode {
+                        selected = 1; matches = 1; stopped = true;
+                        if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                        ctx.stop.store(true, sync::Ordering::Release);
+                        return start;
+                    }
+                    selected = selected + 1;
+                    matches = matches + spans.len();
+                    if mode == Mode::Lines {
+                        try pf_emit_line(a, ctx, direct, local_line, base + start, bytes[start..end], spans, var out, var recs);
+                    }
+                }
+            }
+            at = end;
+            if need_line_num { local_line = local_line + 1; }
+        }
+        return at;
+    }
+    while at < length {
+        if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
+        let newline = find_nl(bytes, at);
+        if newline == length and !eof { return at; }
+        let end = minimum(newline + 1, length);
+        let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var spans, bytes[at..newline]);
+        if matched != ctx.options.invert {
+            if early_mode {
+                selected = 1; matches = 1; stopped = true;
+                if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                ctx.stop.store(true, sync::Ordering::Release);
+                return at;
+            }
+            selected = selected + 1;
+            if !ctx.options.invert { matches = matches + spans.len(); }
+            else { matches = matches + 1; spans.clear(a); }
+            if mode == Mode::Lines {
+                try pf_emit_line(a, ctx, direct, local_line, base + at, bytes[at..end], spans, var out, var recs);
+            }
+        }
+        at = end;
+        if need_line_num { local_line = local_line + 1; }
+    }
+    return at;
+}
+
+fn pf_window_bounds(w: PfWindow) -> Span {
+    return Span { start: w.win_start, end: w.win_end };
+}
+
+fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void {
+    let qalloc = mem::page_allocator();
+    var win_start: i64 = 0;
+    var win_end: i64 = 0;
+    {
+        var guard = ctx.window.lock(); defer guard.unlock();
+        let bounds = pf_window_bounds(guard.borrow());
+        win_start = bounds.start;
+        win_end = bounds.end;
+    }
+    let win_len = win_end - win_start;
+    let raw_start = win_start + (win_len * id) / ctx.workers;
+    let raw_end = win_start + (win_len * (id + 1)) / ctx.workers;
+    var chunk_start = win_start;
+    if id != 0 { chunk_start = try pf_find_line_boundary(handle, ctx, raw_start, win_end); }
+    var chunk_end = win_end;
+    if id + 1 != ctx.workers { chunk_end = try pf_find_line_boundary(handle, ctx, raw_end, win_end); }
+    var out = string::new_alloc(qalloc); errdefer out.deinit(qalloc);
+    var recs = array::new_alloc<PfLineRec>(qalloc); errdefer recs.deinit(qalloc);
+    var local_line: i64 = 0;
+    var selected: i64 = 0;
+    var matches: i64 = 0;
+    var stopped = false;
+    if chunk_start < chunk_end {
+        let direct = !ctx.need_line_num or (id == 0 and win_start == 0);
+        var buf = array::new_alloc<u8>(a); defer buf.deinit(a);
+        try fill_zero_bytes(a, var buf, 266240);
+        var vm = vm_new(a); defer vm.deinit(a);
+        var dfa = dfa_new(a); defer dfa.deinit(a);
+        var spans = array::new_alloc<Span>(a); defer spans.deinit(a);
+        var pos = chunk_start;
+        var used: i64 = 0;
+        var processed: i64 = 0;
+        var base = chunk_start;
+        while !stopped and !ctx.stop.load(sync::Ordering::Relaxed) {
+            if used == buf.len() {
+                if used >= 268435456 { return AppError::InputLimit; }
+                let add = buf.len();
+                try fill_zero_bytes(a, var buf, add);
+            }
+            var got: i64 = 0;
+            let rem = chunk_end - pos;
+            if rem > 0 {
+                let writable = buf.as_mut_bytes();
+                var want = mem::len(writable) - used;
+                if want >= 4096 { want = want - (want % 4096); }
+                if want > rem { want = rem; }
+                got = try ctx.file.read_at(handle, cast<u64>(pos), var writable[used..used + want]);
+                pos = pos + got;
+                used = used + got;
+            }
+            let eof = pos >= chunk_end or got == 0;
+            if used > processed {
+                let storage = buf.as_bytes();
+                let view = storage[0..used];
+                processed = try pf_scan_buf(qalloc, ctx, direct, var vm, var dfa, var spans, view, processed, base, eof, var local_line, var selected, var matches, var stopped, var out, var recs);
+            }
+            if eof or stopped { break; }
+            if processed > 0 {
+                let writable = buf.as_mut_bytes();
+                for processed..used |i| { writable[i - processed] = writable[i]; }
+                used = used - processed;
+                base = base + processed;
+                processed = 0;
+            }
+        }
+    }
+    var guard = ctx.window.lock(); defer guard.unlock();
+    let w = guard.borrow_mut();
+    let old = w.slots.replace(id, PfSlot {
+        done: true,
+        newlines: local_line,
+        selected: selected,
+        matches: matches,
+        output: move out,
+        records: move recs,
+    });
+    old.deinit(qalloc);
+    return;
+}
+
+fn pf_report_error(handle: Io, ctx: PfCtx, failure: Failure) -> void {
+    ctx.errors.store(true, sync::Ordering::Release);
+    ctx.stop.store(true, sync::Ordering::Release);
+    io::write_stderr(handle, "kgrep: ") catch return;
+    let path = ctx.display.as_bytes();
+    if mem::len(path) > 0 {
+        io::write_stderr(handle, path) catch return;
+        io::write_stderr(handle, ": ") catch return;
+    }
+    io::write_stderr_line(handle, failure_message(failure)) catch return;
+    return;
+}
+
+fn pf_worker_entry(ctx: PfCtx, move id: i64) -> void {
+    let handle = io::blocking();
+    region scratch(mem::page_backing()) {
+        let a = mem::region_allocator(var scratch);
+        if pf_worker_run(handle, a, ctx, id) {} else |failure| {
+            pf_report_error(handle, ctx, failure);
+        }
+    }
+    return;
+}
+
+fn pf_reset_window(qalloc: Allocator, var w: PfWindow, win_start: i64, win_end: i64, workers: i64) -> void {
+    w.win_start = win_start;
+    w.win_end = win_end;
+    for 0..workers |i| {
+        if w.slots.at_mut(i) |slot| {
+            slot.done = false;
+            slot.newlines = 0;
+            slot.selected = 0;
+            slot.matches = 0;
+            slot.output.clear();
+            slot.records.clear(qalloc);
+        }
+    }
+    return;
+}
+
+fn pf_flush_window(handle: Io, a: Allocator, ctx: PfCtx, w: PfWindow, win_start: i64, workers: i64, file_prefix: []u8, var flush_buf: string::String, var running_line: i64, var total_selected: i64, var total_matches: i64, var heading_done: bool) -> Failure!void {
+    for 0..workers |i| {
+        if w.slots.at(i) |slot| {
+            total_selected = total_selected + slot.selected;
+            total_matches = total_matches + slot.matches;
+            if ctx.options.mode == Mode::Lines and slot.selected > 0 {
+                ctx.matched.store(true, sync::Ordering::Release);
+                if ctx.options.heading and ctx.show_filename and !heading_done {
+                    heading_done = true;
+                    try path_output(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
+                }
+                let direct = !ctx.need_line_num or (i == 0 and win_start == 0);
+                if direct {
+                    if flush_buf.len() > 0 {
+                        try io::write_stdout(handle, flush_buf.as_bytes());
+                        flush_buf.clear();
+                    }
+                    if slot.output.len() > 0 {
+                        try io::write_stdout(handle, slot.output.as_bytes());
+                    }
+                } else {
+                    let raw_out = slot.output.as_bytes();
+                    let color = ctx.options.color == 1;
+                    for 0..slot.records.len() |r| {
+                        let rec = slot.records.get_or_panic(r);
+                        if mem::len(file_prefix) > 0 { try flush_buf.append_bytes_alloc(a, file_prefix); }
+                        try colored_number(a, var flush_buf, running_line + rec.local_line, color, true);
+                        try flush_buf.append_byte_alloc(a, ':');
+                        try flush_buf.append_bytes_alloc(a, raw_out[rec.start..rec.end]);
+                        if flush_buf.len() >= 65536 {
+                            try io::write_stdout(handle, flush_buf.as_bytes());
+                            flush_buf.clear();
+                        }
+                    }
+                }
+            }
+            running_line = running_line + slot.newlines;
+        }
+    }
+    return;
+}
+
+fn can_parallel_file(options: Options, size: u64, file_jobs: i64) -> bool {
+    if file_jobs <= 1 or size < 2097152 { return false; }
+    if options.zip or options.json or options.line_buffered { return false; }
+    if options.mode == Mode::Files { return false; }
+    if options.before > 0 or options.after > 0 { return false; }
+    if options.max_count < 9223372036854775807 { return false; }
+    return true;
+}
+
+fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move matcher: Matcher, move file: fs::File, path: []u8, file_size: i64, show_filename: bool, file_jobs: i64) -> Failure!u8 {
+    errdefer file.deinit();
+    errdefer options.deinit(a);
+    errdefer matcher.deinit(a);
+    let qalloc = mem::page_allocator();
+    let workers = minimum(file_jobs, maximum(2, file_size / 1048576));
+    var disp_start: i64 = 0;
+    if options.implicit_path and mem::len(path) > 1 and path[0] == '.' and path_separator(path[1]) { disp_start = 2; }
+    let disp = try string::from_bytes_alloc(a, path[disp_start..mem::len(path)]); errdefer disp.deinit(a);
+    let need_line_num = options.line_number;
+    let need_spans = options.only or options.vimgrep or options.column or options.color == 1 or options.mode == Mode::CountMatches;
+    var slots = array::new_alloc<PfSlot>(qalloc); errdefer slots.deinit(qalloc);
+    for 0..workers |_| { try slots.push_alloc(qalloc, pf_slot_new(qalloc)); }
+    let ctx = PfCtx {
+        file: move file,
+        options: move options,
+        matcher: move matcher,
+        display: move disp,
+        file_size: file_size,
+        workers: workers,
+        show_filename: show_filename,
+        need_line_num: need_line_num,
+        need_spans: need_spans,
+        window: sync::mutex<PfWindow>(PfWindow { win_start: 0, win_end: 0, slots: move slots }),
+        stop: sync::atomic_bool(false),
+        matched: sync::atomic_bool(false),
+        errors: sync::atomic_bool(false),
+    };
+    defer ctx.deinit(a);
+
+    var file_prefix = string::new_alloc(a); defer file_prefix.deinit(a);
+    if (ctx.show_filename and !ctx.options.heading) or ctx.options.vimgrep {
+        try colored_path(a, var file_prefix, ctx.display.as_bytes(), ctx.options.color == 1);
+        if ctx.options.null_output { try file_prefix.append_byte_alloc(a, 0); }
+        else { try file_prefix.append_byte_alloc(a, ':'); }
+    }
+    var flush_buf = string::new_alloc(a); defer flush_buf.deinit(a);
+    try flush_buf.reserve_alloc(a, 65536);
+
+    let window_span = workers * 8388608;
+    var win_start: i64 = 0;
+    var running_line: i64 = 1;
+    var total_selected: i64 = 0;
+    var total_matches: i64 = 0;
+    var heading_done = false;
+    while win_start < file_size and !ctx.stop.load(sync::Ordering::Acquire) {
+        var win_end = file_size;
+        if file_size - win_start > window_span {
+            win_end = try pf_find_line_boundary(handle, ctx, win_start + window_span, file_size);
+        }
+        {
+            var guard = ctx.window.lock(); defer guard.unlock();
+            pf_reset_window(qalloc, var guard.borrow_mut(), win_start, win_end, workers);
+        }
+        {
+            var scope = try thread::scope<PfCtx>(handle, a, ctx); defer scope.deinit(a);
+            for 1..workers |i| {
+                match scope.spawn<i64>(pf_worker_entry, i) {
+                    Started => {},
+                    Failed(failure) => {
+                        let failed_id = failure.take_state();
+                        region fallback_scratch(mem::page_backing()) {
+                            let fa = mem::region_allocator(var fallback_scratch);
+                            if pf_worker_run(handle, fa, ctx, failed_id) {} else |err| {
+                                pf_report_error(handle, ctx, err);
+                            }
+                        }
+                    },
+                }
+            }
+            region main_scratch(mem::page_backing()) {
+                let ma = mem::region_allocator(var main_scratch);
+                if pf_worker_run(handle, ma, ctx, 0) {} else |err| {
+                    pf_report_error(handle, ctx, err);
+                }
+            }
+        }
+        if ctx.errors.load(sync::Ordering::Acquire) { break; }
+        {
+            var guard = ctx.window.lock(); defer guard.unlock();
+            try pf_flush_window(handle, a, ctx, guard.borrow(), win_start, workers, file_prefix.as_bytes(), var flush_buf, var running_line, var total_selected, var total_matches, var heading_done);
+        }
+        win_start = win_end;
+    }
+    if flush_buf.len() > 0 {
+        try io::write_stdout(handle, flush_buf.as_bytes());
+        flush_buf.clear();
+    }
+    if !ctx.errors.load(sync::Ordering::Acquire) {
+        if total_selected > 0 and ctx.options.mode != Mode::FilesWithout {
+            ctx.matched.store(true, sync::Ordering::Release);
+        }
+        if ctx.options.mode == Mode::FilesWith and total_selected > 0 {
+            try path_output(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
+            try io::write_stdout(handle, flush_buf.as_bytes());
+        } else if ctx.options.mode == Mode::FilesWithout and total_selected == 0 {
+            try path_output(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
+            try io::write_stdout(handle, flush_buf.as_bytes());
+            ctx.matched.store(true, sync::Ordering::Release);
+        } else if (ctx.options.mode == Mode::Count or ctx.options.mode == Mode::CountMatches) and total_selected > 0 {
+            if ctx.show_filename {
+                try colored_path(a, var flush_buf, ctx.display.as_bytes(), ctx.options.color == 1);
+                if ctx.options.null_output { try flush_buf.append_byte_alloc(a, 0); }
+                else { try flush_buf.append_byte_alloc(a, ':'); }
+            }
+            var count = total_selected;
+            if ctx.options.mode == Mode::CountMatches { count = total_matches; }
+            try append_number(a, var flush_buf, count);
+            try flush_buf.append_byte_alloc(a, '\n');
+            try io::write_stdout(handle, flush_buf.as_bytes());
+        }
+    }
+    if ctx.options.mode == Mode::Quiet and ctx.matched.load(sync::Ordering::Acquire) { return 0; }
+    if ctx.errors.load(sync::Ordering::Acquire) { return 2; }
+    if ctx.matched.load(sync::Ordering::Acquire) { return 0; }
+    return 1;
+}

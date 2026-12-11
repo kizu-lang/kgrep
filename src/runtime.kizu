@@ -10,13 +10,13 @@ struct DirItem { start: i64, end: i64, kind: fs::EntryKind }
 struct LocalTask {
     path: string::String, names: string::String,
     ancestors: array::Array<FileIdentity>,
-    context_id: i64, depth: i64, device: u64, kind: i64, in_repo: bool,
+    context_id: i64, depth: i64, device: u64, kind: i64, in_repo: bool, root_loaded: bool,
 }
 struct QueueEntry {
     path_start: i64, path_end: i64,
     names_start: i64, names_end: i64,
     anc_start: i64, anc_end: i64,
-    context_id: i64, depth: i64, device: u64, kind: i64, in_repo: bool,
+    context_id: i64, depth: i64, device: u64, kind: i64, in_repo: bool, root_loaded: bool,
 }
 struct Scheduler {
     entries: array::Array<QueueEntry>,
@@ -31,6 +31,7 @@ struct Totals { elapsed: i64, searches: i64, searches_matched: i64, bytes_search
 struct Writer { active: i64, waiters: i64, any_output: bool, totals: Totals }
 resource struct Shared {
     options: Options, matcher: Matcher, globs: IgContext,
+    root_ig: IgStore, root_nodes: i64,
     ig_store: sync::RwLock<IgStore>,
     scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>,
     wake: sync::Condvar, output_wake: sync::Condvar,
@@ -40,7 +41,7 @@ resource struct Shared {
 }
 struct Scan {
     output: string::String, vm: Vm, dfa: DfaCache, spans: array::Array<Span>,
-    id: i64, claimed: bool, batch_needs_sep: bool, single_any_written: bool,
+    id: i64, claimed: bool, batch_needs_sep: bool, single_any_written: bool, local_matched: bool,
     totals: Totals,
 }
 struct Worker {
@@ -52,7 +53,7 @@ struct Worker {
 }
 struct FileState {
     started_at: i64, line: i64, selected: i64, matches: i64, last_printed: i64, after_until: i64,
-    started: bool, file_sep_done: bool, stopped: bool, binary: bool, binary_offset: i64, bytes: i64, printed: i64,
+    started: bool, file_sep_done: bool, stopped: bool, binary: bool, defer_nul: bool, binary_offset: i64, bytes: i64, printed: i64,
 }
 
 pub fn (move self: LocalTask) deinit(a: Allocator) -> void { self.path.deinit(a); self.names.deinit(a); self.ancestors.deinit(a); return; }
@@ -62,6 +63,7 @@ pub fn (move self: Scheduler) deinit(a: Allocator) -> void {
 pub fn (move self: Shared) deinit(a: Allocator) -> void {
     let qalloc = mem::page_allocator();
     self.options.deinit(a); self.matcher.deinit(a); self.globs.deinit(a);
+    self.root_ig.deinit(qalloc);
     let ig = self.ig_store.into_inner(); ig.deinit(qalloc);
     let scheduler = self.scheduler.into_inner(); scheduler.deinit(qalloc);
     self.writer.deinit(); self.wake.deinit(); self.output_wake.deinit(); return;
@@ -74,13 +76,15 @@ pub fn (move self: Worker) deinit(a: Allocator) -> void {
 }
 
 fn totals_new() -> Totals { return Totals { elapsed: 0, searches: 0, searches_matched: 0, bytes_searched: 0, bytes_printed: 0, matched_lines: 0, matches: 0 }; }
-fn file_state() -> FileState {
+fn file_state(need_time: bool) -> FileState {
+    var started_at: i64 = 0;
+    if need_time { started_at = now_millis(); }
     return FileState {
-        started_at: now_millis(), line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0,
-        started: false, file_sep_done: false, stopped: false, binary: false, binary_offset: -1, bytes: 0, printed: 0,
+        started_at: started_at, line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0,
+        started: false, file_sep_done: false, stopped: false, binary: false, defer_nul: false, binary_offset: -1, bytes: 0, printed: 0,
     };
 }
-fn worker_new(a: Allocator, id: i64, need_read_buf: bool) -> Failure!Worker {
+fn worker_new(a: Allocator, id: i64, init_buf_size: i64) -> Failure!Worker {
     var out = Worker {
         buffer: array::new_alloc<u8>(a),
         name: string::new_alloc(a),
@@ -88,13 +92,12 @@ fn worker_new(a: Allocator, id: i64, need_read_buf: bool) -> Failure!Worker {
         dir_items: array::new_alloc<DirItem>(a),
         scan: Scan {
             output: string::new_alloc(a), vm: vm_new(a), dfa: dfa_new(a), spans: array::new_alloc<Span>(a),
-            id: id, claimed: false, batch_needs_sep: false, single_any_written: false, totals: totals_new(),
+            id: id, claimed: false, batch_needs_sep: false, single_any_written: false, local_matched: false, totals: totals_new(),
         },
     };
     errdefer out.deinit(a);
-    if need_read_buf {
-        try out.buffer.reserve_alloc(a, 266240);
-        for 0..266240 |_| { try out.buffer.push_alloc(a, 0); }
+    if init_buf_size > 0 {
+        try fill_zero_bytes(a, var out.buffer, init_buf_size);
     }
     try out.scan.output.reserve_alloc(a, 65536);
     try out.dir_buf.reserve_alloc(a, 4096);
@@ -106,7 +109,7 @@ fn local_task_new(a: Allocator, path: []u8, context_id: i64, depth: i64, device:
     return LocalTask {
         path: move owned, names: string::new_alloc(a),
         ancestors: array::new_alloc<FileIdentity>(a),
-        context_id: context_id, depth: depth, device: device, kind: kind, in_repo: in_repo,
+        context_id: context_id, depth: depth, device: device, kind: kind, in_repo: in_repo, root_loaded: false,
     };
 }
 fn scheduler_new(qalloc: Allocator, jobs: i64, multi: bool) -> Failure!Scheduler {
@@ -140,13 +143,14 @@ fn scheduler_push_entry(qalloc: Allocator, var s: Scheduler, task: LocalTask) ->
         path_start: p_start, path_end: p_end,
         names_start: n_start, names_end: n_end,
         anc_start: a_start, anc_end: a_end,
-        context_id: task.context_id, depth: task.depth, device: task.device, kind: task.kind, in_repo: task.in_repo,
+        context_id: task.context_id, depth: task.depth, device: task.device, kind: task.kind, in_repo: task.in_repo, root_loaded: task.root_loaded,
     });
     return;
 }
 fn scheduler_pop_entry(a: Allocator, qalloc: Allocator, var s: Scheduler) -> Failure!?LocalTask {
     if s.entries.pop() |e| {
         var task = try local_task_new(a, "", e.context_id, e.depth, e.device, e.kind, e.in_repo);
+        task.root_loaded = e.root_loaded;
         errdefer task.deinit(a);
         {
             let pbytes = s.path_buf.as_bytes();
@@ -166,13 +170,6 @@ fn scheduler_pop_entry(a: Allocator, qalloc: Allocator, var s: Scheduler) -> Fai
         return move task;
     }
     return null;
-}
-fn scheduler_enqueue_root(shared: Shared, task: LocalTask) -> Failure!void {
-    let qalloc = mem::page_allocator();
-    var guard = shared.scheduler.lock(); defer guard.unlock();
-    let s = guard.borrow_mut();
-    try scheduler_push_entry(qalloc, var s, task);
-    return;
 }
 fn scheduler_donate(a: Allocator, shared: Shared, var local: array::Array<LocalTask>, allow_all: bool) -> Failure!void {
     if local.len() == 0 or (!allow_all and local.len() < 2) or shared.idle_workers.load(sync::Ordering::Relaxed) <= 0 { return; }
