@@ -209,6 +209,15 @@ pub fn is_word(cp: u32) -> bool {
     return cp == 0x200C or cp == 0x200D;
 }
 
+pub fn is_alphanumeric(cp: u32) -> bool {
+    if cp < 128 { return uc_ascii_word(cp) and cp != 95; }
+    if cp > 0x10FFFF { return false; }
+    let value = cast<i64>(cp);
+    if uc_toggle_has(uc_t_alpha, value) { return true; }
+    let gc = uc_run_value(uc_t_gc, value);
+    return gc >= 8 and gc <= 10;
+}
+
 pub fn is_digit(cp: u32) -> bool {
     if cp < 128 { return cp >= 48 and cp <= 57; }
     return general_category(cp) == 8;

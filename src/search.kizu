@@ -729,7 +729,10 @@ fn search_file(handle: Io, a: Allocator, shared: Shared, var worker: Worker, pat
                     if failure == DecompressError::LimitExceeded { return AppError::InputLimit; }
                     broken = true;
                 }
-                try search_memory(handle, a, shared, var worker, display_path(shared.options, path), out.as_bytes(), explicit);
+                let decoded = out.as_bytes();
+                var keep = mem::len(decoded);
+                if broken { keep = rfind1(decoded, 0, keep, '\n'); }
+                try search_memory(handle, a, shared, var worker, display_path(shared.options, path), decoded[0..keep], explicit);
                 if broken { return AppError::CorruptCompression; }
             }
             return;

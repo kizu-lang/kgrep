@@ -96,23 +96,32 @@ fn json_end(a: Allocator, var out: string::String, path: []u8, state: FileState)
     totals.bytes_searched = state.bytes; totals.bytes_printed = state.printed; totals.matched_lines = state.selected; totals.matches = state.matches;
     try json_stats(a, var out, totals); try out.append_bytes_alloc(a, "}}\n"); return;
 }
-fn render_replacement(a: Allocator, var out: string::String, matcher: Matcher, repl_bytes: []u8, raw: []u8, spans: array::Array<Span>, caps: array::Array<i64>, index: i64) -> Failure!void {
+fn render_replacement(a: Allocator, var out: string::String, matcher: Matcher, repl_bytes: []u8, raw: []u8, spans: array::Array<Span>, caps: array::Array<i64>, src: []u8, index: i64) -> Failure!void {
     let span = spans.get_or_panic(index);
     let groups = matcher.px.groups;
     let base = index * groups * 2;
     for 0..matcher.repl.len() |i| {
         let tok = matcher.repl.get_or_panic(i);
-        if tok.kind == 0 { if tok.b > tok.a { try out.append_bytes_alloc(a, repl_bytes[tok.a..tok.b]); } }
+        if tok.kind == 0 {
+            if tok.b > tok.a {
+                let from = out.len();
+                try out.append_bytes_alloc(a, repl_bytes[tok.a..tok.b]);
+                if matcher.repl_swap {
+                    let writable = out.as_mut_bytes();
+                    swap_nul_newline(var writable[from..mem::len(writable)]);
+                }
+            }
+        }
         else if tok.a == 0 { try out.append_bytes_alloc(a, raw[span.start..span.end]); }
         else if tok.a > 0 and tok.a < groups and base + tok.a * 2 + 1 < caps.len() {
             let start = caps.get_or_panic(base + tok.a * 2);
             let end = caps.get_or_panic(base + tok.a * 2 + 1);
-            if start >= 0 and end >= start and end <= mem::len(raw) { try out.append_bytes_alloc(a, raw[start..end]); }
+            if start >= 0 and end >= start and end <= mem::len(src) { try out.append_bytes_alloc(a, src[start..end]); }
         }
     }
     return;
 }
-fn json_line(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
+fn json_line(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, src: []u8, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
     if options.null_data and !matcher.multiline {
         var copy = array::new_alloc<u8>(a); defer copy.deinit(a);
         try copy.push_bytes_alloc(a, raw);
@@ -120,13 +129,13 @@ fn json_line(a: Allocator, var out: string::String, matcher: Matcher, options: O
             let writable = copy.as_mut_bytes();
             swap_nul_newline(var writable);
         }
-        try json_line_raw(a, var out, matcher, options, caps, path, copy.as_bytes(), line, offset, spans, selected);
+        try json_line_raw(a, var out, matcher, options, caps, copy.as_bytes(), path, copy.as_bytes(), line, offset, spans, selected);
         return;
     }
-    try json_line_raw(a, var out, matcher, options, caps, path, raw, line, offset, spans, selected);
+    try json_line_raw(a, var out, matcher, options, caps, src, path, raw, line, offset, spans, selected);
     return;
 }
-fn json_line_raw(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
+fn json_line_raw(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, src: []u8, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
     if selected { try out.append_bytes_alloc(a, "{\"type\":\"match\",\"data\":{\"path\":"); }
     else { try out.append_bytes_alloc(a, "{\"type\":\"context\",\"data\":{\"path\":"); }
     try json_text(a, var out, path); try out.append_bytes_alloc(a, ",\"lines\":"); try json_text(a, var out, raw);
@@ -141,7 +150,7 @@ fn json_line_raw(a: Allocator, var out: string::String, matcher: Matcher, option
             if options.has_replace {
                 var text = string::new_alloc(a); defer text.deinit(a);
                 let repl_bytes = options.replace.as_bytes();
-                try render_replacement(a, var text, matcher, repl_bytes, raw, spans, caps, i);
+                try render_replacement(a, var text, matcher, repl_bytes, raw, spans, caps, src, i);
                 try out.append_bytes_alloc(a, ",\"replacement\":"); try json_text(a, var out, text.as_bytes());
             }
             try out.append_bytes_alloc(a, ",\"start\":"); try append_number(a, var out, span.start);
@@ -346,7 +355,7 @@ fn append_term(a: Allocator, var out: string::String, options: Options) -> Failu
 }
 fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool, var worker: Scan, path: []u8, raw: []u8, line: i64, offset: i64, selected: bool) -> Failure!void {
     if offset < options.pf_skip { return; }
-    if options.json { try json_line(a, var worker.output, matcher, options, worker.caps, path, raw, line, offset, worker.spans, selected); return; }
+    if options.json { try json_line(a, var worker.output, matcher, options, worker.caps, raw, path, raw, line, offset, worker.spans, selected); return; }
     let replace = options.has_replace and worker.spans.len() > 0;
     var length = mem::len(raw);
     if length > 0 and raw[length - 1] == '\n' { length = length - 1; }
@@ -360,7 +369,7 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
                 let piece = worker.spans.get_or_panic(k);
                 try text.append_bytes_alloc(a, raw[at..piece.start]);
                 let mark_start = text.len();
-                try render_replacement(a, var text, matcher, repl_bytes, raw, worker.spans, worker.caps, k);
+                try render_replacement(a, var text, matcher, repl_bytes, raw, worker.spans, worker.caps, raw, k);
                 try marks.push_alloc(a, Span { start: mark_start, end: text.len() });
                 at = piece.end;
             }
@@ -406,18 +415,29 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
             var text = string::new_alloc(a); defer text.deinit(a);
             var marks = array::new_alloc<Span>(a); defer marks.deinit(a);
             let repl_bytes = options.replace.as_bytes();
-            var at = at0;
+            var at = 0;
             for 0..worker.spans.len() |i| {
                 let span = worker.spans.get_or_panic(i);
                 if span.start < at { continue; }
                 try text.append_bytes_alloc(a, raw[at..span.start]);
                 let mark_start = text.len();
-                try render_replacement(a, var text, matcher, repl_bytes, raw, worker.spans, worker.caps, i);
+                try render_replacement(a, var text, matcher, repl_bytes, raw, worker.spans, worker.caps, raw, i);
                 try marks.push_alloc(a, Span { start: mark_start, end: text.len() });
                 at = span.end;
             }
             try text.append_bytes_alloc(a, raw[at..length]);
-            let shown = text.as_bytes();
+            let built = text.as_bytes();
+            var t0 = 0;
+            if !options.plain and options.trim { t0 = trim_start(built, mem::len(built)); }
+            let shown = built[t0..mem::len(built)];
+            if t0 > 0 {
+                for 0..marks.len() |i| {
+                    let mark = marks.get_or_panic(i);
+                    var ms = mark.start - t0; if ms < 0 { ms = 0; }
+                    var me = mark.end - t0; if me < ms { me = ms; }
+                    try marks.set(i, Span { start: ms, end: me });
+                }
+            }
             if !options.plain and options.max_columns > 0 {
                 var total = mem::len(shown);
                 if length < mem::len(raw) { total = total + 1; }
