@@ -1,6 +1,6 @@
 [package]
 name = "kgrep"
-version = "0.1.0"
+version = "0.1.1"
 
 [modules]
 paths = ["src"]

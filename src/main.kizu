@@ -15,7 +15,7 @@ fn run_cli(handle: Io) -> Failure!u8 {
     var options = options_new(a); errdefer options.deinit(a);
     try parse_arguments(handle, a, var options);
     if options.version {
-        try io::write_stdout_line(handle, "kgrep 0.1.0 (Kizu v0.34.0) — 0 unsafe, 0 C, 0 PCRE2 | safe 128-bit SIMD + parallel d_type walker");
+        try io::write_stdout_line(handle, "kgrep 0.1.1 (Kizu v0.35.0) — 0 unsafe, 0 C, 0 PCRE2 | safe 256-bit SIMD + parallel read_at & d_type walker");
         options.deinit(a); return 0;
     }
     if options.help { try print_help(handle); options.deinit(a); return 0; }

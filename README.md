@@ -1,7 +1,7 @@
 # kgrep
 
 A searcher written in safe Kizu, with ripgrep-compatible command-line options.
-Built with the **official Kizu v0.34.0** release. No application `unsafe`, no
+Built with the **official Kizu v0.35.0** release. No application `unsafe`, no
 source comments, no C source, and no PCRE2. OS libraries supply filesystem,
 thread, and standard I/O services.
 
