@@ -109,7 +109,7 @@ fn read_dir_all(handle: Io, a: Allocator, dir_path: []u8, follow: bool, var name
     return flags;
 }
 fn child_local_task(handle: Io, a: Allocator, shared: Shared, parent: LocalTask, path: []u8, context_id: i64, in_repo: bool) -> Failure!?LocalTask {
-    var ancestors = try parent.ancestors.clone_alloc(a); errdefer ancestors.deinit(a);
+    var ancestors = array::new_alloc<FileIdentity>(a); errdefer ancestors.deinit(a);
     if shared.options.follow or shared.options.one_fs {
         let metadata = try fs::file_metadata(handle, path);
         if shared.options.one_fs and metadata.id.device != parent.device { ancestors.deinit(a); return null; }
@@ -117,6 +117,8 @@ fn child_local_task(handle: Io, a: Allocator, shared: Shared, parent: LocalTask,
             let id = parent.ancestors.get_or_panic(i);
             if metadata.id.device == id.device and metadata.id.inode == id.inode { ancestors.deinit(a); return AppError::SymlinkCycle; }
         }
+        try ancestors.reserve_alloc(a, parent.ancestors.len() + 1);
+        for 0..parent.ancestors.len() |i| { try ancestors.push_alloc(a, parent.ancestors.get_or_panic(i)); }
         try ancestors.push_alloc(a, FileIdentity { device: metadata.id.device, inode: metadata.id.inode });
     }
     let owned = try string::from_bytes_alloc(a, path); errdefer owned.deinit(a);
@@ -414,7 +416,9 @@ fn expand_dir_parallel(handle: Io, a: Allocator, shared: Shared, var worker: Wor
         if local.len() >= 2 and shared.idle_workers.load(sync::Ordering::Relaxed) > 0 {
             try scheduler_donate(a, shared, var local, false);
         }
-        try output_finish_file(handle, a, shared, var worker.scan);
+        if worker.scan.output.len() >= 131072 or shared.options.line_buffered {
+            try output_finish_file(handle, a, shared, var worker.scan);
+        }
         return;
     }
     let fcount = file_indices.len();
@@ -584,7 +588,7 @@ fn prepare_root(handle: Io, task_alloc: Allocator, store_alloc: Allocator, share
     return prepare_root_options(handle, task_alloc, store_alloc, shared.options, path, var store, false);
 }
 fn run_sorted(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
-    let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 266240 };
+    let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 65536 };
     var worker = try worker_new(a, 0, init_buf_size); defer worker.deinit(a);
     var store = ig_store_new(a); defer store.deinit(a);
     for 0..shared.options.paths.len() |i| { if shared.options.paths.at(i) |path| {
@@ -603,7 +607,7 @@ fn run_sorted(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
     return;
 }
 fn run_inline(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
-    let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 266240 };
+    let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 65536 };
     var worker = try worker_new(a, 0, init_buf_size); defer worker.deinit(a);
     var store = ig_store_new(a); defer store.deinit(a);
     var stack = array::new_alloc<LocalTask>(a); defer stack.deinit(a);

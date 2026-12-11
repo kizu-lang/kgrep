@@ -542,12 +542,16 @@ fn pf_flush_window(handle: Io, a: Allocator, ctx: PfCtx, w: PfWindow, win_start:
                 }
                 let direct = !ctx.need_line_num or (i == 0 and win_start == 0);
                 if direct {
-                    if flush_buf.len() > 0 {
-                        try io::write_stdout(handle, flush_buf.as_bytes());
-                        flush_buf.clear();
-                    }
                     if slot.output.len() > 0 {
-                        try io::write_stdout(handle, slot.output.as_bytes());
+                        if flush_buf.len() + slot.output.len() < 131072 {
+                            try flush_buf.append_bytes_alloc(a, slot.output.as_bytes());
+                        } else {
+                            if flush_buf.len() > 0 {
+                                try io::write_stdout(handle, flush_buf.as_bytes());
+                                flush_buf.clear();
+                            }
+                            try io::write_stdout(handle, slot.output.as_bytes());
+                        }
                     }
                 } else {
                     let raw_out = slot.output.as_bytes();
@@ -558,7 +562,7 @@ fn pf_flush_window(handle: Io, a: Allocator, ctx: PfCtx, w: PfWindow, win_start:
                         try colored_number(a, var flush_buf, running_line + rec.local_line, color, true);
                         try flush_buf.append_byte_alloc(a, ':');
                         try flush_buf.append_bytes_alloc(a, raw_out[rec.start..rec.end]);
-                        if flush_buf.len() >= 65536 {
+                        if flush_buf.len() >= 131072 {
                             try io::write_stdout(handle, flush_buf.as_bytes());
                             flush_buf.clear();
                         }
@@ -617,7 +621,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
         else { try file_prefix.append_byte_alloc(a, ':'); }
     }
     var flush_buf = string::new_alloc(a); defer flush_buf.deinit(a);
-    try flush_buf.reserve_alloc(a, 65536);
+    try flush_buf.reserve_alloc(a, 131072);
 
     let window_span = workers * 8388608;
     var win_start: i64 = 0;

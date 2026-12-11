@@ -469,19 +469,55 @@ fn build_multi_pair_strings(items: array::Array<string::String>, fold: bool) -> 
     if min_len <= 0 { return multi_pair_empty(); }
     var mp = MultiPair { count: count, d0: 0, d1: 0, d2: -1, min_len: min_len, f: [4]u8{}, g: [4]u8{}, h: [4]u8{}, fold: false };
     if min_len >= 2 {
-        let window = minimum(min_len, 8);
-        var best_score: i64 = 9223372036854775807;
-        var best_d0: i64 = 0;
-        var best_d1: i64 = 1;
-        for 0..window |i| {
-            for i + 1..window |j| {
-                var score: i64 = 0;
-                for 0..count |k| {
-                    if items.at(k) |item| {
-                        let b = item.as_bytes();
-                        score = score + byte_frequency(b[i]) * byte_frequency(b[j]);
-                    }
+        var common_prefix: i64 = 0;
+        while common_prefix < min_len {
+            var b0: u8 = 0;
+            var b1: u8 = 0;
+            if items.at(0) |it0| { let s0 = it0.as_bytes(); b0 = s0[common_prefix]; }
+            if items.at(1) |it1| { let s1 = it1.as_bytes(); b1 = s1[common_prefix]; }
+            if b0 != b1 { break; }
+            common_prefix = common_prefix + 1;
+        }
+        var cands = [16]i64{};
+        var ncands: i64 = 0;
+        if common_prefix > 0 {
+            var r0: i64 = 0;
+            var r0f: i64 = 9223372036854775807;
+            var r1: i64 = -1;
+            var r1f: i64 = 9223372036854775807;
+            if items.at(0) |it0| {
+                let bytes = it0.as_bytes();
+                for 0..common_prefix |d| {
+                    let fr = byte_frequency(bytes[d]);
+                    if fr < r0f { r1 = r0; r1f = r0f; r0 = d; r0f = fr; }
+                    else if fr < r1f { r1 = d; r1f = fr; }
                 }
+            }
+            cands[ncands] = r0; ncands = ncands + 1;
+            if r1 >= 0 and r1 != r0 { cands[ncands] = r1; ncands = ncands + 1; }
+        }
+        let disc_end = minimum(min_len, common_prefix + 12);
+        for common_prefix..disc_end |d| {
+            if ncands < 15 { cands[ncands] = d; ncands = ncands + 1; }
+        }
+        if min_len > disc_end and ncands < 16 {
+            cands[ncands] = min_len - 1; ncands = ncands + 1;
+        }
+        let has_disc = common_prefix < min_len;
+        var best_score: i64 = 9223372036854775807;
+        var best_d0: i64 = cands[0];
+        var best_d1: i64 = cands[1];
+        for 0..ncands |ci| {
+            let i = cands[ci];
+            for ci + 1..ncands |cj| {
+                let j = cands[cj];
+                var a0: u8 = 0; var a1: u8 = 0;
+                var c0: u8 = 0; var c1: u8 = 0;
+                if items.at(0) |it0| { let b = it0.as_bytes(); a0 = b[i]; c0 = b[j]; }
+                if items.at(1) |it1| { let b = it1.as_bytes(); a1 = b[i]; c1 = b[j]; }
+                if has_disc and a0 == a1 and c0 == c1 { continue; }
+                var score = byte_frequency(a0) * byte_frequency(c0);
+                if a0 != a1 or c0 != c1 { score = score + byte_frequency(a1) * byte_frequency(c1); }
                 if score < best_score { best_score = score; best_d0 = i; best_d1 = j; }
             }
         }
@@ -597,6 +633,7 @@ struct Teddy {
     d0: i64,
     d1: i64,
     d2: i64,
+    d3: i64,
     p0: u8,
     pm0: u8,
     p1: u8,
@@ -610,17 +647,18 @@ struct Teddy {
     b0: [256]u8,
     b1: [256]u8,
     b2: [256]u8,
+    b3: [256]u8,
 }
 
 fn teddy_empty() -> Teddy {
     return Teddy {
         active: false, kind: 0, count: 0, min_len: 0, fold: false,
-        d0: 0, d1: 0, d2: -1,
+        d0: 0, d1: 0, d2: -1, d3: -1,
         p0: 0, pm0: 0, p1: 0, pm1: 0,
         lo0: [16]u8{}, hi0: [16]u8{},
         lo1: [16]u8{}, hi1: [16]u8{},
         lo2: [16]u8{}, hi2: [16]u8{},
-        b0: [256]u8{}, b1: [256]u8{}, b2: [256]u8{},
+        b0: [256]u8{}, b1: [256]u8{}, b2: [256]u8{}, b3: [256]u8{},
     };
 }
 
@@ -705,52 +743,108 @@ fn teddy_build_impl(count: i64, min_len: i64, fold: bool, is_lit: bool, literals
         t.active = true;
         return t;
     }
-    let window = minimum(min_len, 12);
-    var pos_dist = [12]i64{};
-    var pos_freq = [12]i64{};
+    var common_prefix: i64 = 0;
+    while common_prefix < min_len {
+        var c0 = teddy_pattern_byte(is_lit, literals, items, 0, common_prefix);
+        if fold { c0 = lower(c0); }
+        var same = true;
+        for 1..count |k| {
+            var ck = teddy_pattern_byte(is_lit, literals, items, k, common_prefix);
+            if fold { ck = lower(ck); }
+            if ck != c0 { same = false; break; }
+        }
+        if !same { break; }
+        common_prefix = common_prefix + 1;
+    }
+    var cands = [16]i64{};
+    var ncands: i64 = 0;
+    if common_prefix > 0 {
+        var r0: i64 = -1; var r0f: i64 = 9223372036854775807;
+        var r1: i64 = -1; var r1f: i64 = 9223372036854775807;
+        var r2: i64 = -1; var r2f: i64 = 9223372036854775807;
+        for 0..common_prefix |d| {
+            let b = teddy_pattern_byte(is_lit, literals, items, 0, d);
+            var fr = byte_frequency(if fold { lower(b) } else { b });
+            if fold and is_ascii_letter(b) { fr = fr + byte_frequency(upper(b)); }
+            if fr < r0f { r2 = r1; r2f = r1f; r1 = r0; r1f = r0f; r0 = d; r0f = fr; }
+            else if fr < r1f { r2 = r1; r2f = r1f; r1 = d; r1f = fr; }
+            else if fr < r2f { r2 = d; r2f = fr; }
+        }
+        if r0 >= 0 { cands[ncands] = r0; ncands = ncands + 1; }
+        if r1 >= 0 { cands[ncands] = r1; ncands = ncands + 1; }
+        if common_prefix == min_len and r2 >= 0 { cands[ncands] = r2; ncands = ncands + 1; }
+    }
+    let disc_end = minimum(min_len, common_prefix + 12);
+    for common_prefix..disc_end |d| {
+        if ncands < 15 { cands[ncands] = d; ncands = ncands + 1; }
+    }
+    if min_len > disc_end and ncands < 16 {
+        cands[ncands] = min_len - 1; ncands = ncands + 1;
+    }
+    var pos_dist = [16]i64{};
+    var pos_freq = [16]i64{};
     var tmp_b = [256]u8{};
     var tmp_lo = [16]u8{};
     var tmp_hi = [16]u8{};
-    var has_discriminating = false;
-    for 0..window |d| {
-        pos_dist[d] = teddy_fill_tables(d, count, fold, is_lit, literals, items, var tmp_b, var tmp_lo, var tmp_hi);
-        if pos_dist[d] > 1 { has_discriminating = true; }
+    var disc_count: i64 = 0;
+    for 0..ncands |ci| {
+        let d = cands[ci];
+        pos_dist[ci] = teddy_fill_tables(d, count, fold, is_lit, literals, items, var tmp_b, var tmp_lo, var tmp_hi);
+        if pos_dist[ci] > 1 { disc_count = disc_count + 1; }
         var sum: i64 = 0;
         for 0..256 |v| {
             if tmp_b[v] != 0 { sum = sum + byte_frequency(cast<u8>(v)); }
         }
-        pos_freq[d] = sum;
+        pos_freq[ci] = sum;
     }
     var best_score: i64 = 9223372036854775807;
-    var best_d0: i64 = 0;
-    var best_d1: i64 = 1;
-    for 0..window |i| {
-        for i + 1..window |j| {
-            var score = teddy_pair_score(i, j, count, fold, is_lit, literals, items);
-            if pos_dist[i] == 1 and pos_dist[j] == 1 and has_discriminating {
-                score = score + 12000;
-            }
-            if score < best_score { best_score = score; best_d0 = i; best_d1 = j; }
+    var best_ci: i64 = 0;
+    var best_cj: i64 = 1;
+    for 0..ncands |ci| {
+        for ci + 1..ncands |cj| {
+            if disc_count > 0 and pos_dist[ci] == 1 and pos_dist[cj] == 1 { continue; }
+            let score = teddy_pair_score(cands[ci], cands[cj], count, fold, is_lit, literals, items);
+            if score < best_score { best_score = score; best_ci = ci; best_cj = cj; }
         }
     }
-    if pos_dist[best_d1] < pos_dist[best_d0] {
-        let swap = best_d0; best_d0 = best_d1; best_d1 = swap;
+    if pos_dist[best_cj] < pos_dist[best_ci] {
+        let swap = best_ci; best_ci = best_cj; best_cj = swap;
     }
+    let best_d0 = cands[best_ci];
+    let best_d1 = cands[best_cj];
     t.d0 = best_d0;
     t.d1 = best_d1;
     let dist0 = teddy_fill_tables(best_d0, count, fold, is_lit, literals, items, var t.b0, var t.lo0, var t.hi0);
     let dist1 = teddy_fill_tables(best_d1, count, fold, is_lit, literals, items, var t.b1, var t.lo1, var t.hi1);
+    var best_d2_ci: i64 = -1;
     if min_len >= 3 {
-        var best_d2: i64 = -1;
+        var any_rem_disc = false;
+        for 0..ncands |ci| {
+            if ci != best_ci and ci != best_cj and pos_dist[ci] > 1 { any_rem_disc = true; break; }
+        }
         var best_s2: i64 = 9223372036854775807;
-        for 0..window |d| {
-            if d != best_d0 and d != best_d1 {
-                if pos_freq[d] < best_s2 { best_s2 = pos_freq[d]; best_d2 = d; }
+        for 0..ncands |ci| {
+            if ci != best_ci and ci != best_cj {
+                if any_rem_disc and pos_dist[ci] == 1 { continue; }
+                if pos_freq[ci] < best_s2 { best_s2 = pos_freq[ci]; best_d2_ci = ci; }
             }
         }
-        t.d2 = best_d2;
-        if best_d2 >= 0 {
-            let _ = teddy_fill_tables(best_d2, count, fold, is_lit, literals, items, var t.b2, var t.lo2, var t.hi2);
+        if best_d2_ci >= 0 {
+            t.d2 = cands[best_d2_ci];
+            let _ = teddy_fill_tables(t.d2, count, fold, is_lit, literals, items, var t.b2, var t.lo2, var t.hi2);
+        }
+    }
+    if min_len >= 4 {
+        var best_d3_ci: i64 = -1;
+        var best_s3: i64 = 9223372036854775807;
+        for 0..ncands |ci| {
+            if ci != best_ci and ci != best_cj and ci != best_d2_ci {
+                if pos_freq[ci] < best_s3 { best_s3 = pos_freq[ci]; best_d3_ci = ci; }
+            }
+        }
+        if best_d3_ci >= 0 {
+            t.d3 = cands[best_d3_ci];
+            let _ = teddy_fill_tables(t.d3, count, fold, is_lit, literals, items, var t.b3, var tmp_lo, var tmp_hi);
         }
     }
     let raw0 = teddy_pattern_byte(is_lit, literals, items, 0, best_d0);
@@ -767,7 +861,8 @@ fn teddy_build_impl(count: i64, min_len: i64, fold: bool, is_lit: bool, literals
     if dist0 == 1 and dist1 == 1 {
         t.kind = 5;
     } else if dist0 == 1 {
-        t.kind = 4;
+        if fold and t.d2 >= 0 and best_score > 30000 { t.kind = 3; }
+        else { t.kind = 4; }
     } else if t.d2 >= 0 and (best_score > 14000 or count > 8) {
         t.kind = 3;
     } else {
@@ -1019,6 +1114,7 @@ fn teddy_next(t: Teddy, bytes: []u8, start: i64) -> i64 {
             if hit >= limit { return length; }
             var bmask = t.b0[cast<i64>(s0[hit])] & t.b1[cast<i64>(s1[hit])];
             if t.d2 >= 0 { bmask = bmask & t.b2[cast<i64>(bytes[hit + t.d2])]; }
+            if t.d3 >= 0 { bmask = bmask & t.b3[cast<i64>(bytes[hit + t.d3])]; }
             if bmask != 0 { return hit; }
             at = hit + 1;
         }
@@ -1035,12 +1131,16 @@ fn teddy_next(t: Teddy, bytes: []u8, start: i64) -> i64 {
             if hit > limit - 32 {
                 var j = hit;
                 while j < limit {
-                    if (t.b0[cast<i64>(s0[j])] & t.b1[cast<i64>(s1[j])] & t.b2[cast<i64>(s2[j])]) != 0 { return j; }
+                    var bm = t.b0[cast<i64>(s0[j])] & t.b1[cast<i64>(s1[j])] & t.b2[cast<i64>(s2[j])];
+                    if t.d3 >= 0 { bm = bm & t.b3[cast<i64>(bytes[j + t.d3])]; }
+                    if bm != 0 { return j; }
                     j = j + 1;
                 }
                 return length;
             }
-            if (t.b0[cast<i64>(s0[hit])] & t.b1[cast<i64>(s1[hit])] & t.b2[cast<i64>(s2[hit])]) != 0 { return hit; }
+            var bm = t.b0[cast<i64>(s0[hit])] & t.b1[cast<i64>(s1[hit])] & t.b2[cast<i64>(s2[hit])];
+            if t.d3 >= 0 { bm = bm & t.b3[cast<i64>(bytes[hit + t.d3])]; }
+            if bm != 0 { return hit; }
             at = hit + 1;
         }
         return length;
@@ -1051,6 +1151,7 @@ fn teddy_next(t: Teddy, bytes: []u8, start: i64) -> i64 {
             if hit >= limit { return length; }
             var bmask = t.b0[cast<i64>(s0[hit])] & t.b1[cast<i64>(s1[hit])];
             if t.d2 >= 0 { bmask = bmask & t.b2[cast<i64>(bytes[hit + t.d2])]; }
+            if t.d3 >= 0 { bmask = bmask & t.b3[cast<i64>(bytes[hit + t.d3])]; }
             if bmask != 0 { return hit; }
             at = hit + 1;
         }
@@ -1096,6 +1197,7 @@ fn teddy_scan_strings(t: Teddy, items: array::Array<string::String>, bytes: []u8
         var mask = t.b0[cast<i64>(bytes[at + t.d0])];
         if t.min_len >= 2 { mask = mask & t.b1[cast<i64>(bytes[at + t.d1])]; }
         if t.d2 >= 0 { mask = mask & t.b2[cast<i64>(bytes[at + t.d2])]; }
+        if t.d3 >= 0 { mask = mask & t.b3[cast<i64>(bytes[at + t.d3])]; }
         if mask != 0 and verify_teddy_strings_at(items, bytes, at, mask, t.fold) { return at; }
         at = at + 1;
     }

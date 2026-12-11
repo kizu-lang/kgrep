@@ -44,6 +44,14 @@ struct IgFallback {
     seq: i64,
     include: bool,
 }
+struct IgLitRule {
+    start: i64,
+    end: i64,
+    seq: i64,
+    key: u8,
+    include: bool,
+    directory: bool,
+}
 struct IgLayer {
     base: string::String,
     prefix: string::String,
@@ -57,6 +65,18 @@ struct IgLayer {
     ext_last_bits: [4]u64,
     anchored: IgTable,
     anchored_first_bits: [4]u64,
+    dir_children: IgTable,
+    dir_children_first_bits: [4]u64,
+    lit_buf: string::String,
+    name_suffix: array::Array<IgLitRule>,
+    name_suffix_last_bits: [4]u64,
+    max_name_suffix_seq: i64,
+    name_prefix: array::Array<IgLitRule>,
+    name_prefix_first_bits: [4]u64,
+    max_name_prefix_seq: i64,
+    path_prefix: array::Array<IgLitRule>,
+    path_prefix_first_bits: [4]u64,
+    max_path_prefix_seq: i64,
     fb_name_last: array::Array<IgFallback>,
     max_fb_name_last_seq: i64,
     fb_name_last_bits: [4]u64,
@@ -100,6 +120,8 @@ pub fn (move self: IgFallback) deinit(a: Allocator) -> void { self.glob.deinit(a
 pub fn (move self: IgLayer) deinit(a: Allocator) -> void {
     self.base.deinit(a); self.prefix.deinit(a);
     self.exact_name.deinit(a); self.ext_map.deinit(a); self.anchored.deinit(a);
+    self.dir_children.deinit(a); self.lit_buf.deinit(a);
+    self.name_suffix.deinit(a); self.name_prefix.deinit(a); self.path_prefix.deinit(a);
     self.fb_name_last.deinit(a); self.fb_name_first.deinit(a); self.fb_name_any.deinit(a);
     self.fb_path_first.deinit(a); self.fb_path_any.deinit(a);
     return;
@@ -122,6 +144,11 @@ fn ig_layer_new(a: Allocator, base: []u8, prefix: []u8, priority: i64) -> Failur
         exact_name: ig_table_new(a), exact_len_mask: 0, exact_last_bits: [4]u64{},
         ext_map: ig_table_new(a), ext_last_bits: [4]u64{},
         anchored: ig_table_new(a), anchored_first_bits: [4]u64{},
+        dir_children: ig_table_new(a), dir_children_first_bits: [4]u64{},
+        lit_buf: string::new_alloc(a),
+        name_suffix: array::new_alloc<IgLitRule>(a), name_suffix_last_bits: [4]u64{}, max_name_suffix_seq: -1,
+        name_prefix: array::new_alloc<IgLitRule>(a), name_prefix_first_bits: [4]u64{}, max_name_prefix_seq: -1,
+        path_prefix: array::new_alloc<IgLitRule>(a), path_prefix_first_bits: [4]u64{}, max_path_prefix_seq: -1,
         fb_name_last: array::new_alloc<IgFallback>(a), max_fb_name_last_seq: -1, fb_name_last_bits: [4]u64{},
         fb_name_first: array::new_alloc<IgFallback>(a), max_fb_name_first_seq: -1, fb_name_first_bits: [4]u64{},
         fb_name_any: array::new_alloc<IgFallback>(a), max_fb_name_any_seq: -1,
@@ -462,6 +489,40 @@ fn rule_matches_named(rule: Rule, path: []u8, known_name: []u8, is_dir: bool, fo
     return glob_match(rule.glob, basename(relative), fold);
 }
 
+fn ig_starts_norm(haystack: []u8, needle: []u8, norm_sep: bool) -> bool {
+    let m = mem::len(needle);
+    if mem::len(haystack) < m { return false; }
+    if !norm_sep { return equal(haystack[0..m], needle); }
+    for 0..m |i| {
+        var b = haystack[i];
+        if path_separator(b) { b = '/'; }
+        if b != needle[i] { return false; }
+    }
+    return true;
+}
+fn ig_add_lit_rule(a: Allocator, var layer: IgLayer, bucket_kind: i64, key_byte: u8, lit: []u8, seq: i64, include: bool, dir_only: bool) -> Failure!void {
+    let start = layer.lit_buf.len();
+    try layer.lit_buf.append_bytes_alloc(a, lit);
+    let end = layer.lit_buf.len();
+    let rule = IgLitRule {
+        start: start, end: end, seq: seq, key: key_byte, include: include, directory: dir_only,
+    };
+    if bucket_kind == 0 {
+        try layer.name_suffix.push_alloc(a, rule);
+        set_bit(var layer.name_suffix_last_bits, key_byte);
+        layer.max_name_suffix_seq = seq;
+    } else if bucket_kind == 1 {
+        try layer.name_prefix.push_alloc(a, rule);
+        set_bit(var layer.name_prefix_first_bits, key_byte);
+        layer.max_name_prefix_seq = seq;
+    } else {
+        try layer.path_prefix.push_alloc(a, rule);
+        set_bit(var layer.path_prefix_first_bits, key_byte);
+        layer.max_path_prefix_seq = seq;
+    }
+    return;
+}
+
 fn ig_layer_add_rule(a: Allocator, var layer: IgLayer, raw: []u8) -> Failure!void {
     if mem::len(raw) == 0 or raw[0] == '#' { return; }
     var end = mem::len(raw);
@@ -494,17 +555,27 @@ fn ig_layer_add_rule(a: Allocator, var layer: IgLayer, raw: []u8) -> Failure!voi
             glob.deinit(a);
             return;
         }
-        if glob.fast == GlobFast::Suffix and glob.literal.len() >= 2 {
-            var is_single_ext = false;
+        if glob.fast == GlobFast::Suffix and glob.literal.len() >= 1 {
             {
                 let lit = glob.literal.as_bytes();
-                if lit[0] == '.' and scan1(lit, 1, '.') == mem::len(lit) {
-                    set_bit(var layer.ext_last_bits, lit[mem::len(lit) - 1]);
+                let m = mem::len(lit);
+                if m >= 2 and lit[0] == '.' and scan1(lit, 1, '.') == m {
+                    set_bit(var layer.ext_last_bits, lit[m - 1]);
                     try ig_table_put(a, var layer.ext_map, lit, seq, include, glob.directory);
-                    is_single_ext = true;
+                } else {
+                    try ig_add_lit_rule(a, var layer, 0, lit[m - 1], lit, seq, include, glob.directory);
                 }
             }
-            if is_single_ext { glob.deinit(a); return; }
+            glob.deinit(a);
+            return;
+        }
+        if glob.fast == GlobFast::Prefix and glob.literal.len() >= 1 {
+            {
+                let lit = glob.literal.as_bytes();
+                try ig_add_lit_rule(a, var layer, 1, lit[0], lit, seq, include, glob.directory);
+            }
+            glob.deinit(a);
+            return;
         }
         if glob.has_last_bits {
             layer.max_fb_name_last_seq = seq;
@@ -534,6 +605,52 @@ fn ig_layer_add_rule(a: Allocator, var layer: IgLayer, raw: []u8) -> Failure!voi
         }
         glob.deinit(a);
         return;
+    } else {
+        let tlen = glob.tokens.len();
+        if tlen >= 2 and glob.tokens.get_or_panic(tlen - 1).kind == GKind::Star {
+            var head_bytes = true;
+            for 0..tlen - 1 |i| {
+                if glob.tokens.get_or_panic(i).kind != GKind::Byte { head_bytes = false; break; }
+            }
+            if head_bytes {
+                var head = string::new_alloc(a); defer head.deinit(a);
+                try head.reserve_alloc(a, tlen - 1);
+                for 0..tlen - 1 |i| { try head.append_byte_alloc(a, glob.tokens.get_or_panic(i).byte); }
+                let hbytes = head.as_bytes();
+                let hlen = mem::len(hbytes);
+                if hbytes[hlen - 1] == '/' {
+                    let dir = hbytes[0..hlen - 1];
+                    if mem::len(dir) > 0 {
+                        var dir_start: i64 = -1;
+                        {
+                            let pref = layer.prefix.as_bytes();
+                            if mem::len(pref) == 0 { dir_start = 0; }
+                            else if starts(dir, pref) and mem::len(dir) > mem::len(pref) { dir_start = mem::len(pref); }
+                        }
+                        if dir_start >= 0 {
+                            let tail = dir[dir_start..mem::len(dir)];
+                            set_bit(var layer.dir_children_first_bits, tail[0]);
+                            try ig_table_put(a, var layer.dir_children, tail, seq, include, glob.directory);
+                            glob.deinit(a);
+                            return;
+                        }
+                    }
+                } else {
+                    var key_start: i64 = -1;
+                    {
+                        let pref = layer.prefix.as_bytes();
+                        if mem::len(pref) == 0 { key_start = 0; }
+                        else if starts(hbytes, pref) and hlen > mem::len(pref) { key_start = mem::len(pref); }
+                    }
+                    if key_start >= 0 {
+                        let tail = hbytes[key_start..hlen];
+                        try ig_add_lit_rule(a, var layer, 2, tail[0], tail, seq, include, glob.directory);
+                        glob.deinit(a);
+                        return;
+                    }
+                }
+            }
+        }
     }
     if layer.prefix.len() == 0 and glob.has_first_bits {
         layer.max_fb_path_first_seq = seq;
@@ -547,7 +664,7 @@ fn ig_layer_add_rule(a: Allocator, var layer: IgLayer, raw: []u8) -> Failure!voi
 }
 
 fn ig_layer_load_file(handle: Io, a: Allocator, base: []u8, prefix: []u8, path: []u8, priority: i64) -> Failure!?IgLayer {
-    if fs::read_file_alloc(handle, a, path, mem::Limit::Bytes(4194304)) |text| {
+    if read_small_file_alloc(handle, a, path, 4194304) |text| {
         defer text.deinit(a);
         var layer = try ig_layer_new(a, base, prefix, priority); errdefer layer.deinit(a);
         let bytes = text.as_bytes();
@@ -671,6 +788,40 @@ fn ig_layer_match(layer: IgLayer, path: []u8, name: []u8, is_dir: bool) -> i64 {
             }
         }
         let first_ch = target_name[0];
+        if best_seq < layer.max_name_suffix_seq and has_bit(layer.name_suffix_last_bits, last_ch) {
+            let lbytes = layer.lit_buf.as_bytes();
+            var i = layer.name_suffix.len();
+            while i > 0 {
+                i = i - 1;
+                let r = layer.name_suffix.get_or_panic(i);
+                if r.seq <= best_seq { break; }
+                if r.key != last_ch { continue; }
+                if r.directory and !is_dir { continue; }
+                let m = r.end - r.start;
+                if nlen >= m and equal(target_name[nlen - m..nlen], lbytes[r.start..r.end]) {
+                    best_seq = r.seq;
+                    best_include = r.include;
+                    break;
+                }
+            }
+        }
+        if best_seq < layer.max_name_prefix_seq and has_bit(layer.name_prefix_first_bits, first_ch) {
+            let lbytes = layer.lit_buf.as_bytes();
+            var i = layer.name_prefix.len();
+            while i > 0 {
+                i = i - 1;
+                let r = layer.name_prefix.get_or_panic(i);
+                if r.seq <= best_seq { break; }
+                if r.key != first_ch { continue; }
+                if r.directory and !is_dir { continue; }
+                let m = r.end - r.start;
+                if nlen >= m and equal(target_name[0..m], lbytes[r.start..r.end]) {
+                    best_seq = r.seq;
+                    best_include = r.include;
+                    break;
+                }
+            }
+        }
         if best_seq < layer.max_fb_name_last_seq and has_bit(layer.fb_name_last_bits, last_ch) {
             var i = layer.fb_name_last.len();
             while i > 0 {
@@ -724,10 +875,32 @@ fn ig_layer_match(layer: IgLayer, path: []u8, name: []u8, is_dir: bool) -> i64 {
     }
     if rlen > 0 {
         let rel_first = relative[0];
+        var norm_sep = false;
+        comptime if std::target::is_windows() { norm_sep = true; }
+        var last_slash: i64 = -1;
+        if rlen > nlen and path_separator(relative[rlen - nlen - 1]) { last_slash = rlen - nlen - 1; }
         if layer.anchored.count > 0 and has_bit(layer.anchored_first_bits, rel_first) {
-            var norm_sep = false;
-            comptime if std::target::is_windows() { norm_sep = true; }
             ig_table_lookup(layer.anchored, relative, is_dir, norm_sep, var best_seq, var best_include);
+        }
+        if last_slash > 0 and layer.dir_children.count > 0 and has_bit(layer.dir_children_first_bits, rel_first) {
+            ig_table_lookup(layer.dir_children, relative[0..last_slash], is_dir, norm_sep, var best_seq, var best_include);
+        }
+        if best_seq < layer.max_path_prefix_seq and has_bit(layer.path_prefix_first_bits, rel_first) {
+            let lbytes = layer.lit_buf.as_bytes();
+            var i = layer.path_prefix.len();
+            while i > 0 {
+                i = i - 1;
+                let r = layer.path_prefix.get_or_panic(i);
+                if r.seq <= best_seq { break; }
+                if r.key != rel_first { continue; }
+                if r.directory and !is_dir { continue; }
+                let m = r.end - r.start;
+                if rlen >= m and last_slash < m and ig_starts_norm(relative, lbytes[r.start..r.end], norm_sep) {
+                    best_seq = r.seq;
+                    best_include = r.include;
+                    break;
+                }
+            }
         }
         if best_seq < layer.max_fb_path_first_seq and has_bit(layer.fb_path_first_bits, rel_first) {
             let rel_last = relative[rlen - 1];

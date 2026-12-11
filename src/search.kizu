@@ -9,6 +9,12 @@ pub fn (move self: Input) deinit() -> void { match self { Disk(file) => file.dei
 fn (var self: Input) read(handle: Io, var bytes: []u8) -> Failure!i64 {
     match self { Disk(file) => return file.read(handle, var bytes), Stdin => return io::read_stdin_some(handle, var bytes), }
 }
+fn (self: Input) metadata(handle: Io) -> Failure!?fs::FileMetadata {
+    match self { Disk(file) => return try file.metadata(handle), Stdin => return null, }
+}
+fn (self: Input) read_at(handle: Io, offset: u64, var bytes: []u8) -> Failure!i64 {
+    match self { Disk(file) => return file.read_at(handle, offset, var bytes), Stdin => return fs::Error::ReadFailed, }
+}
 
 fn record_match(shared: Shared) -> void {
     shared.matched.store(true, sync::Ordering::Release);
@@ -170,7 +176,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
                 }
                 at = end;
                 if need_line_num { state.line = state.line + 1; }
-                if scan.output.len() >= 65536 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
+                if scan.output.len() >= 1048576 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
             } else {
                 var stop = length;
                 if !eof { stop = rfind1(bytes, at, length, '\n'); }
@@ -229,7 +235,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
             }
             at = end;
             if need_line_num { state.line = state.line + 1; }
-            if scan.output.len() >= 65536 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
+            if scan.output.len() >= 1048576 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
         }
         return at;
     }
@@ -246,7 +252,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
         state.printed = state.printed + scan.output.len() - previous;
         at = end;
         if need_line_num { state.line = state.line + 1; }
-        if scan.output.len() >= 65536 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
+        if scan.output.len() >= 1048576 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
     }
     return at;
 }
@@ -294,6 +300,26 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
         let init_len = if explicit { 266240 } else { 65536 };
         try fill_zero_bytes(a, var worker.buffer, init_len);
     }
+    let early_stop = shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet;
+    var use_pread = false;
+    var known_size: i64 = -1;
+    var file_pos: i64 = 0;
+    if file.metadata(handle) |opt_meta| {
+        if opt_meta |meta| {
+            if meta.kind == fs::EntryKind::Directory { return fs::Error::IsDirectory; }
+            if meta.kind == fs::EntryKind::File {
+                use_pread = true;
+                if meta.size > 0 and meta.size <= 9223372036854775807 {
+                    known_size = cast<i64>(meta.size);
+                    if !early_stop and known_size > worker.buffer.len() and worker.buffer.len() < 266240 {
+                        let target = minimum(266240, known_size);
+                        let add = target - worker.buffer.len();
+                        try fill_zero_bytes(a, var worker.buffer, add);
+                    }
+                }
+            }
+        }
+    } else |_| {}
     let can_defer_nul = !shared.options.text and !explicit and !shared.options.invert and !shared.options.json and shared.options.mode != Mode::FilesWithout;
     var used = 0;
     var processed = 0;
@@ -308,15 +334,40 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
             if worker.buffer.len() < 266240 { additional = 266240 - worker.buffer.len(); }
             try fill_zero_bytes(a, var worker.buffer, additional);
         }
-        var got = 0;
+        var got: i64 = 0;
         {
             let writable = worker.buffer.as_mut_bytes();
             var want = mem::len(writable) - used;
-            if want >= 4096 { want = want - (want % 4096); }
-            got = try file.read(handle, var writable[used..used + want]);
+            if use_pread {
+                if known_size > 0 {
+                    let rem = known_size - file_pos;
+                    if rem <= 0 {
+                        got = 0;
+                    } else {
+                        if early_stop and first and want > 65536 { want = 65536; }
+                        if want > rem { want = rem; }
+                        else if want >= 4096 { want = want - (want % 4096); }
+                        got = try file.read_at(handle, cast<u64>(file_pos), var writable[used..used + want]);
+                        file_pos = file_pos + got;
+                    }
+                } else {
+                    if want >= 4096 { want = want - (want % 4096); }
+                    if file.read_at(handle, cast<u64>(file_pos), var writable[used..used + want]) |n| {
+                        got = n;
+                        file_pos = file_pos + got;
+                    } else |_| {
+                        use_pread = false;
+                        got = try file.read(handle, var writable[used..used + want]);
+                    }
+                }
+            } else {
+                if want >= 4096 { want = want - (want % 4096); }
+                got = try file.read(handle, var writable[used..used + want]);
+            }
         }
         used = used + got;
-        if got == 0 and used == 0 { break; }
+        let eof = got == 0 or (known_size > 0 and file_pos >= known_size);
+        if used == 0 and eof { break; }
         var keep = 0;
         if first {
             if !shared.options.text {
@@ -337,12 +388,12 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
         }
         {
             let storage = worker.buffer.as_bytes(); let bytes = storage[0..used];
-            processed = try scan_chunk(handle, a, shared, var worker.scan, var state, path, bytes, processed, base, got == 0);
+            processed = try scan_chunk(handle, a, shared, var worker.scan, var state, path, bytes, processed, base, eof);
             state.bytes = base + processed;
             comptime if std::target::is_windows() {
                 if state.binary { state.bytes = 0; state.stopped = true; }
             }
-            if got == 0 or state.stopped { break; }
+            if eof or state.stopped { break; }
             if state.defer_nul {
                 if check_deferred_nul(var state, bytes) { break; }
             }
