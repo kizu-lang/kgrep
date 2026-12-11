@@ -453,7 +453,7 @@ for name, flags in [
     ("qa3-p2-pcre-octal-escape", ["-P", "-c", r"a\011b", "qa3/octal"]),
     ("qa3-p2-pcre-octal-class", ["-P", "-ab", "-o", r"[\0-\07]", "qa3/octal"]),
 ]: case(name, *flags,
-        native_rg=not any(flag in {"-PU", "-P"} for flag in flags))
+        native_rg=not (name.startswith("qa3-p0") or any(flag in {"-PU", "-P"} for flag in flags)))
 for name, flags in [
     ("qa-p1-hyperlink-file-encoded", ["-Hn", "--color=always", "--hyperlink-format", "file", "hit", "qa/strange #%.txt"]),
     ("qa-p1-hyperlink-path-encoded", ["--color", "always", "--hyperlink-format", "x://{path}", "-l", "hit", "qa/strange #%.txt", "qa/odd q?&=+,;@$!'()*[]~.txt"]),
