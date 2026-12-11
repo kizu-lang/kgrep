@@ -41,7 +41,7 @@ resource struct Shared {
 }
 struct Scan {
     output: string::String, vm: Vm, dfa: DfaCache, spans: array::Array<Span>,
-    px: PxState, fancy: bool, caps: array::Array<i64>,
+    px: PxState, fancy: bool, chunk_ascii: bool, ascii_hint: i64, caps: array::Array<i64>,
     id: i64, claimed: bool, batch_needs_sep: bool, single_any_written: bool, local_matched: bool,
     totals: Totals,
 }
@@ -95,7 +95,7 @@ fn worker_new(a: Allocator, id: i64, init_buf_size: i64) -> Failure!Worker {
         dir_items: array::new_alloc<DirItem>(a),
         scan: Scan {
             output: string::new_alloc(a), vm: vm_new(a), dfa: dfa_new(a), spans: array::new_alloc<Span>(a),
-            px: px_state_new(a), fancy: false, caps: array::new_alloc<i64>(a),
+            px: px_state_new(a), fancy: false, chunk_ascii: false, ascii_hint: -1, caps: array::new_alloc<i64>(a),
             id: id, claimed: false, batch_needs_sep: false, single_any_written: false, local_matched: false, totals: totals_new(),
         },
     };
@@ -178,74 +178,90 @@ fn scheduler_pop_entry(a: Allocator, qalloc: Allocator, var s: Scheduler) -> Fai
 fn scheduler_donate(a: Allocator, shared: Shared, var local: array::Array<LocalTask>, allow_all: bool) -> Failure!void {
     if local.len() == 0 or (!allow_all and local.len() < 2) or shared.idle_workers.load(sync::Ordering::Relaxed) <= 0 { return; }
     let qalloc = mem::page_allocator();
-    var guard = shared.scheduler.lock(); defer guard.unlock();
-    let s = guard.borrow_mut();
-    if s.waiting <= 0 { return; }
-    var count = minimum(16, local.len() / 2);
-    if allow_all { count = minimum(16, local.len()); }
-    if count <= 0 { return; }
-    for 0..count |_| {
-        try local.swap(0, local.len() - 1);
-        let item = local.pop_or_panic(); defer item.deinit(a);
-        try scheduler_push_entry(qalloc, var s, item);
+    var wake_all = false;
+    var wake_n: i64 = 0;
+    {
+        var guard = shared.scheduler.lock(); defer guard.unlock();
+        let s = guard.borrow_mut();
+        if s.waiting <= 0 { return; }
+        var count = minimum(16, local.len() / 2);
+        if allow_all { count = minimum(16, local.len()); }
+        if count <= 0 { return; }
+        for 0..count |_| {
+            try local.swap(0, local.len() - 1);
+            let item = local.pop_or_panic(); defer item.deinit(a);
+            try scheduler_push_entry(qalloc, var s, item);
+        }
+        if count >= s.waiting { wake_all = true; }
+        else { wake_n = count; }
     }
-    if count >= s.waiting { shared.wake.notify_all(); }
-    else { for 0..count |_| { shared.wake.notify_one(); } }
+    if wake_all { shared.wake.notify_all(); }
+    else { for 0..wake_n |_| { shared.wake.notify_one(); } }
     return;
 }
 fn scheduler_donate_files(a: Allocator, shared: Shared, var batches: array::Array<LocalTask>) -> Failure!void {
     if batches.len() == 0 { return; }
     let qalloc = mem::page_allocator();
     let count = batches.len();
-    var guard = shared.scheduler.lock(); defer guard.unlock();
-    let s = guard.borrow_mut();
-    while batches.pop() |item| {
-        defer item.deinit(a);
-        try scheduler_push_entry(qalloc, var s, item);
+    var wake_all = false;
+    var wake_n: i64 = 0;
+    {
+        var guard = shared.scheduler.lock(); defer guard.unlock();
+        let s = guard.borrow_mut();
+        while batches.pop() |item| {
+            defer item.deinit(a);
+            try scheduler_push_entry(qalloc, var s, item);
+        }
+        if s.waiting > 0 {
+            if count >= s.waiting { wake_all = true; }
+            else { wake_n = count; }
+        }
     }
-    if s.waiting > 0 {
-        if count >= s.waiting { shared.wake.notify_all(); }
-        else { for 0..count |_| { shared.wake.notify_one(); } }
-    }
+    if wake_all { shared.wake.notify_all(); }
+    else { for 0..wake_n |_| { shared.wake.notify_one(); } }
     return;
 }
 fn scheduler_take_batch(a: Allocator, shared: Shared, var local: array::Array<LocalTask>) -> Failure!bool {
     let qalloc = mem::page_allocator();
-    var guard = shared.scheduler.lock(); defer guard.unlock();
-    while true {
-        if shared.stop.load(sync::Ordering::Acquire) { return false; }
-        {
-            let s = guard.borrow_mut();
-            if s.entries.len() > 0 {
-                let want = maximum(1, minimum(4, s.entries.len() / maximum(1, s.jobs)));
-                for 0..want |taken| {
-                    if try scheduler_pop_entry(a, qalloc, var s) |task| {
-                        let is_file_batch = task.kind == 1;
-                        errdefer task.deinit(a);
-                        try local.push_alloc(a, move task);
-                        if is_file_batch and taken == 0 { break; }
-                    } else { break; }
+    var wake_all = false;
+    {
+        var guard = shared.scheduler.lock(); defer guard.unlock();
+        while true {
+            if shared.stop.load(sync::Ordering::Acquire) { return false; }
+            {
+                let s = guard.borrow_mut();
+                if s.entries.len() > 0 {
+                    let want = maximum(1, minimum(6, s.entries.len() / maximum(1, s.jobs)));
+                    for 0..want |taken| {
+                        if try scheduler_pop_entry(a, qalloc, var s) |task| {
+                            let is_file_batch = task.kind == 1;
+                            errdefer task.deinit(a);
+                            try local.push_alloc(a, move task);
+                            if is_file_batch and taken == 0 { break; }
+                        } else { break; }
+                    }
+                    return local.len() > 0;
                 }
-                return local.len() > 0;
+                if s.finished { return false; }
+                s.waiting = s.waiting + 1;
+                let _ = shared.idle_workers.fetch_add(1, sync::Ordering::Relaxed);
+                if s.waiting >= s.jobs {
+                    s.finished = true;
+                    s.waiting = s.waiting - 1;
+                    let _ = shared.idle_workers.fetch_sub(1, sync::Ordering::Relaxed);
+                    wake_all = true;
+                    break;
+                }
             }
-            if s.finished { return false; }
-            s.waiting = s.waiting + 1;
-            let _ = shared.idle_workers.fetch_add(1, sync::Ordering::Relaxed);
-            if s.waiting >= s.jobs {
-                s.finished = true;
+            shared.wake.wait<Scheduler>(var guard);
+            {
+                let s = guard.borrow_mut();
                 s.waiting = s.waiting - 1;
                 let _ = shared.idle_workers.fetch_sub(1, sync::Ordering::Relaxed);
-                shared.wake.notify_all();
-                return false;
             }
         }
-        shared.wake.wait<Scheduler>(var guard);
-        {
-            let s = guard.borrow_mut();
-            s.waiting = s.waiting - 1;
-            let _ = shared.idle_workers.fetch_sub(1, sync::Ordering::Relaxed);
-        }
     }
+    if wake_all { shared.wake.notify_all(); }
     return false;
 }
 fn ensure_file_sep(a: Allocator, shared: Shared, var scan: Scan, var state: FileState) -> Failure!void {
@@ -289,37 +305,41 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
         return;
     }
     errdefer stop_all(shared);
-    var guard = shared.writer.lock(); defer guard.unlock();
-    while true {
-        if shared.stop.load(sync::Ordering::Acquire) { return io::Error::WriteFailed; }
-        {
-            let writer = guard.borrow_mut();
-            if writer.active < 0 or writer.active == worker.id { break; }
-            writer.waiters = writer.waiters + 1;
-        }
-        shared.output_wake.wait<Writer>(var guard);
-        {
-            let writer = guard.borrow_mut();
-            writer.waiters = writer.waiters - 1;
-        }
-    }
+    var wake_out = false;
     {
-        let writer = guard.borrow_mut();
-        if !last { writer.active = worker.id; worker.claimed = true; }
-        if worker.batch_needs_sep and writer.any_output { try write_file_sep(handle, shared); }
-        worker.batch_needs_sep = false;
-        if shared.options.null_data and !shared.options.json { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
-        if worker.output.len() > 0 {
-            try io::write_stdout(handle, worker.output.as_bytes());
-            writer.any_output = true;
-            worker.output.clear();
+        var guard = shared.writer.lock(); defer guard.unlock();
+        while true {
+            if shared.stop.load(sync::Ordering::Acquire) { return io::Error::WriteFailed; }
+            {
+                let writer = guard.borrow_mut();
+                if writer.active < 0 or writer.active == worker.id { break; }
+                writer.waiters = writer.waiters + 1;
+            }
+            shared.output_wake.wait<Writer>(var guard);
+            {
+                let writer = guard.borrow_mut();
+                writer.waiters = writer.waiters - 1;
+            }
         }
-        if last and worker.claimed {
-            writer.active = -1;
-            worker.claimed = false;
-            if writer.waiters > 0 { shared.output_wake.notify_all(); }
+        {
+            let writer = guard.borrow_mut();
+            if !last { writer.active = worker.id; worker.claimed = true; }
+            if worker.batch_needs_sep and writer.any_output { try write_file_sep(handle, shared); }
+            worker.batch_needs_sep = false;
+            if shared.options.null_data and !shared.options.json { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
+            if worker.output.len() > 0 {
+                try io::write_stdout(handle, worker.output.as_bytes());
+                writer.any_output = true;
+                worker.output.clear();
+            }
+            if last and worker.claimed {
+                writer.active = -1;
+                worker.claimed = false;
+                if writer.waiters > 0 { wake_out = true; }
+            }
         }
     }
+    if wake_out { shared.output_wake.notify_all(); }
     return;
 }
 fn output_finish_file(handle: Io, a: Allocator, shared: Shared, var worker: Scan) -> Failure!void {
@@ -330,11 +350,15 @@ fn output_finish_file(handle: Io, a: Allocator, shared: Shared, var worker: Scan
 }
 fn output_release(shared: Shared, var worker: Scan) -> void {
     if worker.claimed {
-        var guard = shared.writer.lock(); defer guard.unlock();
-        let writer = guard.borrow_mut();
-        writer.active = -1;
-        worker.claimed = false;
-        if writer.waiters > 0 { shared.output_wake.notify_all(); }
+        var wake_out = false;
+        {
+            var guard = shared.writer.lock(); defer guard.unlock();
+            let writer = guard.borrow_mut();
+            writer.active = -1;
+            worker.claimed = false;
+            if writer.waiters > 0 { wake_out = true; }
+        }
+        if wake_out { shared.output_wake.notify_all(); }
     }
     return;
 }

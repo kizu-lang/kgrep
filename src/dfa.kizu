@@ -116,6 +116,10 @@ fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes:
 }
 fn regex_has_from(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes: []u8, start_at: i64, skip_req: bool) -> Failure!bool {
     if regex.start < 0 { return false; }
+    let length = mem::len(bytes);
+    if regex.class_run_min > 0 and start_at < length and (!regex.class_run_ascii_only or utf8_is_ascii_chunk(bytes[start_at..length])) {
+        return class_run_scan(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_bits, regex.class_run_min, bytes, start_at) < length;
+    }
     if !skip_req and !required_present(regex, bytes, start_at) { return false; }
     if cache.disabled or !regex.dfa_ok { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
     while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
@@ -126,12 +130,12 @@ fn regex_has_from(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, b
     }
     var state = 0;
     if cache.states.get_or_panic(state).accept { return true; }
-    let length = mem::len(bytes);
+    let has_cand = regex.prefix.len() > 0 or regex.prefix_multi.count >= 2 or regex.prefix_teddy.active or regex.first_count > 0;
     var at = start_at;
     var step_base = start_at;
     var prefiltered = start_at > 0;
     while at < length {
-        if state == 0 {
+        if state == 0 and has_cand {
             if prefiltered { prefiltered = false; }
             else {
                 let jumped = regex_candidate(regex, bytes, at);
@@ -141,25 +145,40 @@ fn regex_has_from(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, b
                 if at >= length { return false; }
             }
         }
-        let edge = state * 256 + cast<i64>(bytes[at]);
-        var next = cache.edges.get_or_panic(edge);
-        if next < 0 {
-            cache.steps_since_flush = cache.steps_since_flush + (at - step_base) + 1;
-            step_base = at + 1;
-            vm.generation = vm.generation + 1; vm.next.clear(a);
-            let set = cache.states.get_or_panic(state);
-            for 0..set.count |i| {
-                let instruction = regex.code.get_or_panic(cache.members.get_or_panic(set.offset + i));
-                if instruction.op == Op::Class and has_bit(instruction.bits, bytes[at]) {
-                    try closure(a, regex, var vm, ThreadState { pc: instruction.x, start: 0 }, bytes, at + 1, true);
+        var next: i64 = -1;
+        {
+            let edges = cache.edges.as_slice();
+            let states = cache.states.as_slice();
+            while at < length {
+                let nst = edges[state * 256 + cast<i64>(bytes[at])];
+                if nst < 0 { next = -1; break; }
+                state = nst;
+                if states[state].accept {
+                    cache.steps_since_flush = cache.steps_since_flush + (at - step_base) + 1;
+                    return true;
                 }
+                at = at + 1;
+                if state == 0 and has_cand { next = 0; break; }
             }
-            try closure(a, regex, var vm, ThreadState { pc: regex.start, start: 0 }, bytes, at + 1, true);
-            let flushes_before = cache.flushes;
-            next = try intern_dfa(a, regex, var vm, var cache, bytes);
-            if next < 0 { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
-            if cache.flushes == flushes_before { try cache.edges.set(edge, next); }
         }
+        if at >= length { break; }
+        if next == 0 { continue; }
+        let edge = state * 256 + cast<i64>(bytes[at]);
+        cache.steps_since_flush = cache.steps_since_flush + (at - step_base) + 1;
+        step_base = at + 1;
+        vm.generation = vm.generation + 1; vm.next.clear(a);
+        let set = cache.states.get_or_panic(state);
+        for 0..set.count |i| {
+            let instruction = regex.code.get_or_panic(cache.members.get_or_panic(set.offset + i));
+            if instruction.op == Op::Class and has_bit(instruction.bits, bytes[at]) {
+                try closure(a, regex, var vm, ThreadState { pc: instruction.x, start: 0 }, bytes, at + 1, true);
+            }
+        }
+        try closure(a, regex, var vm, ThreadState { pc: regex.start, start: 0 }, bytes, at + 1, true);
+        let flushes_before = cache.flushes;
+        next = try intern_dfa(a, regex, var vm, var cache, bytes);
+        if next < 0 { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
+        if cache.flushes == flushes_before { try cache.edges.set(edge, next); }
         state = next;
         if cache.states.get_or_panic(state).accept {
             cache.steps_since_flush = cache.steps_since_flush + (at - step_base) + 1;

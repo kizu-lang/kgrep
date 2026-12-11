@@ -994,6 +994,131 @@ def main():
                     if not ok:
                         failures.append(f"readat-{pf_name}-j{jobs}")
                         print("FAIL readat", pf_name, jobs, "rc:", c1, cj, "lens:", len(o1), len(oj), ej[:300])
+            opt4_uni = root / "opt4_uni"
+            opt4_uni.mkdir(parents=True, exist_ok=True)
+            ascii_filler = ("short_id = alpha + beta + 12345;\n" * 1200)
+            ascii_match = "very_long_ascii_identifier_name = 9876543210;\nfoo bar baz\n"
+            (opt4_uni / "pure_ascii.txt").write_bytes((ascii_filler + ascii_match + ascii_filler).encode())
+            late_utf8 = (
+                ("short_id = x + y;\n" * 4200)
+                + "日本語識別子テスト文字列長い名前です十八文字以上\n"
+                + "Ελληνικά_αναγνωριστικό_12345 = 1\n"
+                + "Кириллица_идентификатор_99 = 2\n"
+                + "Ελληνικά word\n"
+                + "arabic_digits ١٢٣٤٥\n"
+                + "nbsp\u00a0here\n"
+                + "\u212aelvin_temp \u017fhort_word\n"
+                + ("short_id = z + w;\n" * 12000)
+                + "another_very_long_ascii_word_after_256k = 42;\n"
+                + "foo\n"
+            )
+            (opt4_uni / "mixed_late_utf8.txt").write_bytes(late_utf8.encode("utf-8"))
+            uni_cases = [
+                ("uni-w18-count", ["-c", r"\w{18,}"]),
+                ("uni-w18-lines", ["-n", r"\w{18,}"]),
+                ("uni-w18-only", ["-o", r"\w{18,}"]),
+                ("uni-wplus-count", ["-c", r"\w+"]),
+                ("uni-dplus-count", ["-c", r"\d+"]),
+                ("uni-splus-count", ["-c", r"\s+"]),
+                ("uni-boundary-ascii", ["-n", r"\bfoo\b"]),
+                ("uni-boundary-greek", ["-n", r"\bΕλληνικά\b"]),
+                ("uni-fold-kelvin", ["-i", "-c", "kelvin"]),
+                ("uni-fold-longs", ["-i", "-c", "short_word"]),
+                ("nouni-bigW5", ["--no-unicode", "-c", r"\W{5,}"]),
+            ]
+            for uname, uflags in uni_cases:
+                for target in ("opt4_uni/pure_ascii.txt", "opt4_uni/mixed_late_utf8.txt", "opt4_uni"):
+                    c1, o1, e1 = run(binary, ["--sort", "none", "-j", "1", *uflags, target], root)
+                    c8, o8, e8 = run(binary, ["--sort", "none", "-j", "8", *uflags, target], root)
+                    ok = c1 == c8 and sorted(o1.splitlines()) == sorted(o8.splitlines())
+                    if rg:
+                        cr, or_, _ = run(rg, [*uflags, target], root)
+                        ok = ok and c1 == cr and sorted(o1.splitlines()) == sorted(or_.splitlines())
+                    tlabel = target.replace("/", "-")
+                    reports.append(dict(name=f"opt4-{uname}-{tlabel}", passed=ok))
+                    if not ok:
+                        failures.append(f"opt4-{uname}-{tlabel}")
+                        print("FAIL opt4-uni", uname, target, c1, c8, e1[:200], e8[:200])
+            opt4_pcre = root / "opt4_pcre"
+            opt4_pcre.mkdir(parents=True, exist_ok=True)
+            pcre_text = (
+                "filler line without hits\n" * 400
+                + "PyObject_New(x)\n"
+                + "PyObject *ptr = NULL;\n"
+                + "PyDict_New()\n"
+                + "foobar and bazbar and foobar\n"
+                + "alpha_y alpha_x beta_z beta_x\n"
+                + "PYOBJECT_UPPER\n"
+                + "kelvin_1 and \u212aelvin_2\n"
+                + "dup_word dup_word\n"
+                + "dup_abc dup_abc\n"
+                + "PyObject\n_next\n"
+            )
+            (opt4_pcre / "sample.txt").write_bytes(pcre_text.encode("utf-8"))
+            rg_has_pcre2 = False
+            if rg:
+                rc_probe, _, _ = run(rg, ["-P", "a(?=b)", "opt4_pcre/sample.txt"], root)
+                rg_has_pcre2 = rc_probe in (0, 1)
+            pcre_cases = [
+                ("la-count", ["-P", "-c", r"PyObject(?=_)"], 0, [b"1"]),
+                ("la-lines", ["-P", "-n", r"PyObject(?=_)"], 0, [b"401:PyObject_New(x)"]),
+                ("la-only", ["-P", "-o", r"PyObject(?=_)"], 0, [b"PyObject"]),
+                ("lb-lines", ["-P", "-n", r"(?<=foo)bar"], 0, [b"404:foobar and bazbar and foobar"]),
+                ("lb-only", ["-P", "-o", r"(?<=foo)bar"], 0, [b"bar", b"bar"]),
+                ("alt-nla", ["-P", "-n", r"(?:alpha|beta)(?!_x)"], 0, [b"405:alpha_y alpha_x beta_z beta_x"]),
+                ("fold-la", ["-P", "-i", "-n", r"pyobject(?=_)"], 0, [b"401:PyObject_New(x)", b"406:PYOBJECT_UPPER"]),
+                ("fold-kelvin-la", ["-P", "-i", "-n", r"kelvin(?=_)"], 0, ["407:kelvin_1 and \u212aelvin_2".encode("utf-8")]),
+                ("backref-plain", ["-P", "-n", r"(\w+) \1"], 0, [b"408:dup_word dup_word", b"409:dup_abc dup_abc"]),
+                ("backref-pref", ["-P", "-n", r"dup_(\w+) dup_\1"], 0, [b"408:dup_word dup_word", b"409:dup_abc dup_abc"]),
+                ("ml-la", ["-P", "-U", "-n", r"PyObject(?=\n_next)"], 0, [b"410:PyObject"]),
+            ]
+            for pname, pflags, exp_rc, exp_lines in pcre_cases:
+                c1, o1, e1 = run(binary, ["-j", "1", *pflags, "opt4_pcre/sample.txt"], root)
+                c8, o8, e8 = run(binary, ["-j", "8", *pflags, "opt4_pcre/sample.txt"], root)
+                ok = c1 == exp_rc and c8 == exp_rc and o1.splitlines() == exp_lines and o8 == o1
+                if rg_has_pcre2:
+                    cr, or_, _ = run(rg, [*pflags, "opt4_pcre/sample.txt"], root)
+                    ok = ok and c1 == cr and o1 == or_
+                reports.append(dict(name=f"opt4-pcre-{pname}", passed=ok))
+                if not ok:
+                    failures.append(f"opt4-pcre-{pname}")
+                    print("FAIL opt4-pcre", pname, c1, c8, o1[:200], e1[:200])
+            opt4_nul = root / "opt4_nul"
+            opt4_nul.mkdir(parents=True, exist_ok=True)
+            (opt4_nul / "nul_16k.bin").write_bytes(b"hit_early\n" + b"a\n" * 8192 + b"\x00" + b"hit_after16k\n")
+            (opt4_nul / "nul_300k.bin").write_bytes(b"hit_early\n" + b"a\n" * 150000 + b"\x00" + b"hit_after300k\n")
+            (opt4_nul / "big_2m_clean.txt").write_bytes(b"a\n" * 1100000 + b"hit_tail\n")
+            (opt4_nul / "big_2m_nul300k.bin").write_bytes(b"a\n" * 150000 + b"\x00" + b"a\n" * 950000 + b"hit_tail\n")
+            nul_walk_cases = [
+                ("walk-l-early", ["-l", "hit_early", "opt4_nul"]),
+                ("walk-q-early", ["-q", "hit_early", "opt4_nul"]),
+                ("walk-l-after16k", ["-l", "hit_after16k", "opt4_nul"]),
+                ("walk-q-after16k", ["-q", "hit_after16k", "opt4_nul"]),
+                ("walk-l-after300k", ["-l", "hit_after300k", "opt4_nul"]),
+                ("walk-q-after300k", ["-q", "hit_after300k", "opt4_nul"]),
+                ("walk-l-tail", ["-l", "hit_tail", "opt4_nul"]),
+                ("walk-q-tail", ["-q", "hit_tail", "opt4_nul"]),
+                ("walk-without-early", ["--files-without-match", "hit_early", "opt4_nul"]),
+            ]
+            if os.name != "nt":
+                nul_walk_cases.extend([
+                    ("explicit-l-nul16k", ["-l", "hit_early", "opt4_nul/nul_16k.bin"]),
+                    ("explicit-q-nul16k", ["-q", "hit_early", "opt4_nul/nul_16k.bin"]),
+                    ("explicit-l-nul300k", ["-l", "hit_after300k", "opt4_nul/nul_300k.bin"]),
+                    ("explicit-l-2m-clean", ["-l", "hit_tail", "opt4_nul/big_2m_clean.txt"]),
+                    ("explicit-l-2m-nul300k", ["-l", "hit_tail", "opt4_nul/big_2m_nul300k.bin"]),
+                ])
+            for nname, nflags in nul_walk_cases:
+                c1, o1, e1 = run(binary, ["--sort", "none", "-j", "1", *nflags], root)
+                c8, o8, e8 = run(binary, ["--sort", "none", "-j", "8", *nflags], root)
+                ok = c1 == c8 and sorted(o1.splitlines()) == sorted(o8.splitlines())
+                if rg:
+                    cr, or_, _ = run(rg, [*nflags], root)
+                    ok = ok and c1 == cr and sorted(o1.splitlines()) == sorted(or_.splitlines())
+                reports.append(dict(name=f"opt4-nul-{nname}", passed=ok))
+                if not ok:
+                    failures.append(f"opt4-nul-{nname}")
+                    print("FAIL opt4-nul", nname, c1, c8, o1[:200], e1[:200])
     if args.record_goldens:
         golden_path.write_text(json.dumps(goldens, indent=2) + "\n")
         print(f"Recorded {len(goldens)} independent goldens from {subprocess.check_output([rg, '--version']).decode().splitlines()[0]}")
