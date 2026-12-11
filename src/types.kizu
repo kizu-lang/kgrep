@@ -63,15 +63,20 @@ fn type_defs_fill(a: Allocator, options: Options, var defs: array::Array<TypeDef
         let colon = scan1(body, 0, ':');
         if colon == 0 or colon >= mem::len(body) { return AppError::InvalidTypeDef; }
         let name = body[0..colon];
+        if !type_name_valid(name) { return AppError::InvalidTypeDef; }
         let rest = body[colon + 1..mem::len(body)];
-        if starts(rest, "include:") {
-            let list = rest[8..mem::len(rest)];
+        let second = scan1(rest, 0, ':');
+        if second < mem::len(rest) {
+            if !equal(rest[0..second], "include") { return AppError::InvalidTypeDef; }
+            let list = rest[second + 1..mem::len(rest)];
+            if mem::len(list) == 0 or scan1(list, 0, ':') < mem::len(list) { return AppError::InvalidTypeDef; }
             var collected = string::new_alloc(a); defer collected.deinit(a);
             var p = 0;
-            while p < mem::len(list) {
+            while p <= mem::len(list) {
                 let comma = scan1(list, p, ',');
+                if comma == p { return AppError::InvalidTypeDef; }
                 let other = type_find(defs, list[p..comma]);
-                if other < 0 { return AppError::UnknownType; }
+                if other < 0 { return AppError::InvalidTypeDef; }
                 if defs.at(other) |d| { try collected.append_bytes_alloc(a, d.globs.as_bytes()); }
                 p = comma + 1;
             }
@@ -85,9 +90,20 @@ fn type_defs_fill(a: Allocator, options: Options, var defs: array::Array<TypeDef
     } }
     return;
 }
+fn type_name_valid(name: []u8) -> bool {
+    if mem::len(name) == 0 or equal(name, "all") { return false; }
+    for 0..mem::len(name) |i| {
+        let b = name[i];
+        if !((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b >= 0x80) { return false; }
+    }
+    return true;
+}
 fn type_filter_build(a: Allocator, options: Options) -> Failure!TypeFilter {
     var filter = type_filter_empty(a); errdefer filter.deinit(a);
-    if options.type_sel.len() == 0 { return move filter; }
+    if options.type_sel.len() == 0 {
+        if options.type_defs.len() > 0 { var checked = try type_defs_build(a, options); checked.deinit(a); }
+        return move filter;
+    }
     var defs = try type_defs_build(a, options); defer defs.deinit(a);
     filter.active = true;
     for 0..options.type_sel.len() |i| { if options.type_sel.at(i) |sel_value| {

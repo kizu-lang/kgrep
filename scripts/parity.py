@@ -11,6 +11,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 
@@ -344,6 +345,54 @@ for name, flags in [
     ("hyperlink-single", ["--color", "always", "--hyperlink-format", "grep+", "-n", "foo", "w2/a.txt"]),
 ]: case(name, *flags, posix_only=True)
 
+for name, flags in [
+    ("qa-p0-parallel-list-nul", ["-j8", "-l", "^hit$", "qa/large-l"]), ("qa-p0-parallel-quiet-nul", ["-j8", "-q", "^hit$", "qa/large-l"]),
+    ("qa-p0-serial-list-nul", ["-j1", "-l", "^hit$", "qa/large-l"]), ("qa-p0-serial-quiet-nul", ["-j1", "-q", "^hit$", "qa/large-l"]),
+    ("qa-p0-parallel-count-nul", ["-j8", "-c", "^hit$", "qa/large-l"]), ("qa-p0-parallel-without-nul", ["-j8", "--files-without-match", "^hit$", "qa/large-l"]),
+    ("qa-p0-ml-lookahead-only", ["-PUon", r"foo(?=\nbar)", "qa/look"]), ("qa-p0-ml-lookahead-json", ["-PU", "--json", r"foo(?=\nbar)", "qa/look"]),
+    ("qa-p0-ml-lookahead-replace", ["-PU", "-r", "<$0>", r"foo(?=\nbar)", "qa/look"]), ("qa-p0-ml-lookbehind", ["-PUon", r"(?<=foo\n)bar", "qa/look"]),
+    ("qa-p0-ml-crlf-only", ["-U", "--crlf", "-no", r"a\r?\nb$", "qa/cr"]), ("qa-p0-ml-crlf-json", ["-U", "--crlf", "--json", r"a\r?\nb$", "qa/cr"]),
+    ("qa-p0-ml-crlf-start", ["-U", "--crlf", "-c", "^", "qa/cr"]), ("qa-p0-ml-crlf-dot", ["-U", "--crlf", "-n", r"a.?.?b", "qa/cr"]),
+    ("qa-p0-nul-data-dot", ["--null-data", "-o", "a.b", "qa/plain-nul"]), ("qa-p0-nul-data-class", ["--null-data", "-o", r"[^\n]+", "qa/plain-nul"]),
+    ("qa-p0-nul-data-utf16", ["-E", "utf-16le", "--null-data", "-H", "a", "qa/bomnull"]), ("qa-p0-nul-data-end", ["--null-data", "-n", "a$", "qa/plain-nul"]),
+    ("qa-p0-nul-data-start", ["--null-data", "-n", "^b", "qa/plain-nul"]), ("qa-p0-nul-data-line", ["--null-data", "-x", "ab", "qa/nd2"]),
+    ("qa-p0-nul-data-json", ["--null-data", "--json", "cd", "qa/nd2"]), ("qa-p0-nul-data-invert", ["--null-data", "-v", "xy", "qa/nd2"]),
+    ("qa-p1-auto-named-backref", ["--engine", "auto", "-ino", r"(?P<n>\w+)\s+\k<n>", "qa/px"]),
+    ("qa-p1-hybrid-named-backref", ["--auto-hybrid-regex", "-ino", r"(?P<n>\w+)\s+\k<n>", "qa/px"]),
+    ("qa-p1-default-stacked", ["-n", "a++a", "qa/px"]), ("qa-p1-auto-stacked", ["--engine", "auto", "-n", "a++a", "qa/px"]),
+    ("qa-p1-pcre-possessive", ["-P", "-n", "a++a", "qa/px"]), ("qa-p1-default-stacked-counted", ["-o", "a{2}{2}", "qa/px"]),
+    ("qa-p1-default-stacked-star", ["-o", "a+*", "qa/px"]), ("qa-p1-auto-counted-possessive", ["--engine", "auto", "-o", "a{2}+", "qa/px"]),
+    ("qa-p1-default-posix-class", ["-o", "[[:alpha:]]+", "qa/px"]), ("qa-p1-default-hex-brace", ["-o", r"\x{61}+", "qa/px"]),
+    ("qa-p1-ml-passthru", ["-U", "--passthru", r"a\nb", "qa/pass"]), ("qa-p1-ml-passthru-numbers", ["-U", "--passthru", "-n", r"a\nb", "qa/pass"]),
+    ("qa-p1-ml-trim", ["-U", "--trim", r"a\n b", "qa/trim"]), ("qa-p1-ml-max-columns", ["-U", "-M1", r"a\nb", "qa/two"]),
+    ("qa-p1-ml-preview-replace", ["-U", "-M3", "--max-columns-preview", "-r", "1234", "abc", "qa/col"]),
+    ("qa-p1-preview-replace", ["-M3", "--max-columns-preview", "-r", "1234", "abc", "qa/col"]),
+    ("qa-p1-omit-replace", ["-M3", "-r", "1234", "ab", "qa/col"]),
+    ("qa-p1-ml-empty-count", ["-U", "-c", "^|$", "qa/two"]), ("qa-p1-ml-empty-replace", ["-U", "-nob", "-r", "XX", "^|$", "qa/two"]),
+    ("qa-p1-ml-empty-json", ["-U", "--json", "-r", "XX", "^|$", "qa/two"]), ("qa-p1-ml-eof-count", ["-U", "-c", "$", "qa/nn"]),
+    ("qa-p1-ml-eof-lines", ["-U", "-n", "$", "qa/nn"]), ("qa-p1-ml-eof-json", ["-U", "--json", "$", "qa/nn"]),
+    ("qa-p1-ml-adjacent-dedupe", ["-U", "-c", "a|$", "qa/two"]), ("qa-p1-ml-start-count", ["-U", "-c", "^", "qa/t3"]),
+    ("qa-p1-parallel-text-bom", ["-j8", "-anob", "hit", "qa/parallel-bom"]), ("qa-p1-serial-text-bom", ["-j1", "-anob", "hit", "qa/parallel-bom"]),
+    ("qa-p1-zip-plain-gz", ["-z", "hit", "qa/plain.gz"]), ("qa-p1-zip-bad-magic", ["-z", "hit", "qa/bad-magic.gz"]),
+    ("qa-p1-zip-truncated", ["-zHn", "hit", "qa/truncate.gz"]),
+    ("qa-p1-glob-max-filesize", ["-g", "long.bin", "--max-filesize", "100", "-l", "hit", "qa/walk"]),
+    ("qa-p1-glob-max-filesize-fits", ["-g", "long.bin", "--max-filesize", "2000", "-l", "hit", "qa/walk"]),
+    ("qa-p1-type-add-unknown-include", ["--type-add", "qa:include:qb", "hit", "qa/typo"]),
+    ("qa-p1-type-add-bad-name", ["--type-add", "bad-name:*.txt", "-tbad-name", "hit", "qa/typo"]),
+    ("qa-p1-type-add-empty-include", ["--type-add", "qa:include:", "-tqa", "hit", "qa/typo"]),
+    ("qa-p1-type-add-trailing-comma", ["--type-add", "qa:include:rust,", "hit", "qa/typo"]),
+    ("qa-p1-type-add-extra-colon", ["--type-add", "qa:*.x:y", "hit", "qa/typo"]),
+    ("qa-p1-type-add-valid-include", ["--type-add", "qa:include:rust,c", "-tqa", "--files", "qa/walk"]),
+    ("qa-p2-pcre-linebreak", ["-P", "-o", r"\R", "qa/px"]), ("qa-p2-pcre-linebreak-ml", ["-PU", "-o", r"a\Rb", "qa/cr"]),
+    ("qa-p2-pcre-backtrack", ["-P", "-x", "(a+)+b", "qa/backtrack"]),
+]: case(name, *flags,
+        native_rg=not any(flag in {"-P", "-PU", "-PUon", "--engine", "--auto-hybrid-regex", "-z", "-zHn"} for flag in flags),
+        posix_only="qa/large-l" in flags)
+for name, flags in [
+    ("qa-p1-hyperlink-file-encoded", ["-Hn", "--color=always", "--hyperlink-format", "file", "hit", "qa/strange #%.txt"]),
+    ("qa-p1-hyperlink-path-encoded", ["--color", "always", "--hyperlink-format", "x://{path}", "-l", "hit", "qa/strange #%.txt", "qa/odd q?&=+,;@$!'()*[]~.txt"]),
+]: case(name, *flags, posix_only=True)
+
 def fixture(root):
     def write(name, data):
         path = root / name
@@ -511,6 +560,31 @@ def fixture(root):
     write("excluded/.git/info/exclude", "drop.txt\n")
     write("excluded/drop.txt", "foo\n")
     write("excluded/keep.txt", "foo\n")
+    write("qa/large-l", b"x\n" * 150000 + b"a\0hit\0b\n" + b"x\n" * 1050000)
+    write("qa/parallel-bom", b"\xef\xbb\xbfhit\n" + b"x\n" * 1100000)
+    write("qa/look", "foo\nbar\n")
+    write("qa/cr", b"a\r\nb\r\n")
+    write("qa/two", "a\nb\n")
+    write("qa/t3", "aa\nb\naa\n")
+    write("qa/nn", "ab\ncd")
+    write("qa/pass", "pre\na\nb\npost\n")
+    write("qa/trim", " a\n b\n")
+    write("qa/col", "abc\ndef\n")
+    write("qa/px", "aaaa\nfoo foo\n")
+    write("qa/typo", "hit\n")
+    write("qa/plain.gz", "hit plain\n")
+    write("qa/plain-nul", b"a\nb\0")
+    write("qa/nd2", b"ab\ncd\0xy\0ab\0")
+    write("qa/bomnull", b"\xff\xfe" + "a\0b\0".encode("utf-16le"))
+    write("qa/walk/long.bin", b"just a hit\n" * 100)
+    write("qa/walk/x.rs", "hit\n")
+    write("qa/backtrack", b"a" * 30 + b"\n")
+    qa_gzip = gzip.compress(b"miss\nhit first\nhit second\n", mtime=0)
+    write("qa/truncate.gz", qa_gzip[:-5])
+    write("qa/bad-magic.gz", bytes([qa_gzip[0] ^ 1]) + qa_gzip[1:])
+    if os.name != "nt":
+        write("qa/strange #%.txt", "hit\n")
+        write("qa/odd q?&=+,;@$!'()*[]~.txt", "hit\n")
     linked = True
     try:
         (root / "links/alias").symlink_to("plain")
@@ -529,6 +603,9 @@ def json_mode(args):
 
 
 def normalized(data, args, root=None):
+    if "--hyperlink-format" in args and os.name != "nt":
+        host = socket.gethostname().encode()
+        if host: data = data.replace(b"//" + host + b"/", b"//<HOST>/")
     if root is not None:
         for spelling in sorted({str(root), str(root.resolve())}, key=len, reverse=True):
             data = data.replace(spelling.encode(), b"<ROOT>")
@@ -581,6 +658,7 @@ def platform_expected(data, flags, root):
 
 def run(binary, args, cwd, stdin=None):
     env = dict(os.environ, LC_ALL="C", RIPGREP_CONFIG_PATH="", NO_COLOR="1")
+    if os.name != "nt": env["HOSTNAME"] = socket.gethostname()
     result = subprocess.run([str(binary), *BASE, *args], cwd=cwd, input=(stdin or "").encode(), capture_output=True, env=env, timeout=90)
     return result.returncode, result.stdout, result.stderr
 

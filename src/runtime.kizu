@@ -280,7 +280,7 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
     if shared.single_thread {
         if worker.batch_needs_sep and worker.single_any_written { try write_file_sep(handle, shared); }
         worker.batch_needs_sep = false;
-        if shared.options.null_data { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
+        if shared.options.null_data and !shared.matcher.multiline and !shared.options.json { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
         if worker.output.len() > 0 {
             try io::write_stdout(handle, worker.output.as_bytes());
             worker.single_any_written = true;
@@ -308,7 +308,7 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
         if !last { writer.active = worker.id; worker.claimed = true; }
         if worker.batch_needs_sep and writer.any_output { try write_file_sep(handle, shared); }
         worker.batch_needs_sep = false;
-        if shared.options.null_data { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
+        if shared.options.null_data and !shared.matcher.multiline and !shared.options.json { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
         if worker.output.len() > 0 {
             try io::write_stdout(handle, worker.output.as_bytes());
             writer.any_output = true;

@@ -435,7 +435,7 @@ fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void 
     var stopped = false;
     if chunk_start < chunk_end {
         let direct = !ctx.need_line_num or (id == 0 and win_start == 0);
-        let check_nul = !ctx.options.text and ctx.options.mode != Mode::FilesWith and ctx.options.mode != Mode::Quiet;
+        let check_nul = !ctx.options.text;
         var buf = array::new_alloc<u8>(a); defer buf.deinit(a);
         try fill_zero_bytes(a, var buf, 266240);
         var vm = vm_new(a); defer vm.deinit(a);

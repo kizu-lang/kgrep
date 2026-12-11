@@ -223,6 +223,9 @@ fn regex_new(a: Allocator) -> Regex {
     };
 }
 fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: bool, words: bool) -> Failure!void {
+    for 1..mem::len(pattern) |i| {
+        if (pattern[i - 1] == '[' and pattern[i] == ':') or (pattern[i - 1] == '\\' and pattern[i] == 'x') { return AppError::InvalidRegex; }
+    }
     var p = Parser { source: pattern, at: 0, fold: fold, nodes: array::new_alloc<RNode>(a), depth: 0 };
     defer p.deinit(a);
     let root = try parse_alt(a, var p);
