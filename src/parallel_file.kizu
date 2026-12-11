@@ -41,6 +41,7 @@ resource struct PfCtx {
     stop: sync::AtomicBool,
     matched: sync::AtomicBool,
     errors: sync::AtomicBool,
+    nul: sync::AtomicBool,
 }
 
 pub fn (move self: PfSlot) deinit(a: Allocator) -> void {
@@ -138,18 +139,19 @@ fn pf_collect_matches(a: Allocator, ctx: PfCtx, var vm: Vm, var dfa: DfaCache, v
 }
 
 fn pf_append_after_linenum_prefix(a: Allocator, var out: string::String, options: Options, column: i64, offset: i64) -> Failure!void {
-    if options.column { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, ':'); }
+    if options.column and column > 0 { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, ':'); }
     if options.byte_offset { try colored_number(a, var out, offset, options.color == 1, false); try out.append_byte_alloc(a, ':'); }
     return;
 }
 
 fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset: i64, raw: []u8, spans: array::Array<Span>, var out: string::String, var recs: array::Array<PfLineRec>) -> Failure!void {
     let path = ctx.display.as_bytes();
+    let inv = ctx.options.invert;
     var length = mem::len(raw);
     if length > 0 and raw[length - 1] == '\n' { length = length - 1; }
     if direct {
         let line_num = local_line + 1;
-        if ctx.options.only {
+        if ctx.options.only and !inv {
             for 0..spans.len() |i| {
                 let span = spans.get_or_panic(i);
                 try format_prefix(a, var out, ctx.options, ctx.show_filename, path, line_num, span.start + 1, offset + span.start, true);
@@ -158,7 +160,7 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
                 if ctx.options.color == 1 { try out.append_bytes_alloc(a, "\x1b[0m"); }
                 try out.append_byte_alloc(a, '\n');
             }
-        } else if ctx.options.vimgrep {
+        } else if ctx.options.vimgrep and !inv {
             for 0..spans.len() |i| {
                 let span = spans.get_or_panic(i);
                 try format_prefix(a, var out, ctx.options, true, path, line_num, span.start + 1, offset, true);
@@ -166,10 +168,10 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
                 try out.append_byte_alloc(a, '\n');
             }
         } else {
-            var column: i64 = 1;
-            if spans.len() > 0 { column = spans.get_or_panic(0).start + 1; }
+            var column: i64 = 0;
+            if spans.len() > 0 and !inv { column = spans.get_or_panic(0).start + 1; }
             try format_prefix(a, var out, ctx.options, ctx.show_filename, path, line_num, column, offset, true);
-            if ctx.options.color == 1 {
+            if ctx.options.color == 1 and !inv {
                 var at: i64 = 0;
                 for 0..spans.len() |i| {
                     let span = spans.get_or_panic(i);
@@ -187,7 +189,7 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
         }
         return;
     }
-    if ctx.options.only {
+    if ctx.options.only and !inv {
         for 0..spans.len() |i| {
             let span = spans.get_or_panic(i);
             let rec_start = out.len();
@@ -198,7 +200,7 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
             try out.append_byte_alloc(a, '\n');
             try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
         }
-    } else if ctx.options.vimgrep {
+    } else if ctx.options.vimgrep and !inv {
         for 0..spans.len() |i| {
             let span = spans.get_or_panic(i);
             let rec_start = out.len();
@@ -208,11 +210,11 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
             try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
         }
     } else {
-        var column: i64 = 1;
-        if spans.len() > 0 { column = spans.get_or_panic(0).start + 1; }
+        var column: i64 = 0;
+        if spans.len() > 0 and !inv { column = spans.get_or_panic(0).start + 1; }
         let rec_start = out.len();
         try pf_append_after_linenum_prefix(a, var out, ctx.options, column, offset);
-        if ctx.options.color == 1 {
+        if ctx.options.color == 1 and !inv {
             var at: i64 = 0;
             for 0..spans.len() |i| {
                 let span = spans.get_or_panic(i);
@@ -433,6 +435,7 @@ fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void 
     var stopped = false;
     if chunk_start < chunk_end {
         let direct = !ctx.need_line_num or (id == 0 and win_start == 0);
+        let check_nul = !ctx.options.text and ctx.options.mode != Mode::FilesWith and ctx.options.mode != Mode::Quiet;
         var buf = array::new_alloc<u8>(a); defer buf.deinit(a);
         try fill_zero_bytes(a, var buf, 266240);
         var vm = vm_new(a); defer vm.deinit(a);
@@ -458,6 +461,14 @@ fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void 
                 got = try ctx.file.read_at(handle, cast<u64>(pos), var writable[used..used + want]);
                 pos = pos + got;
                 used = used + got;
+            }
+            if check_nul and got > 0 {
+                let fresh = buf.as_bytes();
+                if scan1(fresh[used - got..used], 0, 0) < got {
+                    ctx.nul.store(true, sync::Ordering::Release);
+                    ctx.stop.store(true, sync::Ordering::Release);
+                    break;
+                }
             }
             let eof = pos >= chunk_end or got == 0;
             if used > processed {
@@ -584,7 +595,7 @@ fn can_parallel_file(options: Options, size: u64, file_jobs: i64) -> bool {
     return true;
 }
 
-fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move matcher: Matcher, move file: fs::File, path: []u8, file_size: i64, show_filename: bool, file_jobs: i64) -> Failure!u8 {
+fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move matcher: Matcher, move file: fs::File, path: []u8, file_size: i64, show_filename: bool, file_jobs: i64) -> Failure!i64 {
     errdefer file.deinit();
     errdefer options.deinit(a);
     errdefer matcher.deinit(a);
@@ -611,6 +622,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
         stop: sync::atomic_bool(false),
         matched: sync::atomic_bool(false),
         errors: sync::atomic_bool(false),
+        nul: sync::atomic_bool(false),
     };
     defer ctx.deinit(a);
 
@@ -662,6 +674,12 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
             }
         }
         if ctx.errors.load(sync::Ordering::Acquire) { break; }
+        if ctx.nul.load(sync::Ordering::Acquire) {
+            if flush_buf.len() > 0 { try io::write_stdout(handle, flush_buf.as_bytes()); flush_buf.clear(); }
+            var token = win_start * 2;
+            if heading_done { token = token + 1; }
+            return -token - 1;
+        }
         {
             var guard = ctx.window.lock(); defer guard.unlock();
             try pf_flush_window(handle, a, ctx, guard.borrow(), win_start, workers, file_prefix.as_bytes(), var flush_buf, var running_line, var total_selected, var total_matches, var heading_done);

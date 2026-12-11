@@ -41,6 +41,7 @@ resource struct Shared {
 }
 struct Scan {
     output: string::String, vm: Vm, dfa: DfaCache, spans: array::Array<Span>,
+    px: PxState, fancy: bool, caps: array::Array<i64>,
     id: i64, claimed: bool, batch_needs_sep: bool, single_any_written: bool, local_matched: bool,
     totals: Totals,
 }
@@ -54,6 +55,7 @@ struct Worker {
 struct FileState {
     started_at: i64, line: i64, selected: i64, matches: i64, last_printed: i64, after_until: i64,
     started: bool, file_sep_done: bool, stopped: bool, binary: bool, defer_nul: bool, binary_offset: i64, bytes: i64, printed: i64,
+    quit: bool,
 }
 
 pub fn (move self: LocalTask) deinit(a: Allocator) -> void { self.path.deinit(a); self.names.deinit(a); self.ancestors.deinit(a); return; }
@@ -68,7 +70,7 @@ pub fn (move self: Shared) deinit(a: Allocator) -> void {
     let scheduler = self.scheduler.into_inner(); scheduler.deinit(qalloc);
     self.writer.deinit(); self.wake.deinit(); self.output_wake.deinit(); return;
 }
-pub fn (move self: Scan) deinit(a: Allocator) -> void { self.output.deinit(a); self.vm.deinit(a); self.dfa.deinit(a); self.spans.deinit(a); return; }
+pub fn (move self: Scan) deinit(a: Allocator) -> void { self.output.deinit(a); self.vm.deinit(a); self.dfa.deinit(a); self.spans.deinit(a); self.px.deinit(a); self.caps.deinit(a); return; }
 pub fn (move self: Worker) deinit(a: Allocator) -> void {
     self.buffer.deinit(a); self.name.deinit(a);
     self.dir_buf.deinit(a); self.dir_items.deinit(a);
@@ -82,6 +84,7 @@ fn file_state(need_time: bool) -> FileState {
     return FileState {
         started_at: started_at, line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0,
         started: false, file_sep_done: false, stopped: false, binary: false, defer_nul: false, binary_offset: -1, bytes: 0, printed: 0,
+        quit: false,
     };
 }
 fn worker_new(a: Allocator, id: i64, init_buf_size: i64) -> Failure!Worker {
@@ -92,6 +95,7 @@ fn worker_new(a: Allocator, id: i64, init_buf_size: i64) -> Failure!Worker {
         dir_items: array::new_alloc<DirItem>(a),
         scan: Scan {
             output: string::new_alloc(a), vm: vm_new(a), dfa: dfa_new(a), spans: array::new_alloc<Span>(a),
+            px: px_state_new(a), fancy: false, caps: array::new_alloc<i64>(a),
             id: id, claimed: false, batch_needs_sep: false, single_any_written: false, local_matched: false, totals: totals_new(),
         },
     };

@@ -1,0 +1,1102 @@
+import std::array;
+import std::mem;
+import std::string;
+
+const px_f_fold = 1;
+const px_f_uni = 2;
+const px_f_neg = 4;
+const px_f_dotall = 8;
+const px_f_multi = 16;
+const px_f_ext = 32;
+
+const px_n_empty = 0;
+const px_n_lit = 1;
+const px_n_class = 2;
+const px_n_any = 3;
+const px_n_assert = 4;
+const px_n_concat = 5;
+const px_n_alt = 6;
+const px_n_repeat = 7;
+const px_n_group = 8;
+const px_n_look = 9;
+const px_n_atomic = 10;
+const px_n_backref = 11;
+
+const px_op_match = 0;
+const px_op_char = 1;
+const px_op_class = 2;
+const px_op_any = 3;
+const px_op_assert = 4;
+const px_op_split = 5;
+const px_op_jmp = 6;
+const px_op_save = 7;
+const px_op_look = 8;
+const px_op_atomic = 9;
+const px_op_subend = 10;
+const px_op_backref = 11;
+const px_op_regset = 12;
+const px_op_regchk = 13;
+
+const px_invalid_cp = 0x110000;
+const px_step_limit = 20000000;
+
+struct PxNode { kind: i64, a: i64, b: i64, lo: i64, hi: i64, flags: i64 }
+struct PxItem { kind: i64, lo: i64, hi: i64, neg: bool }
+struct PxInst { op: i64, x: i64, y: i64, z: i64, w: i64, v: i64 }
+struct PxName { start: i64, end: i64, group: i64 }
+struct PxFrame { kind: i64, pc: i64, pos: i64 }
+struct Px {
+    code: array::Array<PxInst>, items: array::Array<PxItem>,
+    names: array::Array<PxName>, name_text: string::String,
+    groups: i64, regs: i64, active: bool,
+    first: [4]u64, prefilter: bool,
+    sensitive: bool, can_nl: bool, fancy: bool, uni: bool,
+}
+struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64 }
+struct PxParser {
+    at: i64, flags: i64, pcre: bool, allow_fancy: bool, fixed: bool,
+    nodes: array::Array<PxNode>, depth: i64, groups: i64, fancy: bool, max_ref: i64,
+}
+struct PxLen { lo: i64, hi: i64 }
+
+pub fn (move self: Px) deinit(a: Allocator) -> void {
+    self.code.deinit(a); self.items.deinit(a); self.names.deinit(a); self.name_text.deinit(a); return;
+}
+pub fn (move self: PxState) deinit(a: Allocator) -> void { self.slots.deinit(a); self.stack.deinit(a); return; }
+pub fn (move self: PxParser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
+
+fn px_new(a: Allocator) -> Px {
+    return Px {
+        code: array::new_alloc<PxInst>(a), items: array::new_alloc<PxItem>(a),
+        names: array::new_alloc<PxName>(a), name_text: string::new_alloc(a),
+        groups: 1, regs: 0, active: false, first: [4]u64{}, prefilter: false,
+        sensitive: false, can_nl: false, fancy: false, uni: true,
+    };
+}
+fn px_state_new(a: Allocator) -> PxState {
+    return PxState { slots: array::new_alloc<i64>(a), stack: array::new_alloc<PxFrame>(a), steps: 0 };
+}
+
+fn px_node(a: Allocator, var p: PxParser, kind: i64, left: i64, right: i64, lo: i64, hi: i64, flags: i64) -> Failure!i64 {
+    if p.nodes.len() >= 65536 { return AppError::RegexLimit; }
+    let index = p.nodes.len();
+    try p.nodes.push_alloc(a, PxNode { kind: kind, a: left, b: right, lo: lo, hi: hi, flags: flags });
+    return index;
+}
+fn px_peek(p: PxParser, src: []u8, b: u8) -> bool { return p.at < mem::len(src) and src[p.at] == b; }
+fn px_space(b: u8) -> bool { return b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 11 or b == 12; }
+fn px_skip_ext(var p: PxParser, src: []u8) -> void {
+    if (p.flags & px_f_ext) == 0 { return; }
+    let n = mem::len(src);
+    while p.at < n {
+        let b = src[p.at];
+        if px_space(b) { p.at = p.at + 1; }
+        else if b == '#' { while p.at < n and src[p.at] != '\n' { p.at = p.at + 1; } }
+        else { break; }
+    }
+    return;
+}
+fn px_hex_value(b: u8) -> i64 {
+    if b >= '0' and b <= '9' { return cast<i64>(b - '0'); }
+    if b >= 'a' and b <= 'f' { return cast<i64>(b - 'a') + 10; }
+    if b >= 'A' and b <= 'F' { return cast<i64>(b - 'A') + 10; }
+    return -1;
+}
+fn px_name_char(b: u8) -> bool { return word(b); }
+fn px_lookup_name(px: Px, name: []u8) -> i64 {
+    let text = px.name_text.as_bytes();
+    for 0..px.names.len() |i| {
+        let entry = px.names.get_or_panic(i);
+        if equal(text[entry.start..entry.end], name) { return entry.group; }
+    }
+    return -1;
+}
+fn px_read_name(var p: PxParser, src: []u8, close: u8) -> Failure!Span {
+    let start = p.at;
+    while p.at < mem::len(src) and px_name_char(src[p.at]) { p.at = p.at + 1; }
+    if p.at == start or !px_peek(p, src, close) { return AppError::InvalidRegex; }
+    let span = Span { start: start, end: p.at };
+    p.at = p.at + 1;
+    return span;
+}
+fn px_add_name(a: Allocator, src: []u8, var px: Px, span: Span, group: i64) -> Failure!void {
+    let name = src[span.start..span.end];
+    if px_lookup_name(px, name) >= 0 { return AppError::InvalidRegex; }
+    let start = px.name_text.len();
+    try px.name_text.append_bytes_alloc(a, name);
+    try px.names.push_alloc(a, PxName { start: start, end: px.name_text.len(), group: group });
+    return;
+}
+fn px_hex_escape(var p: PxParser, src: []u8, fixed_digits: i64) -> Failure!i64 {
+    var value = 0;
+    if px_peek(p, src, '{') {
+        p.at = p.at + 1;
+        let start = p.at;
+        while p.at < mem::len(src) and px_hex_value(src[p.at]) >= 0 {
+            value = value * 16 + px_hex_value(src[p.at]);
+            if value > 0x10FFFF { return AppError::InvalidRegex; }
+            p.at = p.at + 1;
+        }
+        if p.at == start or !px_peek(p, src, '}') { return AppError::InvalidRegex; }
+        p.at = p.at + 1;
+        return value;
+    }
+    for 0..fixed_digits |_| {
+        if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+        let digit = px_hex_value(src[p.at]);
+        if digit < 0 { return AppError::InvalidRegex; }
+        value = value * 16 + digit;
+        p.at = p.at + 1;
+    }
+    return value;
+}
+fn px_simple_escape(b: u8, pcre: bool) -> i64 {
+    if b == 'n' { return 10; }
+    if b == 't' { return 9; }
+    if b == 'r' { return 13; }
+    if b == 'f' { return 12; }
+    if b == 'v' { return 11; }
+    if b == 'a' { return 7; }
+    if b == 'e' and pcre { return 27; }
+    if b < 0x80 and !word(b) and !px_space(b) { return cast<i64>(b); }
+    if b == ' ' { return 32; }
+    return -1;
+}
+fn px_property_item(a: Allocator, var p: PxParser, src: []u8, var px: Px, negated: bool) -> Failure!void {
+    var neg = negated;
+    var name_start = p.at;
+    var name_end = p.at;
+    if px_peek(p, src, '{') {
+        p.at = p.at + 1;
+        name_start = p.at;
+        while p.at < mem::len(src) and src[p.at] != '}' { p.at = p.at + 1; }
+        if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+        name_end = p.at;
+        p.at = p.at + 1;
+        if name_end > name_start and src[name_start] == '^' { neg = !neg; name_start = name_start + 1; }
+    } else {
+        if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+        name_start = p.at; p.at = p.at + 1; name_end = p.at;
+    }
+    let id = parse_property_name(src[name_start..name_end]) orelse return AppError::InvalidRegex;
+    if cast<i64>(id) == 44 { return AppError::InvalidRegex; }
+    try px.items.push_alloc(a, PxItem { kind: 4, lo: cast<i64>(id), hi: 0, neg: neg });
+    return;
+}
+fn px_posix_id(name: []u8) -> i64 {
+    let names = "alnum alpha ascii blank cntrl digit graph lower print punct space upper word  xdigit";
+    for 0..14 |i| {
+        let entry = names[i * 6..i * 6 + 6];
+        var size = 6;
+        while size > 0 and entry[size - 1] == ' ' { size = size - 1; }
+        if equal(entry[0..size], name) { return i; }
+    }
+    return -1;
+}
+fn px_posix_has(id: i64, cp: u32) -> bool {
+    if cp >= 128 { return false; }
+    let b = cast<u8>(cp);
+    let alpha = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z');
+    let digit = b >= '0' and b <= '9';
+    let punct = (b >= 33 and b <= 47) or (b >= 58 and b <= 64) or (b >= 91 and b <= 96) or (b >= 123 and b <= 126);
+    if id == 0 { return alpha or digit; }
+    if id == 1 { return alpha; }
+    if id == 2 { return true; }
+    if id == 3 { return b == ' ' or b == '\t'; }
+    if id == 4 { return b < 32 or b == 127; }
+    if id == 5 { return digit; }
+    if id == 6 { return b >= 33 and b <= 126; }
+    if id == 7 { return b >= 'a' and b <= 'z'; }
+    if id == 8 { return b >= 32 and b <= 126; }
+    if id == 9 { return punct; }
+    if id == 10 { return px_space(b); }
+    if id == 11 { return b >= 'A' and b <= 'Z'; }
+    if id == 12 { return word(b); }
+    return digit or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F');
+}
+fn px_class_escape(a: Allocator, var p: PxParser, src: []u8, var px: Px, in_class: bool) -> Failure!i64 {
+    if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+    let b = src[p.at]; p.at = p.at + 1;
+    if b == 'd' or b == 'D' or b == 'w' or b == 'W' or b == 's' or b == 'S' {
+        var kind = 1;
+        if lower(b) == 'd' { kind = 2; }
+        if lower(b) == 's' { kind = 3; }
+        try px.items.push_alloc(a, PxItem { kind: kind, lo: 0, hi: 0, neg: b < 'a' });
+        return -1;
+    }
+    if b == 'p' or b == 'P' { try px_property_item(a, var p, src, var px, b == 'P'); return -1; }
+    if b == 'x' { return px_hex_escape(var p, src, 2); }
+    if b == 'u' and !p.pcre { return px_hex_escape(var p, src, 4); }
+    if b == 'b' and in_class and p.pcre { return 8; }
+    let value = px_simple_escape(b, p.pcre);
+    if value < 0 { return AppError::InvalidRegex; }
+    return value;
+}
+fn px_codepoint(var p: PxParser, src: []u8) -> Failure!i64 {
+    let b = src[p.at];
+    if b < 0x80 or (p.flags & px_f_uni) == 0 { p.at = p.at + 1; return cast<i64>(b); }
+    let d = utf8_decode_at(src, p.at);
+    if d.len <= 1 { return AppError::InvalidRegex; }
+    p.at = p.at + d.len;
+    return cast<i64>(d.cp);
+}
+fn px_class_element(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+    if src[p.at] == '\\' { p.at = p.at + 1; return px_class_escape(a, var p, src, var px, true); }
+    return px_codepoint(var p, src);
+}
+fn px_parse_class(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    var flags = p.flags;
+    if px_peek(p, src, '^') { flags = flags | px_f_neg; p.at = p.at + 1; }
+    let start = px.items.len();
+    var first = true;
+    while true {
+        if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+        if src[p.at] == ']' and !first { p.at = p.at + 1; break; }
+        first = false;
+        if src[p.at] == '[' and p.at + 1 < mem::len(src) and src[p.at + 1] == ':' {
+            var close = p.at + 2;
+            while close + 1 < mem::len(src) and !(src[close] == ':' and src[close + 1] == ']') { close = close + 1; }
+            if close + 1 < mem::len(src) {
+                var name_start = p.at + 2;
+                var neg = false;
+                if name_start < close and src[name_start] == '^' { neg = true; name_start = name_start + 1; }
+                let id = px_posix_id(src[name_start..close]);
+                if id < 0 { return AppError::InvalidRegex; }
+                try px.items.push_alloc(a, PxItem { kind: 5, lo: id, hi: 0, neg: neg });
+                p.at = close + 2;
+                continue;
+            }
+        }
+        if !p.pcre and src[p.at] == '[' { return AppError::InvalidRegex; }
+        if !p.pcre and src[p.at] == '&' and p.at + 1 < mem::len(src) and src[p.at + 1] == '&' { return AppError::InvalidRegex; }
+        let low = try px_class_element(a, var p, src, var px);
+        if low < 0 { continue; }
+        if px_peek(p, src, '-') and p.at + 1 < mem::len(src) and src[p.at + 1] != ']' {
+            p.at = p.at + 1;
+            let high = try px_class_element(a, var p, src, var px);
+            if high < 0 or high < low { return AppError::InvalidRegex; }
+            try px.items.push_alloc(a, PxItem { kind: 0, lo: low, hi: high, neg: false });
+        } else {
+            try px.items.push_alloc(a, PxItem { kind: 0, lo: low, hi: low, neg: false });
+        }
+    }
+    return px_node(a, var p, px_n_class, start, px.items.len() - start, 0, 0, flags);
+}
+fn px_backref(a: Allocator, var p: PxParser, group: i64) -> Failure!i64 {
+    if !p.allow_fancy { return AppError::InvalidRegex; }
+    p.fancy = true;
+    if group > p.max_ref { p.max_ref = group; }
+    let cur_flags2 = p.flags;
+    return px_node(a, var p, px_n_backref, group, 0, 0, 0, cur_flags2);
+}
+fn px_parse_escape(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+    let b = src[p.at];
+    if b == 'b' or b == 'B' {
+        p.at = p.at + 1;
+        var kind = 4;
+        if b == 'B' { kind = 5; }
+        else if px_peek(p, src, '{') and !p.pcre {
+            let close = scan1(src, p.at, '}');
+            if close >= mem::len(src) { return AppError::InvalidRegex; }
+            let name = src[p.at + 1..close];
+            if equal(name, "start") { kind = 9; }
+            else if equal(name, "end") { kind = 10; }
+            else if equal(name, "start-half") { kind = 6; }
+            else if equal(name, "end-half") { kind = 7; }
+            else { return AppError::InvalidRegex; }
+            p.at = close + 1;
+        }
+        let cur_flags3 = p.flags;
+        return px_node(a, var p, px_n_assert, kind, 0, 0, 0, cur_flags3);
+    }
+    let cur_flags4 = p.flags;
+    if b == 'A' { p.at = p.at + 1; return px_node(a, var p, px_n_assert, 2, 0, 0, 0, cur_flags4); }
+    let cur_flags5 = p.flags;
+    if b == 'z' { p.at = p.at + 1; return px_node(a, var p, px_n_assert, 3, 0, 0, 0, cur_flags5); }
+    let cur_flags6 = p.flags;
+    if b == 'Z' and p.pcre { p.at = p.at + 1; return px_node(a, var p, px_n_assert, 8, 0, 0, 0, cur_flags6); }
+    if (b == '<' or b == '>') and !p.pcre {
+        p.at = p.at + 1;
+        var kind = 9;
+        if b == '>' { kind = 10; }
+        let cur_flags7 = p.flags;
+        return px_node(a, var p, px_n_assert, kind, 0, 0, 0, cur_flags7);
+    }
+    if b >= '1' and b <= '9' {
+        p.at = p.at + 1;
+        var group = cast<i64>(b - '0');
+        while p.at < mem::len(src) and src[p.at] >= '0' and src[p.at] <= '9' and group * 10 + cast<i64>(src[p.at] - '0') <= p.groups {
+            group = group * 10 + cast<i64>(src[p.at] - '0');
+            p.at = p.at + 1;
+        }
+        return px_backref(a, var p, group);
+    }
+    if b == 'k' and p.pcre {
+        p.at = p.at + 1;
+        var close: u8 = '>';
+        if px_peek(p, src, '{') { close = '}'; }
+        else if px_peek(p, src, '\'') { close = '\''; }
+        else if !px_peek(p, src, '<') { return AppError::InvalidRegex; }
+        p.at = p.at + 1;
+        let span = try px_read_name(var p, src, close);
+        let group = px_lookup_name(px, src[span.start..span.end]);
+        if group < 0 { return AppError::InvalidRegex; }
+        return px_backref(a, var p, group);
+    }
+    let value = try px_class_escape(a, var p, src, var px, false);
+    if value < 0 {
+        let start = px.items.len() - 1;
+        let cur_flags8 = p.flags;
+        return px_node(a, var p, px_n_class, start, 1, 0, 0, cur_flags8);
+    }
+    return px_literal(a, var p, value);
+}
+fn px_literal(a: Allocator, var p: PxParser, value: i64) -> Failure!i64 {
+    let cur_flags9 = p.flags;
+    if value < 128 or (p.flags & px_f_uni) != 0 { return px_node(a, var p, px_n_lit, value, 0, 0, 0, cur_flags9); }
+    let cur_flags10 = p.flags;
+    if value < 256 { return px_node(a, var p, px_n_lit, value, 0, 0, 0, cur_flags10); }
+    return AppError::InvalidRegex;
+}
+fn px_parse_flags(var p: PxParser, src: []u8) -> Failure!i64 {
+    var flags = p.flags;
+    var negate = false;
+    while p.at < mem::len(src) {
+        let b = src[p.at];
+        if b == ')' or b == ':' { return flags; }
+        p.at = p.at + 1;
+        var bit = 0;
+        if b == '-' { if negate { return AppError::InvalidRegex; } negate = true; continue; }
+        if b == 'i' { bit = px_f_fold; }
+        else if b == 'm' { bit = px_f_multi; }
+        else if b == 's' { bit = px_f_dotall; }
+        else if b == 'x' { bit = px_f_ext; }
+        else if b == 'u' { bit = px_f_uni; }
+        else { return AppError::InvalidRegex; }
+        if negate { flags = flags & ~bit; } else { flags = flags | bit; }
+    }
+    return AppError::InvalidRegex;
+}
+fn px_parse_group(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    p.depth = p.depth + 1;
+    if p.depth > 128 { return AppError::RegexLimit; }
+    let saved = p.flags;
+    var capture = -1;
+    var kind = px_n_group;
+    var look = 0;
+    var look_neg = false;
+    if px_peek(p, src, '?') {
+        p.at = p.at + 1;
+        if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+        let c = src[p.at];
+        if c == ':' { p.at = p.at + 1; }
+        else if c == '=' or c == '!' {
+            if !p.allow_fancy { return AppError::InvalidRegex; }
+            p.at = p.at + 1; kind = px_n_look; look = 0; look_neg = c == '!'; p.fancy = true;
+        } else if c == '<' and p.at + 1 < mem::len(src) and (src[p.at + 1] == '=' or src[p.at + 1] == '!') {
+            if !p.allow_fancy { return AppError::InvalidRegex; }
+            look_neg = src[p.at + 1] == '!';
+            p.at = p.at + 2; kind = px_n_look; look = 1; p.fancy = true;
+        } else if c == '>' {
+            if !p.allow_fancy { return AppError::InvalidRegex; }
+            p.at = p.at + 1; kind = px_n_atomic; p.fancy = true;
+        } else if c == '#' and p.pcre {
+            while p.at < mem::len(src) and src[p.at] != ')' { p.at = p.at + 1; }
+            if p.at >= mem::len(src) { return AppError::InvalidRegex; }
+            p.at = p.at + 1; p.depth = p.depth - 1;
+            return px_node(a, var p, px_n_empty, 0, 0, 0, 0, 0);
+        } else if c == '<' or c == '\'' or (c == 'P' and p.at + 1 < mem::len(src) and src[p.at + 1] == '<') {
+            var close: u8 = '>';
+            if c == '\'' { close = '\''; if !p.pcre { return AppError::InvalidRegex; } }
+            if c == 'P' { p.at = p.at + 1; }
+            p.at = p.at + 1;
+            let span = try px_read_name(var p, src, close);
+            p.groups = p.groups + 1; capture = p.groups;
+            try px_add_name(a, src, var px, span, capture);
+        } else if c == 'P' and p.at + 1 < mem::len(src) and src[p.at + 1] == '=' {
+            p.at = p.at + 2;
+            let span = try px_read_name(var p, src, ')');
+            let group = px_lookup_name(px, src[span.start..span.end]);
+            if group < 0 { return AppError::InvalidRegex; }
+            p.depth = p.depth - 1;
+            return px_backref(a, var p, group);
+        } else {
+            let flags = try px_parse_flags(var p, src);
+            if px_peek(p, src, ')') {
+                p.at = p.at + 1; p.flags = flags; p.depth = p.depth - 1;
+                return px_node(a, var p, px_n_empty, 0, 0, 0, 0, 0);
+            }
+            p.at = p.at + 1; p.flags = flags;
+        }
+    } else { p.groups = p.groups + 1; capture = p.groups; }
+    let body = try px_parse_alt(a, var p, src, var px);
+    if !px_peek(p, src, ')') { return AppError::InvalidRegex; }
+    p.at = p.at + 1;
+    p.flags = saved;
+    p.depth = p.depth - 1;
+    if kind == px_n_look {
+        var flags = saved & px_f_uni;
+        if look_neg { flags = flags | px_f_neg; }
+        return px_node(a, var p, px_n_look, body, look, 0, 0, flags);
+    }
+    if kind == px_n_atomic { return px_node(a, var p, px_n_atomic, body, 0, 0, 0, 0); }
+    return px_node(a, var p, px_n_group, body, capture, 0, 0, 0);
+}
+fn px_parse_atom(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    let b = src[p.at];
+    if b == '(' { p.at = p.at + 1; return px_parse_group(a, var p, src, var px); }
+    if b == '[' { p.at = p.at + 1; return px_parse_class(a, var p, src, var px); }
+    if b == '\\' { p.at = p.at + 1; return px_parse_escape(a, var p, src, var px); }
+    let cur_flags11 = p.flags;
+    if b == '.' { p.at = p.at + 1; return px_node(a, var p, px_n_any, 0, 0, 0, 0, cur_flags11); }
+    if b == '^' {
+        p.at = p.at + 1;
+        var kind = 2;
+        if (p.flags & px_f_multi) != 0 { kind = 0; }
+        let cur_flags12 = p.flags;
+        return px_node(a, var p, px_n_assert, kind, 0, 0, 0, cur_flags12);
+    }
+    if b == '$' {
+        p.at = p.at + 1;
+        var kind = 3;
+        if (p.flags & px_f_multi) != 0 { kind = 1; } else if p.pcre { kind = 8; }
+        let cur_flags13 = p.flags;
+        return px_node(a, var p, px_n_assert, kind, 0, 0, 0, cur_flags13);
+    }
+    if b == '*' or b == '+' or b == '?' or b == ')' { return AppError::InvalidRegex; }
+    if b == '{' and !p.pcre { return AppError::InvalidRegex; }
+    if b >= 0x80 and (p.flags & px_f_uni) == 0 {
+        let d = utf8_decode_at(src, p.at);
+        if d.len > 1 {
+            var node = try px_node(a, var p, px_n_empty, 0, 0, 0, 0, 0);
+            for 0..d.len |k| {
+                let cur_flags14 = p.flags;
+                let byte_value = cast<i64>(src[p.at + k]);
+                let lit = try px_node(a, var p, px_n_lit, byte_value, 0, 0, 0, cur_flags14);
+                node = try px_node(a, var p, px_n_concat, node, lit, 0, 0, 0);
+            }
+            p.at = p.at + d.len;
+            return px_node(a, var p, px_n_group, node, -1, 0, 0, 0);
+        }
+    }
+    let value = try px_codepoint(var p, src);
+    let cur_flags15 = p.flags;
+    return px_node(a, var p, px_n_lit, value, 0, 0, 0, cur_flags15);
+}
+fn px_counted(var p: PxParser, src: []u8, var lo: i64, var hi: i64) -> bool {
+    let save = p.at;
+    p.at = p.at + 1;
+    let start = p.at;
+    while p.at < mem::len(src) and src[p.at] >= '0' and src[p.at] <= '9' { p.at = p.at + 1; }
+    if p.at == start { p.at = save; return false; }
+    if number(src[start..p.at]) |value| { lo = value; } else |_| { p.at = save; return false; }
+    hi = lo;
+    if px_peek(p, src, ',') {
+        p.at = p.at + 1;
+        let second = p.at;
+        while p.at < mem::len(src) and src[p.at] >= '0' and src[p.at] <= '9' { p.at = p.at + 1; }
+        if second == p.at { hi = -1; }
+        else if number(src[second..p.at]) |value| { hi = value; } else |_| { p.at = save; return false; }
+    }
+    if !px_peek(p, src, '}') { p.at = save; return false; }
+    p.at = p.at + 1;
+    return true;
+}
+fn px_parse_repeat(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    let atom = try px_parse_atom(a, var p, src, var px);
+    px_skip_ext(var p, src);
+    if p.at >= mem::len(src) { return atom; }
+    let b = src[p.at];
+    var lo = 0;
+    var hi = -1;
+    if b == '*' { p.at = p.at + 1; }
+    else if b == '+' { lo = 1; p.at = p.at + 1; }
+    else if b == '?' { hi = 1; p.at = p.at + 1; }
+    else if b == '{' {
+        if !px_counted(var p, src, var lo, var hi) {
+            if p.pcre { return atom; }
+            return AppError::InvalidRegex;
+        }
+        if hi >= 0 and hi < lo { return AppError::InvalidRegex; }
+        if lo > 1000 or hi > 1000 { return AppError::RegexLimit; }
+    } else { return atom; }
+    var mode = 0;
+    if px_peek(p, src, '?') { mode = 1; p.at = p.at + 1; }
+    else if px_peek(p, src, '+') {
+        if !p.allow_fancy { return AppError::InvalidRegex; }
+        mode = 2; p.fancy = true; p.at = p.at + 1;
+    }
+    let kind = p.nodes.get_or_panic(atom).kind;
+    if kind == px_n_empty and !p.pcre { return AppError::InvalidRegex; }
+    return px_node(a, var p, px_n_repeat, atom, mode, lo, hi, 0);
+}
+fn px_parse_concat(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    var result = try px_node(a, var p, px_n_empty, 0, 0, 0, 0, 0);
+    while true {
+        px_skip_ext(var p, src);
+        if p.at >= mem::len(src) or px_peek(p, src, ')') or px_peek(p, src, '|') { break; }
+        let child = try px_parse_repeat(a, var p, src, var px);
+        result = try px_node(a, var p, px_n_concat, result, child, 0, 0, 0);
+    }
+    return result;
+}
+fn px_parse_alt(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    var result = try px_parse_concat(a, var p, src, var px);
+    while px_peek(p, src, '|') {
+        p.at = p.at + 1;
+        let right = try px_parse_concat(a, var p, src, var px);
+        result = try px_node(a, var p, px_n_alt, result, right, 0, 0, 0);
+    }
+    return result;
+}
+fn px_fixed_node(a: Allocator, var p: PxParser, src: []u8) -> Failure!i64 {
+    var result = try px_node(a, var p, px_n_empty, 0, 0, 0, 0, 0);
+    while p.at < mem::len(src) {
+        let b = src[p.at];
+        var value = cast<i64>(b);
+        var flags = p.flags;
+        if b >= 0x80 and (p.flags & px_f_uni) != 0 {
+            let d = utf8_decode_at(src, p.at);
+            if d.len > 1 { value = cast<i64>(d.cp); p.at = p.at + d.len; }
+            else { flags = flags & ~px_f_uni; p.at = p.at + 1; }
+        } else { p.at = p.at + 1; }
+        let lit = try px_node(a, var p, px_n_lit, value, 0, 0, 0, flags);
+        result = try px_node(a, var p, px_n_concat, result, lit, 0, 0, 0);
+    }
+    return result;
+}
+
+fn px_len(nodes: array::Array<PxNode>, n: i64, depth: i64) -> PxLen {
+    let node = nodes.get_or_panic(n);
+    if depth > 4096 { return PxLen { lo: 0, hi: -1 }; }
+    if node.kind == px_n_lit or node.kind == px_n_class or node.kind == px_n_any { return PxLen { lo: 1, hi: 1 }; }
+    if node.kind == px_n_concat {
+        let l = px_len(nodes, node.a, depth + 1);
+        let r = px_len(nodes, node.b, depth + 1);
+        var hi = -1;
+        if l.hi >= 0 and r.hi >= 0 { hi = l.hi + r.hi; }
+        return PxLen { lo: l.lo + r.lo, hi: hi };
+    }
+    if node.kind == px_n_alt {
+        let l = px_len(nodes, node.a, depth + 1);
+        let r = px_len(nodes, node.b, depth + 1);
+        var hi = -1;
+        if l.hi >= 0 and r.hi >= 0 { hi = maximum(l.hi, r.hi); }
+        return PxLen { lo: minimum(l.lo, r.lo), hi: hi };
+    }
+    if node.kind == px_n_repeat {
+        let c = px_len(nodes, node.a, depth + 1);
+        var hi = -1;
+        if node.hi >= 0 and c.hi >= 0 { hi = node.hi * c.hi; }
+        if node.hi == 0 { hi = 0; }
+        return PxLen { lo: node.lo * c.lo, hi: hi };
+    }
+    if node.kind == px_n_group or node.kind == px_n_atomic { return px_len(nodes, node.a, depth + 1); }
+    if node.kind == px_n_backref { return PxLen { lo: 0, hi: -1 }; }
+    return PxLen { lo: 0, hi: 0 };
+}
+
+fn px_emit(a: Allocator, var px: Px, op: i64, x: i64, y: i64, z: i64) -> Failure!i64 {
+    if px.code.len() >= 200000 { return AppError::RegexLimit; }
+    let index = px.code.len();
+    try px.code.push_alloc(a, PxInst { op: op, x: x, y: y, z: z, w: 0, v: 0 });
+    return index;
+}
+fn px_patch(var px: Px, at: i64, x: i64, y: i64) -> Failure!void {
+    var inst = px.code.get_or_panic(at);
+    inst.x = x; inst.y = y;
+    try px.code.set(at, inst);
+    return;
+}
+fn px_fold_key(cp: i64, flags: i64) -> i64 {
+    if (flags & px_f_uni) != 0 and cp < 0x110000 { return cast<i64>(simple_case_fold(cast<u32>(cp))); }
+    if cp < 128 { return cast<i64>(lower(cast<u8>(cp))); }
+    return cp;
+}
+fn px_compile_repeat(a: Allocator, var px: Px, nodes: array::Array<PxNode>, child: i64, mode: i64, lo: i64, hi: i64, depth: i64) -> Failure!void {
+    if mode == 2 {
+        let atomic = try px_emit(a, var px, px_op_atomic, 0, 0, 0);
+        try px_compile_repeat(a, var px, nodes, child, 0, lo, hi, depth + 1);
+        let _ = try px_emit(a, var px, px_op_subend, 0, 0, 0);
+        let here1 = px.code.len();
+        try px_patch(var px, atomic, atomic + 1, here1);
+        return;
+    }
+    for 0..lo |_| { try px_compile_node(a, var px, nodes, child, depth + 1); }
+    if hi < 0 {
+        let top = try px_emit(a, var px, px_op_split, 0, 0, 0);
+        let nullable = px_len(nodes, child, 0).lo == 0;
+        var reg = -1;
+        if nullable { reg = px.regs; px.regs = px.regs + 1; let _ = try px_emit(a, var px, px_op_regset, reg, 0, 0); }
+        try px_compile_node(a, var px, nodes, child, depth + 1);
+        if nullable { let _ = try px_emit(a, var px, px_op_regchk, reg, 0, 0); }
+        let _ = try px_emit(a, var px, px_op_jmp, top, 0, 0);
+        let exit = px.code.len();
+        if mode == 1 { try px_patch(var px, top, exit, top + 1); } else { try px_patch(var px, top, top + 1, exit); }
+        return;
+    }
+    var splits = array::new_alloc<i64>(a); defer splits.deinit(a);
+    for lo..hi |_| {
+        let split = try px_emit(a, var px, px_op_split, 0, 0, 0);
+        try splits.push_alloc(a, split);
+        try px_compile_node(a, var px, nodes, child, depth + 1);
+    }
+    let end = px.code.len();
+    for 0..splits.len() |i| {
+        let split = splits.get_or_panic(i);
+        if mode == 1 { try px_patch(var px, split, end, split + 1); } else { try px_patch(var px, split, split + 1, end); }
+    }
+    return;
+}
+fn px_compile_node(a: Allocator, var px: Px, nodes: array::Array<PxNode>, n: i64, depth: i64) -> Failure!void {
+    if depth > 4096 { return AppError::RegexLimit; }
+    let node = nodes.get_or_panic(n);
+    let kind = node.kind;
+    if kind == px_n_empty { return; }
+    if kind == px_n_lit { let _ = try px_emit(a, var px, px_op_char, node.a, node.flags, px_fold_key(node.a, node.flags)); return; }
+    if kind == px_n_class { let _ = try px_emit(a, var px, px_op_class, node.a, node.b, node.flags); return; }
+    if kind == px_n_any { let _ = try px_emit(a, var px, px_op_any, 0, node.flags, 0); return; }
+    if kind == px_n_assert { let _ = try px_emit(a, var px, px_op_assert, node.a, node.flags, 0); return; }
+    if kind == px_n_concat { try px_compile_node(a, var px, nodes, node.a, depth + 1); try px_compile_node(a, var px, nodes, node.b, depth + 1); return; }
+    if kind == px_n_alt {
+        let split = try px_emit(a, var px, px_op_split, 0, 0, 0);
+        try px_compile_node(a, var px, nodes, node.a, depth + 1);
+        let jump = try px_emit(a, var px, px_op_jmp, 0, 0, 0);
+        let right = px.code.len();
+        try px_compile_node(a, var px, nodes, node.b, depth + 1);
+        try px_patch(var px, split, split + 1, right);
+        let here2 = px.code.len();
+        try px_patch(var px, jump, here2, 0);
+        return;
+    }
+    if kind == px_n_repeat { try px_compile_repeat(a, var px, nodes, node.a, node.b, node.lo, node.hi, depth); return; }
+    if kind == px_n_group {
+        if node.b >= 0 { let _ = try px_emit(a, var px, px_op_save, node.b * 2, 0, 0); }
+        try px_compile_node(a, var px, nodes, node.a, depth + 1);
+        if node.b >= 0 { let _ = try px_emit(a, var px, px_op_save, node.b * 2 + 1, 0, 0); }
+        return;
+    }
+    if kind == px_n_look {
+        var flags = 0;
+        if (node.flags & px_f_neg) != 0 { flags = flags | 1; }
+        if node.b == 1 { flags = flags | 2; }
+        if (node.flags & px_f_uni) != 0 { flags = flags | 4; }
+        let size = px_len(nodes, node.a, 0);
+        if node.b == 1 and (size.hi < 0 or size.hi > 65535) { return AppError::InvalidRegex; }
+        let look = try px_emit(a, var px, px_op_look, 0, 0, flags);
+        try px_compile_node(a, var px, nodes, node.a, depth + 1);
+        let _ = try px_emit(a, var px, px_op_subend, 0, 0, 0);
+        var inst = px.code.get_or_panic(look);
+        inst.x = look + 1; inst.y = px.code.len(); inst.w = size.hi; inst.v = size.lo;
+        try px.code.set(look, inst);
+        return;
+    }
+    if kind == px_n_atomic {
+        let atomic = try px_emit(a, var px, px_op_atomic, 0, 0, 0);
+        try px_compile_node(a, var px, nodes, node.a, depth + 1);
+        let _ = try px_emit(a, var px, px_op_subend, 0, 0, 0);
+        let here3 = px.code.len();
+        try px_patch(var px, atomic, atomic + 1, here3);
+        return;
+    }
+    let _ = try px_emit(a, var px, px_op_backref, node.a, node.flags, 0);
+    return;
+}
+
+fn px_item_has(item: PxItem, cp: u32, uni: bool) -> bool {
+    var hit = false;
+    if item.kind == 0 { hit = cast<i64>(cp) >= item.lo and cast<i64>(cp) <= item.hi; }
+    else if item.kind == 1 { if uni { hit = is_word(cp); } else { hit = cp < 128 and word(cast<u8>(cp)); } }
+    else if item.kind == 2 { if uni { hit = is_digit(cp); } else { hit = cp >= 48 and cp <= 57; } }
+    else if item.kind == 3 { if uni { hit = is_whitespace(cp); } else { hit = cp < 128 and px_space(cast<u8>(cp)); } }
+    else if item.kind == 4 { hit = matches_property(cast<u16>(item.lo), cp); }
+    else { hit = px_posix_has(item.lo, cp); }
+    return hit != item.neg;
+}
+fn px_items_has(items: []PxItem, start: i64, count: i64, cp: u32, uni: bool) -> bool {
+    for start..start + count |i| { if px_item_has(items[i], cp, uni) { return true; } }
+    return false;
+}
+fn px_class_has(items: []PxItem, start: i64, count: i64, flags: i64, cp: u32) -> bool {
+    let uni = (flags & px_f_uni) != 0;
+    var hit = px_items_has(items, start, count, cp, uni);
+    if !hit and (flags & px_f_fold) != 0 {
+        if uni {
+            var eq = [4]u32{};
+            let n = case_fold_equivalents(cp, var eq);
+            for 1..n |i| { if !hit and px_items_has(items, start, count, eq[i], uni) { hit = true; } }
+        } else if cp < 128 and is_ascii_letter(cast<u8>(cp)) {
+            hit = px_items_has(items, start, count, cp ^ 32, uni);
+        }
+    }
+    if (flags & px_f_neg) != 0 { return !hit; }
+    return hit;
+}
+fn px_unit(s: []u8, pos: i64, uni: bool) -> Utf8Decoded {
+    let b = s[pos];
+    if b < 0x80 or !uni { return Utf8Decoded { cp: cast<u32>(b), len: 1 }; }
+    let d = utf8_decode_at(s, pos);
+    if d.len == 1 { return Utf8Decoded { cp: cast<u32>(px_invalid_cp), len: 1 }; }
+    return d;
+}
+fn px_word_before(s: []u8, pos: i64, uni: bool) -> bool {
+    if pos <= 0 { return false; }
+    if !uni or s[pos - 1] < 0x80 { return word(s[pos - 1]); }
+    let start = utf8_prev_start(s, pos);
+    let d = px_unit(s, start, true);
+    return d.cp != cast<u32>(px_invalid_cp) and is_word(d.cp);
+}
+fn px_word_after(s: []u8, pos: i64, uni: bool) -> bool {
+    if pos >= mem::len(s) { return false; }
+    if !uni or s[pos] < 0x80 { return word(s[pos]); }
+    let d = px_unit(s, pos, true);
+    return d.cp != cast<u32>(px_invalid_cp) and is_word(d.cp);
+}
+fn px_assert(s: []u8, pos: i64, kind: i64, flags: i64) -> bool {
+    let n = mem::len(s);
+    if kind == 0 { return pos == 0 or s[pos - 1] == '\n'; }
+    if kind == 1 { return pos == n or s[pos] == '\n'; }
+    if kind == 2 { return pos == 0; }
+    if kind == 3 { return pos == n; }
+    if kind == 8 { return pos == n or (pos == n - 1 and s[pos] == '\n'); }
+    let uni = (flags & px_f_uni) != 0;
+    let left = px_word_before(s, pos, uni);
+    let right = px_word_after(s, pos, uni);
+    if kind == 4 { return left != right; }
+    if kind == 5 { return left == right; }
+    if kind == 6 { return !left; }
+    if kind == 7 { return !right; }
+    if kind == 9 { return !left and right; }
+    return left and !right;
+}
+fn px_backref_len(st: PxState, s: []u8, pos: i64, group: i64, flags: i64) -> i64 {
+    if group * 2 + 1 >= st.slots.len() { return -1; }
+    let start = st.slots.get_or_panic(group * 2);
+    let end = st.slots.get_or_panic(group * 2 + 1);
+    if start < 0 or end < start { return -1; }
+    let n = mem::len(s);
+    if (flags & px_f_fold) == 0 {
+        let size = end - start;
+        if pos + size > n { return -1; }
+        if !equal(s[start..end], s[pos..pos + size]) { return -1; }
+        return size;
+    }
+    let uni = (flags & px_f_uni) != 0;
+    var i = start;
+    var j = pos;
+    while i < end {
+        if j >= n { return -1; }
+        let x = px_unit(s, i, uni);
+        let y = px_unit(s, j, uni);
+        if x.cp != y.cp and px_fold_key(cast<i64>(x.cp), flags) != px_fold_key(cast<i64>(y.cp), flags) { return -1; }
+        i = i + x.len; j = j + y.len;
+    }
+    return j - pos;
+}
+fn px_unwind(var st: PxState, height: i64) -> Failure!void {
+    while st.stack.len() > height {
+        let f = st.stack.pop_or_panic();
+        if f.kind == 1 { try st.slots.set(f.pc, f.pos); }
+    }
+    return;
+}
+fn px_keep_restores(a: Allocator, var st: PxState, height: i64) -> Failure!void {
+    var w = height;
+    for height..st.stack.len() |i| {
+        let f = st.stack.get_or_panic(i);
+        if f.kind == 1 { try st.stack.set(w, f); w = w + 1; }
+    }
+    try st.stack.truncate(a, w);
+    return;
+}
+fn px_set_slot(a: Allocator, var st: PxState, slot: i64, pos: i64) -> Failure!void {
+    let old = st.slots.get_or_panic(slot);
+    try st.stack.push_alloc(a, PxFrame { kind: 1, pc: slot, pos: old });
+    try st.slots.set(slot, pos);
+    return;
+}
+fn px_exec(a: Allocator, px: Px, var st: PxState, s: []u8, pc0: i64, pos0: i64, need_end: i64) -> Failure!i64 {
+    let base = st.stack.len();
+    let n = mem::len(s);
+    let code = px.code.as_slice();
+    let items = px.items.as_slice();
+    var pc = pc0;
+    var pos = pos0;
+    while true {
+        st.steps = st.steps + 1;
+        if st.steps > px_step_limit { return AppError::RegexLimit; }
+        let inst = code[pc];
+        let op = inst.op;
+        var ok = true;
+        if op == px_op_char {
+            ok = false;
+            if pos < n {
+                let b = s[pos];
+                if b < 0x80 or (inst.y & px_f_uni) == 0 {
+                    let c = cast<i64>(b);
+                    if c == inst.x or ((inst.y & px_f_fold) != 0 and b < 0x80 and cast<i64>(lower(b)) == inst.z) { ok = true; pos = pos + 1; pc = pc + 1; }
+                } else {
+                    let d = px_unit(s, pos, true);
+                    let c = cast<i64>(d.cp);
+                    if d.cp != cast<u32>(px_invalid_cp) and (c == inst.x or ((inst.y & px_f_fold) != 0 and cast<i64>(simple_case_fold(d.cp)) == inst.z)) { ok = true; pos = pos + d.len; pc = pc + 1; }
+                }
+            }
+        } else if op == px_op_class {
+            ok = false;
+            if pos < n {
+                let d = px_unit(s, pos, (inst.z & px_f_uni) != 0);
+                if d.cp != cast<u32>(px_invalid_cp) and px_class_has(items, inst.x, inst.y, inst.z, d.cp) { ok = true; pos = pos + d.len; pc = pc + 1; }
+            }
+        } else if op == px_op_any {
+            ok = false;
+            if pos < n {
+                let d = px_unit(s, pos, (inst.y & px_f_uni) != 0);
+                if d.cp != cast<u32>(px_invalid_cp) and (d.cp != 10 or (inst.y & px_f_dotall) != 0) { ok = true; pos = pos + d.len; pc = pc + 1; }
+            }
+        } else if op == px_op_assert {
+            ok = px_assert(s, pos, inst.x, inst.y);
+            pc = pc + 1;
+        } else if op == px_op_split {
+            try st.stack.push_alloc(a, PxFrame { kind: 0, pc: inst.y, pos: pos });
+            pc = inst.x;
+        } else if op == px_op_jmp {
+            pc = inst.x;
+        } else if op == px_op_save {
+            try px_set_slot(a, var st, inst.x, pos);
+            pc = pc + 1;
+        } else if op == px_op_regset {
+            try px_set_slot(a, var st, px.groups * 2 + inst.x, pos);
+            pc = pc + 1;
+        } else if op == px_op_regchk {
+            ok = st.slots.get_or_panic(px.groups * 2 + inst.x) != pos;
+            pc = pc + 1;
+        } else if op == px_op_match or op == px_op_subend {
+            if need_end < 0 or pos == need_end { return pos; }
+            ok = false;
+        } else if op == px_op_backref {
+            let size = px_backref_len(st, s, pos, inst.x, inst.y);
+            if size < 0 { ok = false; } else { pos = pos + size; pc = pc + 1; }
+        } else if op == px_op_atomic {
+            let height = st.stack.len();
+            let r = try px_exec(a, px, var st, s, inst.x, pos, -1);
+            if r < 0 { ok = false; }
+            else { try px_keep_restores(a, var st, height); pos = r; pc = inst.y; }
+        } else {
+            let neg = (inst.z & 1) != 0;
+            let height = st.stack.len();
+            var matched = false;
+            if (inst.z & 2) == 0 {
+                matched = (try px_exec(a, px, var st, s, inst.x, pos, -1)) >= 0;
+            } else {
+                let uni = (inst.z & 4) != 0;
+                var start = pos;
+                var units = 0;
+                while true {
+                    if units >= inst.v {
+                        if (try px_exec(a, px, var st, s, inst.x, start, pos)) >= 0 { matched = true; break; }
+                    }
+                    if units >= inst.w or start <= 0 { break; }
+                    if uni { start = utf8_prev_start(s, start); } else { start = start - 1; }
+                    units = units + 1;
+                }
+            }
+            if matched == neg {
+                if matched { try px_unwind(var st, height); }
+                ok = false;
+            } else {
+                if matched { try px_keep_restores(a, var st, height); }
+                pc = inst.y;
+            }
+        }
+        if !ok {
+            var resumed = false;
+            while st.stack.len() > base {
+                let f = st.stack.pop_or_panic();
+                if f.kind == 1 { try st.slots.set(f.pc, f.pos); }
+                else { pc = f.pc; pos = f.pos; resumed = true; break; }
+            }
+            if !resumed { return -1; }
+        }
+    }
+    return -1;
+}
+
+fn px_first_add_cp(var bits: [4]u64, cp: i64, uni: bool) -> void {
+    if cp < 128 or !uni { if cp < 256 { set_bit(var bits, cast<u8>(cp)); } return; }
+    var lead = 0xC0 | (cp >> 6);
+    if cp >= 0x800 { lead = 0xE0 | (cp >> 12); }
+    if cp >= 0x10000 { lead = 0xF0 | (cp >> 18); }
+    set_bit(var bits, cast<u8>(lead));
+    return;
+}
+fn px_first_class(px: Px, inst: PxInst, var bits: [4]u64) -> bool {
+    let items = px.items.as_slice();
+    let uni = (inst.z & px_f_uni) != 0;
+    for 0..128 |c| {
+        if px_class_has(items, inst.x, inst.y, inst.z, cast<u32>(c)) { set_bit(var bits, cast<u8>(c)); }
+    }
+    if !uni {
+        for 128..256 |c| { if px_class_has(items, inst.x, inst.y, inst.z, cast<u32>(c)) { set_bit(var bits, cast<u8>(c)); } }
+        return true;
+    }
+    for 0xC2..0xF5 |c| { set_bit(var bits, cast<u8>(c)); }
+    return true;
+}
+fn px_first_set(a: Allocator, var px: Px) -> Failure!void {
+    var bits = [4]u64{};
+    var pending = array::new_alloc<i64>(a); defer pending.deinit(a);
+    var seen = array::new_alloc<bool>(a); defer seen.deinit(a);
+    for 0..px.code.len() |_| { try seen.push_alloc(a, false); }
+    try pending.push_alloc(a, 0);
+    while pending.pop() |pc| {
+        if seen.get_or_panic(pc) { continue; }
+        try seen.set(pc, true);
+        let inst = px.code.get_or_panic(pc);
+        let op = inst.op;
+        if op == px_op_char {
+            let uni = (inst.y & px_f_uni) != 0;
+            px_first_add_cp(var bits, inst.x, uni);
+            if (inst.y & px_f_fold) != 0 {
+                if uni and inst.x < 0x110000 {
+                    var eq = [4]u32{};
+                    let count = case_fold_equivalents(cast<u32>(inst.x), var eq);
+                    for 0..count |i| { px_first_add_cp(var bits, cast<i64>(eq[i]), true); }
+                } else if inst.x < 128 { set_bit(var bits, lower(cast<u8>(inst.x))); set_bit(var bits, upper(cast<u8>(inst.x))); }
+            }
+        } else if op == px_op_class { let _ = px_first_class(px, inst, var bits); }
+        else if op == px_op_split { try pending.push_alloc(a, inst.y); try pending.push_alloc(a, inst.x); }
+        else if op == px_op_jmp { try pending.push_alloc(a, inst.x); }
+        else if op == px_op_save or op == px_op_regset or op == px_op_regchk or op == px_op_assert { try pending.push_alloc(a, pc + 1); }
+        else { px.prefilter = false; return; }
+    }
+    px.first = bits;
+    px.prefilter = true;
+    return;
+}
+
+fn px_has_k_or_s(lo: i64, hi: i64) -> bool {
+    let letters = "kKsS";
+    for 0..4 |i| { let c = cast<i64>(letters[i]); if c >= lo and c <= hi { return true; } }
+    return false;
+}
+fn px_analyze(var px: Px, nodes: array::Array<PxNode>, fixed: bool) -> void {
+    for 0..nodes.len() |i| {
+        let node = nodes.get_or_panic(i);
+        let uni = (node.flags & px_f_uni) != 0;
+        let fold = (node.flags & px_f_fold) != 0;
+        if node.kind == px_n_lit {
+            if node.a == 10 { px.can_nl = true; }
+            if uni and ((node.a >= 128 and (fold or !fixed)) or (fold and px_has_k_or_s(node.a, node.a))) { px.sensitive = true; }
+        } else if node.kind == px_n_class {
+            let items = px.items.as_slice();
+            if px_class_has(items, node.a, node.b, node.flags, 10) { px.can_nl = true; }
+            if uni {
+                if (node.flags & px_f_neg) != 0 { px.sensitive = true; }
+                for node.a..node.a + node.b |k| {
+                    let item = items[k];
+                    if item.kind != 0 or item.hi >= 128 or (fold and px_has_k_or_s(item.lo, item.hi)) { px.sensitive = true; }
+                }
+            }
+        } else if node.kind == px_n_any {
+            if (node.flags & px_f_dotall) != 0 { px.can_nl = true; }
+            if uni { px.sensitive = true; }
+        } else if node.kind == px_n_assert {
+            if node.a == 2 or node.a == 3 { px.can_nl = true; }
+            if uni and node.a >= 4 and node.a != 8 { px.sensitive = true; }
+        } else if node.kind == px_n_backref { px.sensitive = true; }
+    }
+    return;
+}
+
+fn px_wrap(a: Allocator, var p: PxParser, root: i64, flags: i64, whole: bool, words: bool) -> Failure!i64 {
+    var node = try px_node(a, var p, px_n_group, root, -1, 0, 0, 0);
+    if words {
+        let left = try px_node(a, var p, px_n_assert, 6, 0, 0, 0, flags);
+        let right = try px_node(a, var p, px_n_assert, 7, 0, 0, 0, flags);
+        node = try px_node(a, var p, px_n_concat, left, node, 0, 0, 0);
+        node = try px_node(a, var p, px_n_concat, node, right, 0, 0, 0);
+    }
+    if whole {
+        let left = try px_node(a, var p, px_n_assert, 0, 0, 0, 0, flags);
+        let right = try px_node(a, var p, px_n_assert, 1, 0, 0, 0, flags);
+        node = try px_node(a, var p, px_n_concat, left, node, 0, 0, 0);
+        node = try px_node(a, var p, px_n_concat, node, right, 0, 0, 0);
+    }
+    return node;
+}
+fn px_build(a: Allocator, var px: Px, patterns: array::Array<string::String>, fixed: bool, flags: i64, pcre: bool, allow_fancy: bool, whole: bool, words: bool) -> Failure!void {
+    var p = PxParser {
+        at: 0, flags: flags, pcre: pcre, allow_fancy: allow_fancy, fixed: fixed,
+        nodes: array::new_alloc<PxNode>(a), depth: 0, groups: 0, fancy: false, max_ref: 0,
+    };
+    defer p.deinit(a);
+    var root = -1;
+    for 0..patterns.len() |i| {
+        if patterns.at(i) |pattern| {
+            let src = pattern.as_bytes();
+            p.at = 0;
+            p.flags = flags;
+            p.depth = 0;
+            var node = 0;
+            if fixed { node = try px_fixed_node(a, var p, src); }
+            else {
+                node = try px_parse_alt(a, var p, src, var px);
+                if p.at != mem::len(src) { return AppError::InvalidRegex; }
+            }
+            node = try px_wrap(a, var p, node, flags, whole, words);
+            if root < 0 { root = node; } else { root = try px_node(a, var p, px_n_alt, root, node, 0, 0, 0); }
+        }
+    }
+    if p.max_ref > p.groups { return AppError::InvalidRegex; }
+    px.fancy = p.fancy;
+    px.uni = (flags & px_f_uni) != 0;
+    px.groups = p.groups + 1;
+    if root < 0 { return; }
+    if words { px.sensitive = (flags & px_f_uni) != 0; }
+    px_analyze(var px, p.nodes, fixed);
+    let _ = try px_emit(a, var px, px_op_save, 0, 0, 0);
+    try px_compile_node(a, var px, p.nodes, root, 0);
+    let _ = try px_emit(a, var px, px_op_save, 1, 0, 0);
+    let _ = try px_emit(a, var px, px_op_match, 0, 0, 0);
+    try px_first_set(a, var px);
+    let size = px_len(p.nodes, root, 0);
+    if size.lo == 0 { px.prefilter = false; }
+    px.active = true;
+    return;
+}
+
+fn px_prepare(a: Allocator, px: Px, var st: PxState) -> Failure!void {
+    let total = px.groups * 2 + px.regs;
+    while st.slots.len() < total { try st.slots.push_alloc(a, -1); }
+    for 0..total |i| { try st.slots.set(i, -1); }
+    st.stack.clear(a);
+    st.steps = 0;
+    return;
+}
+fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure!?Span {
+    if !px.active { return null; }
+    let n = mem::len(s);
+    if from > n { return null; }
+    try px_prepare(a, px, var st);
+    let uni = px.uni;
+    var at = from;
+    while at <= n {
+        if px.prefilter {
+            while at < n and !has_bit(px.first, s[at]) { at = at + 1; }
+            if at >= n { return null; }
+        }
+        st.stack.clear(a);
+        let r = try px_exec(a, px, var st, s, 0, at, -1);
+        if r >= 0 { return Span { start: at, end: r }; }
+        if at < n and uni and s[at] >= 0xC0 { at = at + maximum(1, utf8_decode_at(s, at).len); }
+        else { at = at + 1; }
+    }
+    return null;
+}
+fn px_group(px: Px, st: PxState, group: i64) -> Span {
+    if group < 0 or group >= px.groups or group * 2 + 1 >= st.slots.len() { return Span { start: -1, end: -1 }; }
+    return Span { start: st.slots.get_or_panic(group * 2), end: st.slots.get_or_panic(group * 2 + 1) };
+}
+fn px_name_group(px: Px, name: []u8) -> i64 { return px_lookup_name(px, name); }

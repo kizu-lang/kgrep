@@ -15,11 +15,20 @@ fn run_cli(handle: Io) -> Failure!u8 {
     var options = options_new(a); errdefer options.deinit(a);
     try parse_arguments(handle, a, var options);
     if options.version {
-        try io::write_stdout_line(handle, "kgrep 0.1.1 (Kizu v0.35.0) — 0 unsafe, 0 C, 0 PCRE2 | safe 256-bit SIMD + parallel read_at & d_type walker");
+        try io::write_stdout_line(handle, "kgrep 0.2.0 (Kizu v0.35.0) — 0 unsafe, 0 C, pure-Kizu Unicode + PCRE-style engine | safe 256-bit SIMD + parallel read_at & d_type walker");
         options.deinit(a); return 0;
     }
     if options.help { try print_help(handle); options.deinit(a); return 0; }
-    return execute(handle, a, move options);
+    let first = try execute(handle, a, move options);
+    if first >= 0 { return cast<u8>(first); }
+    let token = -first - 1;
+    var again = options_new(a); errdefer again.deinit(a);
+    try parse_arguments(handle, a, var again);
+    again.no_pf = true;
+    again.pf_skip = token / 2;
+    again.pf_heading = (token % 2) == 1;
+    let second = try execute(handle, a, move again);
+    return cast<u8>(second);
 }
 fn print_help(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage: kgrep [OPTIONS] PATTERN [PATH ...]");
@@ -38,7 +47,11 @@ fn print_help(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "  -., --hidden              -u / -uu / -uuu          --no-ignore");
     try io::write_stdout_line(handle, "      --no-ignore-vcs --no-ignore-dot --no-ignore-global --no-ignore-parent");
     try io::write_stdout_line(handle, "  -L, --follow               --max-depth NUM          --one-file-system");
-    try io::write_stdout_line(handle, "  -a, --text                 -z, --search-zip (gzip)   -j, --threads NUM");
+    try io::write_stdout_line(handle, "  -a, --text  --binary       -z, --search-zip (gz bz2 xz zst lz4)  -j, --threads NUM");
+    try io::write_stdout_line(handle, "  -P, --pcre2  --engine default|pcre2|auto  --auto-hybrid-regex");
+    try io::write_stdout_line(handle, "      --no-unicode  --no-pcre2-unicode  (Unicode \\w \\d \\s \\b . \\p{..} and case folding are on by default)");
+    try io::write_stdout_line(handle, "  -U, --multiline  --multiline-dotall      -r, --replace TEXT ($0 $1 $name ${n} $$)");
+    try io::write_stdout_line(handle, "  -E, --encoding auto|none|utf-8|utf-16|utf-16le|utf-16be|latin1|windows-1252  --no-encoding");
     try io::write_stdout_line(handle, "      --sort path|none       --sortr path             --line-buffered");
     try io::write_stdout_line(handle, "      --no-config            -V, --version            -h, --help");
     try io::write_stdout_line(handle, "Use - as a path to search stdin. Exit status: 0 match, 1 no match, 2 error.");

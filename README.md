@@ -236,12 +236,19 @@ ldd .artifacts/kgrep
 
 ### Compatibility limits
 
-- ASCII/byte-oriented regex engine (no Unicode property tables, PCRE2,
-  multiline `-U`, or UTF-16/legacy encoding conversion). Non-ASCII literals
-  preserve their original UTF-8 bytes; lookaround, backreferences, captures,
-  and replacement are outside this release.
-- Binary file detection inspects the first 8 KiB for NUL bytes (Git-style
-  header heuristic rather than ripgrep's full-stream NUL scan).
+- Regex syntax is Unicode-aware by default (UTF-8 `.`, Unicode `\w \d \s \b`,
+  `\p{..}`/`\P{..}` from Unicode 16.0 tables, simple case folding for `-i`,
+  `-S`, and `(?i)`); `--no-unicode` and `(?-u)` select byte semantics. ASCII
+  patterns keep the SIMD byte fast paths and never decode UTF-8.
+- `-P`/`--pcre2` uses a pure-Kizu backtracking engine (lookaround, captures,
+  backreferences, lazy/possessive quantifiers, atomic groups, inline
+  `i m s x u` flags) with a fixed step limit; it is not linked against the
+  PCRE2 library, so PCRE2-only syntax beyond that set is rejected.
+- `-U`, `-r`, `-E`, and `-z` (gzip, bzip2, xz, zstd, lz4) follow ripgrep's
+  output semantics; compressed input is decoded in memory up to 256 MiB.
+- Binary detection follows ripgrep's buffer-level NUL scan: walked files
+  stop at the buffer holding the first NUL, explicit files and `--binary`
+  print the "binary file matches" notice, and `-a` searches as text.
 - Windows requires an explicit `-` path for piped stdin. The official Kizu
   API does not expose standard-handle kind or terminal detection. POSIX
   detection uses metadata on an opened `/dev/stdin`; explicit `-` is portable.

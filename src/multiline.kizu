@@ -1,0 +1,285 @@
+import std::array;
+import std::mem;
+import std::string;
+import std::sync;
+
+struct MlCtx { cur_off: i64, cur_line: i64, printed_end: i64, after_off: i64, after_line: i64, after_left: i64, any_printed: bool }
+
+fn ml_line_at(var ctx: MlCtx, bytes: []u8, pos: i64) -> i64 {
+    if pos < ctx.cur_off { ctx.cur_off = 0; ctx.cur_line = 1; }
+    if pos > ctx.cur_off { ctx.cur_line = ctx.cur_line + count_newlines(bytes[ctx.cur_off..pos]); ctx.cur_off = pos; }
+    return ctx.cur_line;
+}
+fn ml_line_end(bytes: []u8, pos: i64) -> i64 {
+    let nl = find_nl(bytes, pos);
+    if nl >= mem::len(bytes) { return mem::len(bytes); }
+    return nl + 1;
+}
+fn ml_locate(bytes: []u8, span: Span) -> Span {
+    let start = rfind1(bytes, 0, span.start, '\n');
+    var end = 0;
+    if span.end > start and bytes[span.end - 1] == '\n' { end = span.end; }
+    else { end = ml_line_end(bytes, span.end); }
+    return Span { start: start, end: end };
+}
+fn ml_emit_plain(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, path: []u8, bytes: []u8, start: i64, end: i64, line: i64, selected: bool) -> Failure!void {
+    let previous = scan.output.len();
+    scan.spans.clear(a);
+    try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], line, start, selected);
+    state.printed = state.printed + scan.output.len() - previous;
+    state.last_printed = line;
+    return;
+}
+fn ml_flush_after(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, var ctx: MlCtx, path: []u8, bytes: []u8, limit: i64) -> Failure!void {
+    while ctx.after_left > 0 and ctx.after_off < limit and ctx.after_off < mem::len(bytes) {
+        let end = ml_line_end(bytes, ctx.after_off);
+        try ml_emit_plain(a, shared, var scan, var state, path, bytes, ctx.after_off, end, ctx.after_line, false);
+        ctx.printed_end = end;
+        ctx.after_off = end; ctx.after_line = ctx.after_line + 1; ctx.after_left = ctx.after_left - 1;
+    }
+    ctx.after_left = 0;
+    return;
+}
+fn ml_before(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, var ctx: MlCtx, path: []u8, bytes: []u8, start: i64, line: i64) -> Failure!void {
+    try ml_flush_after(a, shared, var scan, var state, var ctx, path, bytes, start);
+    var from = start;
+    var first_line = line;
+    var count = 0;
+    while count < shared.options.before and from > ctx.printed_end {
+        from = rfind1(bytes, ctx.printed_end, from - 1, '\n');
+        count = count + 1; first_line = first_line - 1;
+    }
+    let context = shared.options.before > 0 or shared.options.after > 0;
+    if context and ctx.any_printed and first_line > state.last_printed + 1 and !shared.options.json {
+        try scan.output.append_bytes_alloc(a, "--\n");
+        state.printed = state.printed + 3;
+    }
+    var at = from;
+    var current = first_line;
+    while at < start {
+        let end = ml_line_end(bytes, at);
+        try ml_emit_plain(a, shared, var scan, var state, path, bytes, at, end, current, false);
+        at = end; current = current + 1;
+    }
+    ctx.any_printed = true;
+    return;
+}
+fn ml_collect(a: Allocator, shared: Shared, var scan: Scan, bytes: []u8, start: i64, end: i64) -> Failure!void {
+    scan.spans.clear(a);
+    scan.caps.clear(a);
+    let want_caps = shared.matcher.repl_caps and shared.options.has_replace;
+    let groups = shared.matcher.px.groups;
+    let hay = bytes[0..end];
+    var at = start;
+    var last_end = -1;
+    while at <= end {
+        if try px_find(a, shared.matcher.px, var scan.px, hay, at) |span| {
+            if span.start >= end and !(span.start == end and span.end == end and start == end) { break; }
+            if span.start != span.end or span.start != last_end {
+                try scan.spans.push_alloc(a, Span { start: span.start - start, end: span.end - start });
+                if want_caps {
+                    for 0..groups |g| {
+                        let group = px_group(shared.matcher.px, scan.px, g);
+                        var gs = group.start; var ge = group.end;
+                        if gs >= 0 { gs = gs - start; ge = ge - start; }
+                        try scan.caps.push_alloc(a, gs); try scan.caps.push_alloc(a, ge);
+                    }
+                }
+            }
+            last_end = span.end;
+            at = span.end;
+            if span.end == span.start { at = at + 1; }
+        } else { break; }
+    }
+    return;
+}
+fn ml_print_block(a: Allocator, shared: Shared, var scan: Scan, path: []u8, block: []u8, bs: i64, line: i64) -> Failure!void {
+    var text = string::new_alloc(a); defer text.deinit(a);
+    var marks = array::new_alloc<Span>(a); defer marks.deinit(a);
+    if shared.options.has_replace {
+        let repl_bytes = shared.options.replace.as_bytes();
+        var at = 0;
+        for 0..scan.spans.len() |i| {
+            let span = scan.spans.get_or_panic(i);
+            try text.append_bytes_alloc(a, block[at..span.start]);
+            let mark_start = text.len();
+            try render_replacement(a, var text, shared.matcher, repl_bytes, block, scan.spans, scan.caps, i);
+            try marks.push_alloc(a, Span { start: mark_start, end: text.len() });
+            at = span.end;
+        }
+        try text.append_bytes_alloc(a, block[at..mem::len(block)]);
+    } else {
+        try text.append_bytes_alloc(a, block);
+        for 0..scan.spans.len() |i| { try marks.push_alloc(a, scan.spans.get_or_panic(i)); }
+    }
+    let r = text.as_bytes();
+    let color = shared.options.color == 1;
+    if shared.options.vimgrep {
+        for 0..marks.len() |i| {
+            let span = marks.get_or_panic(i);
+            let ls = rfind1(r, 0, span.start, '\n');
+            let le = find_nl(r, ls);
+            let ln = line + count_newlines(r[0..ls]);
+            try format_prefix(a, var scan.output, shared.options, true, path, ln, span.start - ls + 1, bs + ls, true);
+            try scan.output.append_bytes_alloc(a, r[ls..le]);
+            try scan.output.append_byte_alloc(a, '\n');
+        }
+        return;
+    }
+    var column = 1;
+    if marks.len() > 0 { column = marks.get_or_panic(0).start + 1; }
+    var ls = 0;
+    var ln = line;
+    var mi = 0;
+    while ls < mem::len(r) {
+        let le = find_nl(r, ls);
+        if shared.options.only {
+            for 0..marks.len() |i| {
+                let m = marks.get_or_panic(i);
+                let ps = maximum(ls, m.start);
+                let pe = minimum(le, m.end);
+                if pe > ps {
+                    try format_prefix(a, var scan.output, shared.options, shared.show_filename, path, ln, m.start + 1, bs + m.start, true);
+                    if color { try scan.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                    try scan.output.append_bytes_alloc(a, r[ps..pe]);
+                    if color { try scan.output.append_bytes_alloc(a, "\x1b[0m"); }
+                    try scan.output.append_byte_alloc(a, '\n');
+                }
+            }
+        } else {
+            try format_prefix(a, var scan.output, shared.options, shared.show_filename, path, ln, column, bs + ls, true);
+            if color {
+                var at = ls;
+                while mi < marks.len() and marks.get_or_panic(mi).end <= ls and !(marks.get_or_panic(mi).start == marks.get_or_panic(mi).end and marks.get_or_panic(mi).start >= ls) { mi = mi + 1; }
+                var k = mi;
+                while k < marks.len() and marks.get_or_panic(k).start < le {
+                    let m = marks.get_or_panic(k);
+                    let ps = maximum(at, m.start);
+                    let pe = minimum(le, m.end);
+                    if pe > ps {
+                        try scan.output.append_bytes_alloc(a, r[at..ps]);
+                        try scan.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
+                        try scan.output.append_bytes_alloc(a, r[ps..pe]);
+                        try scan.output.append_bytes_alloc(a, "\x1b[0m");
+                        at = pe;
+                    }
+                    k = k + 1;
+                }
+                try scan.output.append_bytes_alloc(a, r[at..le]);
+            } else {
+                try scan.output.append_bytes_alloc(a, r[ls..le]);
+            }
+            try scan.output.append_byte_alloc(a, '\n');
+        }
+        ls = le + 1;
+        ln = ln + 1;
+    }
+    return;
+}
+fn ml_unit(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, var ctx: MlCtx, path: []u8, bytes: []u8, bs: i64, be: i64) -> Failure!void {
+    try ml_collect(a, shared, var scan, bytes, bs, be);
+    let line = ml_line_at(var ctx, bytes, bs);
+    let lines = count_newlines(bytes[bs..be]) + (if be > bs and bytes[be - 1] != '\n' { 1 } else { 0 });
+    state.selected = state.selected + lines;
+    state.matches = state.matches + scan.spans.len();
+    if shared.options.mode != Mode::Count and shared.options.mode != Mode::CountMatches and shared.options.mode != Mode::FilesWithout { record_match_scan(shared, var scan); }
+    if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout { state.stopped = true; return; }
+    if shared.options.mode != Mode::Lines { return; }
+    if state.binary and !shared.options.json { state.stopped = true; return; }
+    try ml_begin(a, shared, var scan, var state, path);
+    try ml_before(a, shared, var scan, var state, var ctx, path, bytes, bs, line);
+    if shared.options.before > 0 or shared.options.after > 0 { try ml_collect(a, shared, var scan, bytes, bs, be); }
+    let previous = scan.output.len();
+    if shared.options.json {
+        try json_line(a, var scan.output, shared.matcher, shared.options, scan.caps, path, bytes[bs..be], line, bs, scan.spans, true);
+    } else {
+        try ml_print_block(a, shared, var scan, path, bytes[bs..be], bs, line);
+    }
+    state.printed = state.printed + scan.output.len() - previous;
+    state.last_printed = line + maximum(lines, 1) - 1;
+    ctx.printed_end = be;
+    ctx.after_off = be; ctx.after_line = state.last_printed + 1; ctx.after_left = shared.options.after;
+    return;
+}
+fn ml_inverted(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, var ctx: MlCtx, path: []u8, bytes: []u8, start: i64, end: i64) -> Failure!void {
+    var at = start;
+    while at < end and !state.stopped {
+        if state.selected >= shared.options.max_count { state.stopped = true; return; }
+        let le = ml_line_end(bytes, at);
+        let line = ml_line_at(var ctx, bytes, at);
+        state.selected = state.selected + 1;
+        state.matches = state.matches + 1;
+        if shared.options.mode != Mode::Count and shared.options.mode != Mode::CountMatches and shared.options.mode != Mode::FilesWithout { record_match_scan(shared, var scan); }
+        if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout { state.stopped = true; return; }
+        if shared.options.mode == Mode::Lines {
+            if state.binary and !shared.options.json { state.stopped = true; return; }
+            try ml_begin(a, shared, var scan, var state, path);
+            try ml_before(a, shared, var scan, var state, var ctx, path, bytes, at, line);
+            try ml_emit_plain(a, shared, var scan, var state, path, bytes, at, le, line, true);
+            ctx.printed_end = le;
+            ctx.after_off = le; ctx.after_line = line + 1; ctx.after_left = shared.options.after;
+        }
+        at = le;
+    }
+    return;
+}
+fn search_multiline(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var state: FileState, path: []u8, bytes: []u8, explicit: bool) -> Failure!void {
+    let n = mem::len(bytes);
+    state.bytes = n;
+    if !shared.options.text {
+        let check = minimum(n, 65536);
+        let nul = scan1(bytes[0..check], 0, 0);
+        if nul < check {
+            state.binary = true;
+            state.binary_offset = nul;
+            if !(explicit or shared.options.binary) { state.bytes = 0; state.quit = true; return; }
+        }
+    }
+    var ctx = MlCtx { cur_off: 0, cur_line: 1, printed_end: 0, after_off: 0, after_line: 1, after_left: 0, any_printed: false };
+    var pos = 0;
+    if shared.options.invert {
+        while pos < n and !state.stopped and !shared.stop.load(sync::Ordering::Relaxed) {
+            var range_end = n;
+            var next = n;
+            if try px_find(a, shared.matcher.px, var scan.px, bytes, pos) |m| {
+                let line = ml_locate(bytes, m);
+                range_end = maximum(pos, line.start);
+                next = line.end;
+                if next <= pos { next = pos + 1; }
+            }
+            try ml_inverted(a, shared, var scan, var state, var ctx, path, bytes, pos, range_end);
+            pos = next;
+        }
+    } else {
+        var found = 0;
+        var block_start = -1;
+        var block_end = -1;
+        while pos < n and found < shared.options.max_count and !state.stopped and !shared.stop.load(sync::Ordering::Relaxed) {
+            if try px_find(a, shared.matcher.px, var scan.px, bytes, pos) |m| {
+                if m.end == m.start { pos = m.end + 1; } else { pos = m.end; }
+                found = found + 1;
+                let line = ml_locate(bytes, m);
+                if block_start >= 0 and block_end >= line.start {
+                    block_end = maximum(block_end, line.end);
+                } else {
+                    if block_start >= 0 { try ml_unit(a, shared, var scan, var state, var ctx, path, bytes, block_start, block_end); }
+                    block_start = line.start; block_end = line.end;
+                }
+            } else { break; }
+        }
+        if block_start >= 0 and !state.stopped { try ml_unit(a, shared, var scan, var state, var ctx, path, bytes, block_start, block_end); }
+    }
+    if shared.options.mode == Mode::Lines and !(state.binary and !shared.options.json and state.stopped) {
+        try ml_flush_after(a, shared, var scan, var state, var ctx, path, bytes, n);
+    }
+    if shared.options.mode == Mode::Count { state.selected = state.matches; }
+    if shared.options.invert and shared.options.mode == Mode::CountMatches { state.matches = state.selected; }
+    if scan.output.len() >= 131072 { try output_flush(handle, a, shared, var scan, false); }
+    return;
+}
+fn ml_begin(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, path: []u8) -> Failure!void {
+    let previous = scan.output.len();
+    try begin_output(a, shared, var scan, var state, path);
+    state.printed = state.printed + scan.output.len() - previous;
+    return;
+}
