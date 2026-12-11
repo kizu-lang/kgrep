@@ -1,0 +1,400 @@
+import std::mem;
+import std::simd;
+
+pub struct Utf8Decoded { pub cp: u32, pub len: i64 }
+pub struct CodepointRange { pub lo: u32, pub hi: u32 }
+
+const uc_max = 0x10FFFF;
+const uc_end = 0x110000;
+const uc_gc_count = 30;
+const uc_gc_cn = 29;
+const uc_prop_l = 30;
+const uc_prop_m = 31;
+const uc_prop_n = 32;
+const uc_prop_p = 33;
+const uc_prop_s = 34;
+const uc_prop_z = 35;
+const uc_prop_c = 36;
+const uc_prop_lc = 37;
+const uc_prop_alphabetic = 40;
+const uc_prop_white_space = 41;
+const uc_prop_ascii = 42;
+const uc_prop_ascii_hex = 43;
+const uc_prop_word = 44;
+const uc_prop_any = 45;
+const uc_prop_assigned = 46;
+const uc_prop_uppercase = 47;
+const uc_prop_lowercase = 48;
+const uc_prop_join_control = 49;
+const uc_prop_script = 100;
+
+pub fn utf8_decode_at(buf: []u8, pos: i64) -> Utf8Decoded {
+    let n = mem::len(buf);
+    if pos < 0 or pos >= n { return Utf8Decoded { cp: 0xFFFD, len: 0 }; }
+    let b0 = cast<i64>(buf[pos]);
+    if b0 < 0x80 { return Utf8Decoded { cp: cast<u32>(b0), len: 1 }; }
+    var width = 0;
+    var low = 0x80;
+    var high = 0xBF;
+    var value = 0;
+    if b0 >= 0xC2 and b0 <= 0xDF { width = 2; value = b0 & 0x1F; }
+    else if b0 >= 0xE0 and b0 <= 0xEF {
+        width = 3; value = b0 & 0x0F;
+        if b0 == 0xE0 { low = 0xA0; }
+        if b0 == 0xED { high = 0x9F; }
+    } else if b0 >= 0xF0 and b0 <= 0xF4 {
+        width = 4; value = b0 & 0x07;
+        if b0 == 0xF0 { low = 0x90; }
+        if b0 == 0xF4 { high = 0x8F; }
+    } else { return Utf8Decoded { cp: 0xFFFD, len: 1 }; }
+    if pos + width > n { return Utf8Decoded { cp: 0xFFFD, len: 1 }; }
+    let b1 = cast<i64>(buf[pos + 1]);
+    if b1 < low or b1 > high { return Utf8Decoded { cp: 0xFFFD, len: 1 }; }
+    value = (value << 6) | (b1 & 0x3F);
+    for 2..width |k| {
+        let b = cast<i64>(buf[pos + k]);
+        if b < 0x80 or b > 0xBF { return Utf8Decoded { cp: 0xFFFD, len: 1 }; }
+        value = (value << 6) | (b & 0x3F);
+    }
+    return Utf8Decoded { cp: cast<u32>(value), len: width };
+}
+
+pub fn utf8_prev_start(buf: []u8, pos: i64) -> i64 {
+    var end = pos;
+    if end > mem::len(buf) { end = mem::len(buf); }
+    if end <= 0 { return 0; }
+    var start = end - 1;
+    while start > 0 and end - start < 4 and (buf[start] & 0xC0) == 0x80 { start = start - 1; }
+    if start + utf8_decode_at(buf, start).len == end { return start; }
+    return end - 1;
+}
+
+pub fn utf8_is_ascii_chunk(buf: []u8) -> bool {
+    let n = mem::len(buf);
+    var at = 0;
+    while at + 128 <= n {
+        let v0 = simd::load_u8x32(buf, at) | simd::load_u8x32(buf, at + 32);
+        let v1 = simd::load_u8x32(buf, at + 64) | simd::load_u8x32(buf, at + 96);
+        if simd::bitmask_u8x32(v0 | v1) != 0 { return false; }
+        at = at + 128;
+    }
+    while at + 32 <= n {
+        if simd::bitmask_u8x32(simd::load_u8x32(buf, at)) != 0 { return false; }
+        at = at + 32;
+    }
+    while at < n {
+        if buf[at] >= 0x80 { return false; }
+        at = at + 1;
+    }
+    return true;
+}
+
+fn uc_cp3(table: []u8, at: i64) -> i64 {
+    return (cast<i64>(table[at]) << 16) | (cast<i64>(table[at + 1]) << 8) | cast<i64>(table[at + 2]);
+}
+
+const uc_t_gc = 0;
+const uc_t_sc = 1;
+const uc_t_alpha = 2;
+const uc_t_space = 3;
+const uc_t_hex = 4;
+const uc_t_upper = 5;
+const uc_t_lower = 6;
+const uc_t_join = 7;
+const uc_t_fold = 8;
+const uc_t_fold_reverse = 9;
+const uc_q_run_value = 0;
+const uc_q_run_next = 1;
+const uc_q_toggle_has = 2;
+const uc_q_toggle_next = 3;
+const uc_q_pair_lower = 4;
+const uc_q_pair_key = 5;
+const uc_q_pair_value = 6;
+
+fn uc_table(id: i64) -> []u8 {
+    if id == uc_t_gc { return uc_gc_runs(); }
+    if id == uc_t_sc { return uc_sc_runs(); }
+    if id == uc_t_alpha { return uc_alphabetic(); }
+    if id == uc_t_space { return uc_white_space(); }
+    if id == uc_t_hex { return uc_ascii_hex(); }
+    if id == uc_t_upper { return uc_uppercase(); }
+    if id == uc_t_lower { return uc_lowercase(); }
+    if id == uc_t_join { return uc_join_control(); }
+    if id == uc_t_fold { return uc_fold(); }
+    return uc_fold_reverse();
+}
+
+fn uc_query(id: i64, query: i64, arg: i64) -> i64 {
+    let table = uc_table(id);
+    let size = mem::len(table);
+    if query == uc_q_run_value or query == uc_q_run_next {
+        var low = 0;
+        var high = size / 4;
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if uc_cp3(table, middle * 4) <= arg { low = middle; } else { high = middle; }
+        }
+        if query == uc_q_run_value { return cast<i64>(table[low * 4 + 3]); }
+        if (low + 1) * 4 >= size { return uc_end; }
+        return uc_cp3(table, (low + 1) * 4);
+    }
+    if query == uc_q_toggle_has or query == uc_q_toggle_next {
+        var low = 0;
+        var high = size / 3;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if uc_cp3(table, middle * 3) <= arg { low = middle + 1; } else { high = middle; }
+        }
+        if query == uc_q_toggle_has { return low & 1; }
+        if low * 3 >= size { return uc_end; }
+        return uc_cp3(table, low * 3);
+    }
+    if query == uc_q_pair_lower {
+        var low = 0;
+        var high = size / 6;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if uc_cp3(table, middle * 6) < arg { low = middle + 1; } else { high = middle; }
+        }
+        return low;
+    }
+    if arg * 6 >= size { return -1; }
+    if query == uc_q_pair_key { return uc_cp3(table, arg * 6); }
+    return uc_cp3(table, arg * 6 + 3);
+}
+
+fn uc_run_value(id: i64, cp: i64) -> i64 { return uc_query(id, uc_q_run_value, cp); }
+fn uc_run_next(id: i64, cp: i64) -> i64 { return uc_query(id, uc_q_run_next, cp); }
+fn uc_toggle_has(id: i64, cp: i64) -> bool { return uc_query(id, uc_q_toggle_has, cp) == 1; }
+fn uc_toggle_next(id: i64, cp: i64) -> i64 { return uc_query(id, uc_q_toggle_next, cp); }
+
+fn uc_min(a: i64, b: i64) -> i64 { if a < b { return a; } return b; }
+
+pub fn general_category(cp: u32) -> i64 {
+    if cp > 0x10FFFF { return uc_gc_cn; }
+    return uc_run_value(uc_t_gc, cast<i64>(cp));
+}
+
+pub fn script_of(cp: u32) -> i64 {
+    if cp > 0x10FFFF { return 0; }
+    return uc_run_value(uc_t_sc, cast<i64>(cp));
+}
+
+pub fn script_count() -> i64 { return uc_script_count; }
+
+pub fn script_name(index: i64) -> []u8 {
+    let table = uc_script_names();
+    var at = 0;
+    var seen = 0;
+    while at < mem::len(table) {
+        let width = cast<i64>(table[at]);
+        if seen == index { return table[at + 1..at + 1 + width]; }
+        at = at + 1 + width;
+        seen = seen + 1;
+    }
+    return "";
+}
+
+fn uc_ascii_word(cp: u32) -> bool {
+    return (cp >= 97 and cp <= 122) or (cp >= 65 and cp <= 90) or (cp >= 48 and cp <= 57) or cp == 95;
+}
+
+pub fn is_word(cp: u32) -> bool {
+    if cp < 128 { return uc_ascii_word(cp); }
+    if cp > 0x10FFFF { return false; }
+    let value = cast<i64>(cp);
+    if uc_toggle_has(uc_t_alpha, value) { return true; }
+    let gc = uc_run_value(uc_t_gc, value);
+    if gc == 5 or gc == 6 or gc == 7 or gc == 8 or gc == 11 { return true; }
+    return cp == 0x200C or cp == 0x200D;
+}
+
+pub fn is_digit(cp: u32) -> bool {
+    if cp < 128 { return cp >= 48 and cp <= 57; }
+    return general_category(cp) == 8;
+}
+
+pub fn is_whitespace(cp: u32) -> bool {
+    if cp < 128 { return cp == 32 or (cp >= 9 and cp <= 13); }
+    if cp > 0x10FFFF { return false; }
+    return uc_toggle_has(uc_t_space, cast<i64>(cp));
+}
+
+fn uc_gc_in_group(group: i64, gc: i64) -> bool {
+    if group == uc_prop_l { return gc <= 4; }
+    if group == uc_prop_m { return gc >= 5 and gc <= 7; }
+    if group == uc_prop_n { return gc >= 8 and gc <= 10; }
+    if group == uc_prop_p { return gc >= 11 and gc <= 17; }
+    if group == uc_prop_s { return gc >= 18 and gc <= 21; }
+    if group == uc_prop_z { return gc >= 22 and gc <= 24; }
+    if group == uc_prop_c { return gc >= 25; }
+    if group == uc_prop_lc { return gc <= 2; }
+    return false;
+}
+
+fn uc_toggle_table(prop: i64) -> i64 {
+    if prop == uc_prop_alphabetic { return uc_t_alpha; }
+    if prop == uc_prop_white_space { return uc_t_space; }
+    if prop == uc_prop_ascii_hex { return uc_t_hex; }
+    if prop == uc_prop_uppercase { return uc_t_upper; }
+    if prop == uc_prop_lowercase { return uc_t_lower; }
+    if prop == uc_prop_join_control { return uc_t_join; }
+    return -1;
+}
+
+pub fn matches_property(prop_id: u16, cp: u32) -> bool {
+    if cp > 0x10FFFF { return false; }
+    let prop = cast<i64>(prop_id);
+    let value = cast<i64>(cp);
+    if prop == uc_prop_ascii { return value < 128; }
+    if prop == uc_prop_any { return true; }
+    if prop == uc_prop_word { return is_word(cp); }
+    let toggle = uc_toggle_table(prop);
+    if toggle >= 0 { return uc_toggle_has(toggle, value); }
+    var table = uc_t_gc;
+    if prop >= uc_prop_script and prop < uc_prop_script + uc_script_count { table = uc_t_sc; }
+    else if prop > uc_prop_lc and prop != uc_prop_assigned { return false; }
+    let found = uc_run_value(table, value);
+    if table == uc_t_sc { return found == prop - uc_prop_script; }
+    if prop < uc_gc_count { return found == prop; }
+    if prop == uc_prop_assigned { return found != uc_gc_cn; }
+    return uc_gc_in_group(prop, found);
+}
+
+fn uc_next_change(prop: i64, cp: i64) -> i64 {
+    if prop == uc_prop_ascii { if cp < 128 { return 128; } return uc_end; }
+    if prop == uc_prop_any { return uc_end; }
+    if prop == uc_prop_word {
+        var next = uc_end;
+        for 0..3 |k| {
+            var found = 0;
+            if k == 0 { found = uc_run_next(uc_t_gc, cp); }
+            else {
+                var table = uc_t_alpha;
+                if k == 2 { table = uc_t_join; }
+                found = uc_toggle_next(table, cp);
+            }
+            next = uc_min(next, found);
+        }
+        return next;
+    }
+    let toggle = uc_toggle_table(prop);
+    if toggle >= 0 { return uc_toggle_next(toggle, cp); }
+    var table = uc_t_gc;
+    if prop >= uc_prop_script { table = uc_t_sc; }
+    return uc_run_next(table, cp);
+}
+
+pub fn property_next_range(prop_id: u16, from: u32) -> ?CodepointRange {
+    let prop = cast<i64>(prop_id);
+    var cp = cast<i64>(from);
+    while cp <= uc_max and !matches_property(prop_id, cast<u32>(cp)) { cp = uc_next_change(prop, cp); }
+    if cp > 0x10FFFF { return null; }
+    let lo = cp;
+    var hi = uc_max;
+    while true {
+        let next = uc_next_change(prop, cp);
+        if next > uc_max { break; }
+        if !matches_property(prop_id, cast<u32>(next)) { hi = next - 1; break; }
+        cp = next;
+    }
+    return CodepointRange { lo: cast<u32>(lo), hi: cast<u32>(hi) };
+}
+
+fn uc_name_lookup(key: []u8, low: i64, high: i64) -> ?u16 {
+    let table = uc_names();
+    let size = mem::len(key);
+    var at = 0;
+    while at < mem::len(table) {
+        let width = cast<i64>(table[at]);
+        let id = (cast<i64>(table[at + 1 + width]) << 8) | cast<i64>(table[at + 2 + width]);
+        if width == size and id >= low and id <= high and mem::equal_bytes(table[at + 1..at + 1 + width], key) {
+            return cast<u16>(id);
+        }
+        at = at + 3 + width;
+    }
+    return null;
+}
+
+fn uc_name_any(key: []u8, low: i64, high: i64) -> ?u16 {
+    if uc_name_lookup(key, low, high) |id| { return id; }
+    if mem::len(key) > 2 and key[0] == 'i' and key[1] == 's' { return uc_name_lookup(key[2..mem::len(key)], low, high); }
+    return null;
+}
+
+pub fn parse_property_name(name: []u8) -> ?u16 {
+    var buf = [96]u8{};
+    var n = 0;
+    var split = -1;
+    for 0..mem::len(name) |i| {
+        var b = name[i];
+        if b >= 0x80 or n >= 96 { return null; }
+        if b == '=' or b == ':' {
+            if split >= 0 { return null; }
+            split = n;
+        } else if b != ' ' and b != '_' and b != '-' and b != '\t' {
+            if b >= 'A' and b <= 'Z' { b = b + 32; }
+            buf[n] = b;
+            n = n + 1;
+        }
+    }
+    let bytes = buf.as_bytes();
+    if split < 0 {
+        if n == 0 { return null; }
+        return uc_name_any(bytes[0..n], 0, 0xFFFF);
+    }
+    let key = bytes[0..split];
+    let value = bytes[split..n];
+    if mem::len(value) == 0 { return null; }
+    if mem::equal_bytes(key, "gc") or mem::equal_bytes(key, "generalcategory") {
+        return uc_name_any(value, 0, uc_prop_lc);
+    }
+    if mem::equal_bytes(key, "sc") or mem::equal_bytes(key, "script") {
+        return uc_name_any(value, uc_prop_script, uc_prop_script + uc_script_count - 1);
+    }
+    return null;
+}
+
+fn simple_case_fold(cp: u32) -> u32 {
+    if cp < 128 {
+        if cp >= 65 and cp <= 90 { return cp + 32; }
+        return cp;
+    }
+    if cp > 0x10FFFF { return cp; }
+    let value = cast<i64>(cp);
+    let index = uc_query(uc_t_fold, uc_q_pair_lower, value);
+    if uc_query(uc_t_fold, uc_q_pair_key, index) == value { return cast<u32>(uc_query(uc_t_fold, uc_q_pair_value, index)); }
+    return cp;
+}
+
+fn uc_push_unique(var out: [4]u32, count: i64, cp: u32) -> i64 {
+    for 0..count |i| { if out[i] == cp { return count; } }
+    if count >= 4 { return count; }
+    out[count] = cp;
+    return count + 1;
+}
+
+pub fn case_fold_equivalents(cp: u32, var out: [4]u32) -> i64 {
+    out[0] = cp;
+    if cp < 128 {
+        let letter = (cp >= 97 and cp <= 122) or (cp >= 65 and cp <= 90);
+        if !letter { return 1; }
+        let lower_cp = cp | 0x20;
+        if lower_cp != 107 and lower_cp != 115 {
+            out[1] = cp ^ 0x20;
+            return 2;
+        }
+    }
+    if cp > 0x10FFFF { return 1; }
+    let target = simple_case_fold(cp);
+    var count = uc_push_unique(var out, 1, target);
+    let key = cast<i64>(target);
+    var index = uc_query(uc_t_fold_reverse, uc_q_pair_lower, key);
+    while uc_query(uc_t_fold_reverse, uc_q_pair_key, index) == key {
+        count = uc_push_unique(var out, count, cast<u32>(uc_query(uc_t_fold_reverse, uc_q_pair_value, index)));
+        index = index + 1;
+    }
+    return count;
+}
+
+pub fn unicode_version() -> []u8 { return uc_unicode_version; }

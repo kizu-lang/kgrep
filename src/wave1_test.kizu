@@ -1,0 +1,201 @@
+import std::mem;
+import std::string;
+import std::testing;
+
+test "utf8 decode steps scalars and replaces each invalid byte" {
+    let text = "a\xc3\xa9\xe6\x97\xa5\xf0\x9f\x98\x80";
+    let d0 = utf8_decode_at(text, 0);
+    testing::expect(d0.cp == 0x61 and d0.len == 1);
+    let d1 = utf8_decode_at(text, 1);
+    testing::expect(d1.cp == 0xE9 and d1.len == 2);
+    let d2 = utf8_decode_at(text, 3);
+    testing::expect(d2.cp == 0x65E5 and d2.len == 3);
+    let d3 = utf8_decode_at(text, 6);
+    testing::expect(d3.cp == 0x1F600 and d3.len == 4);
+    testing::expect(utf8_decode_at(text, 10).len == 0);
+    let bad = "\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80\xe3\x81\xff";
+    var at = 0;
+    while at < mem::len(bad) {
+        let d = utf8_decode_at(bad, at);
+        testing::expect(d.cp == 0xFFFD and d.len == 1);
+        at = at + d.len;
+    }
+}
+
+test "utf8 prev_start walks boundaries and ascii chunk uses SIMD blocks" {
+    let text = "a\xc3\xa9\xe6\x97\xa5\xf0\x9f\x98\x80";
+    testing::expect(utf8_prev_start(text, 10) == 6);
+    testing::expect(utf8_prev_start(text, 6) == 3);
+    testing::expect(utf8_prev_start(text, 3) == 1);
+    testing::expect(utf8_prev_start(text, 1) == 0);
+    testing::expect(utf8_prev_start(text, 0) == 0);
+    testing::expect(utf8_prev_start("a\x80\x80", 3) == 2);
+    var block = [200]u8{};
+    for 0..200 |i| { block[i] = 'x'; }
+    testing::expect(utf8_is_ascii_chunk(block.as_bytes()));
+    for 0..200 |i| {
+        block[i] = 0x80;
+        testing::expect(!utf8_is_ascii_chunk(block.as_bytes()));
+        block[i] = 'x';
+    }
+    testing::expect(!utf8_is_ascii_chunk(text));
+}
+
+test "unicode word digit and whitespace classes follow regex Unicode mode" {
+    testing::expect(is_word(0x5F) and is_word(0x7A) and !is_word(0x2D));
+    testing::expect(is_word(0x65E5) and is_word(0x3042) and is_word(0x0301) and is_word(0x0660) and is_word(0x203F));
+    testing::expect(is_word(0x200C) and is_word(0x200D) and is_word(0x1D400));
+    testing::expect(!is_word(0x1F600) and !is_word(0x3000) and !is_word(0x110000));
+    testing::expect(is_digit(0x39) and is_digit(0x0660) and is_digit(0xFF19) and is_digit(0x1D7CE) and !is_digit(0x00B2));
+    testing::expect(is_whitespace(0x20) and is_whitespace(0x0B) and is_whitespace(0x85) and is_whitespace(0x3000) and is_whitespace(0x2029));
+    testing::expect(!is_whitespace(0x200B) and !is_whitespace(0x1C));
+}
+
+test "unicode property names resolve like ripgrep and ranges cover members" {
+    let lu = parse_property_name("Uppercase_Letter") orelse return testing::fail("Uppercase_Letter");
+    testing::expect((parse_property_name("lu") orelse 999) == lu);
+    testing::expect((parse_property_name("is Lu") orelse 999) == lu);
+    testing::expect((parse_property_name("gc=Lu") orelse 999) == lu);
+    testing::expect(matches_property(lu, 0x41) and !matches_property(lu, 0x61));
+    let greek = parse_property_name("Greek") orelse return testing::fail("Greek");
+    testing::expect((parse_property_name("sc=Grek") orelse 999) == greek);
+    testing::expect(matches_property(greek, 0x03B1) and !matches_property(greek, 0x0342));
+    let han = parse_property_name("Han") orelse return testing::fail("Han");
+    testing::expect(matches_property(han, 0x65E5) and !matches_property(han, 0x3042));
+    let hira = parse_property_name("Hiragana") orelse return testing::fail("Hiragana");
+    testing::expect(matches_property(hira, 0x3042));
+    testing::expect(parse_property_name("Cs") == null and parse_property_name("Unknown") == null and parse_property_name("bogus") == null);
+    let ascii = parse_property_name("ASCII") orelse return testing::fail("ASCII");
+    let first = property_next_range(ascii, 0) orelse return testing::fail("ascii range");
+    testing::expect(first.lo == 0 and first.hi == 0x7F and property_next_range(ascii, 0x80) == null);
+    let nd = parse_property_name("Nd") orelse return testing::fail("Nd");
+    let digits = property_next_range(nd, 0x40) orelse return testing::fail("Nd range");
+    testing::expect(digits.lo == 0x0660 and digits.hi == 0x0669);
+    let space = parse_property_name("White_Space") orelse return testing::fail("White_Space");
+    testing::expect(matches_property(space, 0x3000) and (parse_property_name("space") orelse 999) == space);
+    testing::expect(general_category(0x1171E) == 6);
+}
+
+test "unicode simple case folding equivalence classes" {
+    testing::expect(simple_case_fold(0x4B) == 0x6B and simple_case_fold(0x212A) == 0x6B and simple_case_fold(0x17F) == 0x73);
+    testing::expect(simple_case_fold(0x3A3) == 0x3C3 and simple_case_fold(0x3C2) == 0x3C3 and simple_case_fold(0x1E9E) == 0xDF);
+    testing::expect(simple_case_fold(0x130) == 0x130 and simple_case_fold(0x131) == 0x131 and simple_case_fold(0x10400) == 0x10428);
+    var out = [4]u32{};
+    testing::expect(case_fold_equivalents(0x6B, var out) == 3);
+    testing::expect(out[0] == 0x6B and out[1] == 0x4B and out[2] == 0x212A);
+    testing::expect(case_fold_equivalents(0x53, var out) == 3);
+    testing::expect(out[0] == 0x53 and out[1] == 0x73 and out[2] == 0x17F);
+    testing::expect(case_fold_equivalents(0x61, var out) == 2 and out[1] == 0x41);
+    testing::expect(case_fold_equivalents(0x31, var out) == 1);
+    testing::expect(case_fold_equivalents(0x3C2, var out) == 3);
+    testing::expect(case_fold_equivalents(0x3B8, var out) == 4);
+    testing::expect(case_fold_equivalents(0x130, var out) == 1 and case_fold_equivalents(0x131, var out) == 1);
+    testing::expect(case_fold_equivalents(0xDF, var out) == 2 and out[1] == 0x1E9E);
+    testing::expect(case_fold_equivalents(0x65E5, var out) == 1);
+}
+
+test "encoding labels and BOM detection" {
+    testing::expect((parse_encoding("UTF-16LE") orelse Encoding::None) == Encoding::Utf16Le);
+    testing::expect((parse_encoding(" utf8 ") orelse Encoding::None) == Encoding::Utf8);
+    testing::expect((parse_encoding("cp1252") orelse Encoding::None) == Encoding::Windows1252);
+    testing::expect((parse_encoding("latin1") orelse Encoding::None) == Encoding::Latin1);
+    testing::expect((parse_encoding("none") orelse Encoding::Auto) == Encoding::None);
+    testing::expect(parse_encoding("shift_jis") == null);
+    let le = detect_bom("\xff\xfeA\x00");
+    testing::expect(le.kind == DetectedBom::Utf16Le and le.skip == 2);
+    let be = detect_bom("\xfe\xff");
+    testing::expect(be.kind == DetectedBom::Utf16Be and be.skip == 2);
+    let u8 = detect_bom("\xef\xbb\xbfx");
+    testing::expect(u8.kind == DetectedBom::Utf8 and u8.skip == 3);
+    testing::expect(detect_bom("\xef\xbb").kind == DetectedBom::None);
+}
+
+test "encoding UTF-16 surrogate pairs survive every chunk split" {
+    let a = mem::page_allocator();
+    let input = "\xff\xfeA\x00\x3d\xd8\x00\xde\xe5\x65\x00\xdc\x3d\xd8B\x00";
+    let expected = "A\xf0\x9f\x98\x80\xe6\x97\xa5\xef\xbf\xbd\xef\xbf\xbdB";
+    for 1..17 |chunk| {
+        var out = string::new_alloc(a); defer out.deinit(a);
+        var t = transcoder_new(Encoding::Auto);
+        var at = 0;
+        while at < mem::len(input) {
+            var end = at + chunk;
+            if end > mem::len(input) { end = mem::len(input); }
+            try t.feed(a, input[at..end], var out);
+            at = end;
+        }
+        try t.finish(a, var out);
+        testing::expect(mem::equal_bytes(out.as_bytes(), expected));
+    }
+    var be = string::new_alloc(a); defer be.deinit(a);
+    try transcode_to_utf8(a, Encoding::Utf16Be, "\x00A\xd8\x3d\xde\x00\x00", var be);
+    testing::expect(mem::equal_bytes(be.as_bytes(), "A\xf0\x9f\x98\x80\xef\xbf\xbd"));
+}
+
+test "encoding single byte and lossy UTF-8 decoders" {
+    let a = mem::page_allocator();
+    var cp = string::new_alloc(a); defer cp.deinit(a);
+    try transcode_to_utf8(a, Encoding::Windows1252, "\x80\x81\x9f\xe9", var cp);
+    testing::expect(mem::equal_bytes(cp.as_bytes(), "\xe2\x82\xac\xc2\x81\xc5\xb8\xc3\xa9"));
+    var l1 = string::new_alloc(a); defer l1.deinit(a);
+    try transcode_to_utf8(a, Encoding::Latin1, "\x80\xe9", var l1);
+    testing::expect(mem::equal_bytes(l1.as_bytes(), "\xc2\x80\xc3\xa9"));
+    var lossy = string::new_alloc(a); defer lossy.deinit(a);
+    try transcode_to_utf8(a, Encoding::Utf8, "\xef\xbb\xbfa\x80\xe3\x81b\xf0\x9f\x98", var lossy);
+    testing::expect(mem::equal_bytes(lossy.as_bytes(), "a\xef\xbf\xbd\xef\xbf\xbdb\xef\xbf\xbd"));
+    var raw = string::new_alloc(a); defer raw.deinit(a);
+    try transcode_to_utf8(a, Encoding::None, "\xff\xfeA\x00", var raw);
+    testing::expect(mem::equal_bytes(raw.as_bytes(), "\xff\xfeA\x00"));
+    var auto = string::new_alloc(a); defer auto.deinit(a);
+    try transcode_to_utf8(a, Encoding::Auto, "\xef\xbb\xbfa\x80", var auto);
+    testing::expect(mem::equal_bytes(auto.as_bytes(), "a\x80"));
+}
+
+fn wave1_expect_sample(sample: []u8, kind: CompressionKind, plain: []u8) -> void {
+    let a = mem::page_allocator();
+    testing::expect(detect_compression(sample) == kind);
+    var out = string::new_alloc(a); defer out.deinit(a);
+    if decompress_auto(a, sample, var out, -1) |found| {
+        testing::expect(found == kind);
+        testing::expect(mem::equal_bytes(out.as_bytes(), plain));
+    } else |_failure| { testing::fail("sample failed to decompress"); }
+    return;
+}
+
+fn wave1_expect_rejects(sample: []u8) -> void {
+    let a = mem::page_allocator();
+    var limited = string::new_alloc(a); defer limited.deinit(a);
+    if decompress_auto(a, sample, var limited, 100) |_kind| { testing::fail("limit ignored"); }
+    else |failure| {
+        let hit = match failure { DecompressError::LimitExceeded => true, _ => false };
+        testing::expect(hit);
+    }
+    var truncated = string::new_alloc(a); defer truncated.deinit(a);
+    if decompress_auto(a, sample[0..mem::len(sample) - 5], var truncated, -1) |_kind| { testing::fail("truncated accepted"); }
+    else |_failure| { testing::expect(true); }
+    var copy = [256]u8{};
+    for 0..mem::len(sample) |k| { copy[k] = sample[k]; }
+    copy[mem::len(sample) / 2] = copy[mem::len(sample) / 2] ^ 0x10;
+    let bytes = copy.as_bytes();
+    var corrupt = string::new_alloc(a); defer corrupt.deinit(a);
+    if decompress_auto(a, bytes[0..mem::len(sample)], var corrupt, -1) |_kind| { testing::fail("corruption accepted"); }
+    else |_failure| { testing::expect(true); }
+    return;
+}
+
+test "decompress detects and decodes gzip bzip2 xz zstd and lz4 samples" {
+    let plain = "\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\x68\x65\x6c\x6c\x6f\x20\xe6\x97\xa5\xe6\x9c\xac\x0a";
+    wave1_expect_sample("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xcb\x4e\x2f\x4a\x2d\x50\x28\x4f\x2c\x4b\x35\x54\x48\x49\x4d\xce\xcf\x2d\x28\x4a\x2d\x2e\xce\xcc\xcf\x53\x28\x4e\xcc\x2d\xc8\x49\xb5\x52\xc8\x48\xcd\xc9\xc9\x47\x21\x9f\x4d\x5f\xfa\x6c\xce\x1a\xae\xec\x51\xad\xa3\x5a\x07\x83\x56\x00\x86\xe1\xe0\x57\xc4\x02\x00\x00", CompressionKind::Gzip, plain);
+    wave1_expect_sample("\x42\x5a\x68\x39\x31\x41\x59\x26\x53\x59\xc0\xba\xe6\xc3\x00\x00\xa7\xd9\xb1\x00\x10\x40\x00\x20\x10\x2e\xef\xd9\x80\x00\x84\x02\x04\x01\x00\x20\x00\x90\x28\x00\x00\x32\x64\x05\x2a\xa9\xe5\x34\xd3\x64\x27\x94\xcf\x50\x3d\x16\x65\xf6\x5b\x0b\x62\xdc\xb2\x2d\x45\xd8\xb0\x59\x16\x85\x82\xec\x5f\xc5\xb9\x18\x17\x72\xfc\x23\x91\x6c\x5c\xcb\x42\x39\x11\xb9\x74\x16\x44\x7f\x97\x72\xe0\x58\x16\x0b\xf4\xb5\x2d\x4b\x81\x68\x59\x97\xb1\x79\x2f\x45\x99\x7b\x2f\x82\xee\x48\xa7\x0a\x12\x18\x17\x5c\xd8\x60", CompressionKind::Bzip2, plain);
+    wave1_expect_sample("\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x04\xc0\x42\xc4\x05\x21\x01\x16\x00\x00\x00\x00\x00\x00\x00\x00\xa0\x16\xd6\x2e\xe0\x02\xc3\x00\x3a\x5d\x00\x35\x99\xca\xaa\xec\x36\xe8\x87\x1c\x66\x23\x5b\x92\x47\x21\xbc\xa3\xd6\xfc\xb5\xdb\x8c\x89\x0d\x38\xb9\x0e\x03\x6a\xa6\xda\x18\x02\x93\x3e\x2b\x81\xa1\xcd\x5d\xc2\xd2\xeb\xb8\xae\xe1\x9a\xff\x28\xf6\x0b\xcf\x86\x94\x5f\xb3\x20\x00\x00\x00\x00\xef\xbb\xef\x1a\xe1\x16\x9a\xa0\x00\x01\x5e\xc4\x05\x00\x00\x00\x73\x03\x9a\xde\xb1\xc4\x67\xfb\x02\x00\x00\x00\x00\x04\x59\x5a", CompressionKind::Xz, plain);
+    wave1_expect_sample("\x28\xb5\x2f\xfd\x04\x68\xcd\x01\x00\xe4\x02\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\xe6\x97\xa5\xe6\x9c\xac\x0a\x02\x00\x86\xbc\xaa\xcc\x73\x94\x27\xd0\x9d\xb5\xd3", CompressionKind::Zstd, plain);
+    wave1_expect_sample("\x04\x22\x4d\x18\x64\x40\xa7\x3e\x00\x00\x00\xf9\x18\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x06\x00\x7f\xe6\x97\xa5\xe6\x9c\xac\x0a\x3b\x00\xff\xff\x73\x50\xa5\xe6\x9c\xac\x0a\x00\x00\x00\x00\x42\xea\xa5\x3c", CompressionKind::Lz4, plain);
+    testing::expect(detect_compression("plain text") == CompressionKind::None);
+}
+
+test "decompress rejects corrupt truncated and oversized input" {
+    wave1_expect_rejects("\x42\x5a\x68\x39\x31\x41\x59\x26\x53\x59\xc0\xba\xe6\xc3\x00\x00\xa7\xd9\xb1\x00\x10\x40\x00\x20\x10\x2e\xef\xd9\x80\x00\x84\x02\x04\x01\x00\x20\x00\x90\x28\x00\x00\x32\x64\x05\x2a\xa9\xe5\x34\xd3\x64\x27\x94\xcf\x50\x3d\x16\x65\xf6\x5b\x0b\x62\xdc\xb2\x2d\x45\xd8\xb0\x59\x16\x85\x82\xec\x5f\xc5\xb9\x18\x17\x72\xfc\x23\x91\x6c\x5c\xcb\x42\x39\x11\xb9\x74\x16\x44\x7f\x97\x72\xe0\x58\x16\x0b\xf4\xb5\x2d\x4b\x81\x68\x59\x97\xb1\x79\x2f\x45\x99\x7b\x2f\x82\xee\x48\xa7\x0a\x12\x18\x17\x5c\xd8\x60");
+    wave1_expect_rejects("\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x04\xc0\x42\xc4\x05\x21\x01\x16\x00\x00\x00\x00\x00\x00\x00\x00\xa0\x16\xd6\x2e\xe0\x02\xc3\x00\x3a\x5d\x00\x35\x99\xca\xaa\xec\x36\xe8\x87\x1c\x66\x23\x5b\x92\x47\x21\xbc\xa3\xd6\xfc\xb5\xdb\x8c\x89\x0d\x38\xb9\x0e\x03\x6a\xa6\xda\x18\x02\x93\x3e\x2b\x81\xa1\xcd\x5d\xc2\xd2\xeb\xb8\xae\xe1\x9a\xff\x28\xf6\x0b\xcf\x86\x94\x5f\xb3\x20\x00\x00\x00\x00\xef\xbb\xef\x1a\xe1\x16\x9a\xa0\x00\x01\x5e\xc4\x05\x00\x00\x00\x73\x03\x9a\xde\xb1\xc4\x67\xfb\x02\x00\x00\x00\x00\x04\x59\x5a");
+    wave1_expect_rejects("\x28\xb5\x2f\xfd\x04\x68\xcd\x01\x00\xe4\x02\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\xe6\x97\xa5\xe6\x9c\xac\x0a\x02\x00\x86\xbc\xaa\xcc\x73\x94\x27\xd0\x9d\xb5\xd3");
+    wave1_expect_rejects("\x04\x22\x4d\x18\x64\x40\xa7\x3e\x00\x00\x00\xf9\x18\x6b\x67\x72\x65\x70\x20\x77\x61\x76\x65\x31\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x69\x6f\x6e\x20\x73\x61\x6d\x70\x6c\x65\x3a\x20\x68\x65\x6c\x6c\x6f\x06\x00\x7f\xe6\x97\xa5\xe6\x9c\xac\x0a\x3b\x00\xff\xff\x73\x50\xa5\xe6\x9c\xac\x0a\x00\x00\x00\x00\x42\xea\xa5\x3c");
+}

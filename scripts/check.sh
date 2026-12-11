@@ -63,6 +63,12 @@ if [ "$cross" = 1 ]; then
 fi
 
 "$kizu" test --opt .
+if [ "$real" = 1 ]; then
+    python3 scripts/gen_unicode_tables.py --check
+    python3 scripts/test_wave1_compat.py --kizu "$kizu" --strict
+else
+    python3 scripts/test_wave1_compat.py --kizu "$kizu"
+fi
 "$kizu" build --target native --opt --cpu "${KGREP_CPU:-baseline}" -o .artifacts/kgrep .
 strip .artifacts/kgrep
 if [ "$system" = Darwin ]; then
