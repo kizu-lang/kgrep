@@ -51,7 +51,7 @@ struct Px {
     names: array::Array<PxName>, name_text: string::String,
     groups: i64, regs: i64, active: bool,
     first: [4]u64, prefilter: bool,
-    sensitive: bool, can_nl: bool, fancy: bool, uni: bool, required: i64,
+    sensitive: bool, can_nl: bool, can_nul: bool, fancy: bool, uni: bool, required: i64,
 }
 struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64 }
 struct PxParser {
@@ -71,7 +71,7 @@ fn px_new(a: Allocator) -> Px {
         code: array::new_alloc<PxInst>(a), items: array::new_alloc<PxItem>(a),
         names: array::new_alloc<PxName>(a), name_text: string::new_alloc(a),
         groups: 1, regs: 0, active: false, first: [4]u64{}, prefilter: false,
-        sensitive: false, can_nl: false, fancy: false, uni: true, required: -1,
+        sensitive: false, can_nl: false, can_nul: false, fancy: false, uni: true, required: -1,
     };
 }
 fn px_state_new(a: Allocator) -> PxState {
@@ -1033,10 +1033,12 @@ fn px_analyze(var px: Px, nodes: array::Array<PxNode>, fixed: bool) -> void {
         let fold = (node.flags & px_f_fold) != 0;
         if node.kind == px_n_lit {
             if node.a == 10 { px.can_nl = true; }
+            if node.a == 0 { px.can_nul = true; }
             if uni and ((node.a >= 128 and (fold or !fixed)) or (fold and px_has_k_or_s(node.a, node.a))) { px.sensitive = true; }
         } else if node.kind == px_n_class {
             let items = px.items.as_slice();
             if px_class_has(items, node.a, node.b, node.flags, 10) { px.can_nl = true; }
+            if px_class_has(items, node.a, node.b, node.flags, 0) { px.can_nul = true; }
             if uni {
                 if (node.flags & px_f_neg) != 0 { px.sensitive = true; }
                 for node.a..node.a + node.b |k| {
@@ -1046,9 +1048,10 @@ fn px_analyze(var px: Px, nodes: array::Array<PxNode>, fixed: bool) -> void {
             }
         } else if node.kind == px_n_any {
             if (node.flags & px_f_dotall) != 0 { px.can_nl = true; }
+            px.can_nul = true;
             if uni { px.sensitive = true; }
         } else if node.kind == px_n_assert {
-            if node.a == 0 or node.a == 1 or node.a == 2 or node.a == 3 or node.a == 8 { px.can_nl = true; }
+            if node.a == 0 or node.a == 1 or node.a == 2 or node.a == 3 or node.a == 8 { px.can_nl = true; px.can_nul = true; }
             if uni and node.a >= 4 and node.a != 8 { px.sensitive = true; }
         } else if node.kind == px_n_backref { px.sensitive = true; }
     }

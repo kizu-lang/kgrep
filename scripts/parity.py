@@ -389,6 +389,48 @@ for name, flags in [
         native_rg=not any(flag in {"-P", "-PU", "-PUon", "--engine", "--auto-hybrid-regex", "-z", "-zHn"} for flag in flags),
         posix_only="qa/large-l" in flags)
 for name, flags in [
+    ("qa2-p0-nul-ml-across", ["-U", "--null-data", "-Hnob", r"bar\x00baz", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-across-json", ["-U", "--null-data", "--json", r"bar\x00baz", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-lf", ["-U", "--null-data", r"foo\nbar", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-lf-json", ["-U", "--null-data", "--json", r"foo\nbar", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-count", ["-U", "--null-data", "-c", r"foo\nbar", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-count-matches", ["-U", "--null-data", "--count-matches", r"bar\x00baz", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-only", ["-U", "--null-data", "-o", r"a.\x00b", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-context", ["-U", "--null-data", "-n", "-A1", r"o\nb", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-literal", ["-U", "--null-data", "-n", "baz", "qa2/embedded"]),
+    ("qa2-p0-nul-replace-lf", ["--null-data", "-r", "X\nY", "bar", "qa2/embedded"]),
+    ("qa2-p0-nul-replace-lf-only", ["--null-data", "-o", "-r", "<$0>\n", "bar", "qa2/embedded"]),
+    ("qa2-p0-nul-ml-replace-lf", ["-U", "--null-data", "-n", "-r", "X\nY", r"r\x00b", "qa2/embedded"]),
+    ("qa2-p1-ml-lookahead-capture", ["-PUo", "-r", "<$1>", r"foo(?=\n(bar))", "qa/look"]),
+    ("qa2-p1-ml-lookbehind-capture", ["-PUo", "-r", "<$1>", r"(?<=(foo)\n)bar", "qa/look"]),
+    ("qa2-p1-ml-lookahead-capture-json", ["-PU", "--json", "-r", "<$1>", r"foo(?=\n(bar))", "qa/look"]),
+    ("qa2-p1-ml-eof-only-count", ["-U", "-c", r"\z", "qa2/eof"]),
+    ("qa2-p1-ml-eof-only-count-matches", ["-U", "--count-matches", r"\z", "qa2/eof"]),
+    ("qa2-p1-ml-eof-only-lines", ["-U", "-n", "--column", r"\z", "qa2/eof"]),
+    ("qa2-p1-ml-eof-only-only", ["-U", "-o", r"\z", "qa2/eof"]),
+    ("qa2-p1-ml-eof-only-json", ["-U", "--json", r"\z", "qa2/eof"]),
+    ("qa2-p1-ml-eof-alt-count", ["-U", "-c", r"foo|\z", "qa2/eof3"]),
+    ("qa2-p1-ml-hits-list", ["-U", "-l", r"hit|\n", "qa2/hits"]),
+    ("qa2-p1-ml-hits-quiet", ["-U", "-q", r"hit|\n", "qa2/hits"]),
+    ("qa2-p1-ml-hits-without", ["-U", "--files-without-match", r"hit|\n", "qa2/hits"]),
+    ("qa2-p1-ml-hits-count", ["-U", "-c", r"hit|\n", "qa2/hits"]),
+    ("qa2-p1-ml-hits-count-matches", ["-U", "--count-matches", r"hit|\n", "qa2/hits"]),
+    ("qa2-p1-zip-bz2-truncated", ["-zHn", "hit", "qa2/t5.bz2"]), ("qa2-p1-zip-bz2-flip", ["-zHn", "hit", "qa2/flip.bz2"]),
+    ("qa2-p1-zip-bz2-second", ["-zHn", "hit", "qa2/two.bz2"]), ("qa2-p1-zip-zst-truncated", ["-zHn", "hit", "qa2/t5.zst"]),
+    ("qa2-p1-zip-zst-flip", ["-zHn", "hit", "qa2/flip.zst"]), ("qa2-p1-zip-zst-second", ["-zHn", "hit", "qa2/two.zst"]),
+    ("qa2-p1-zip-lz4-truncated", ["-zHn", "hit", "qa2/t5.lz4"]), ("qa2-p1-zip-lz4-flip", ["-zHn", "hit", "qa2/flip.lz4"]),
+    ("qa2-p1-zip-lz4-second", ["-zHn", "hit", "qa2/two.lz4"]), ("qa2-p1-zip-xz-truncated", ["-zHn", "hit", "qa2/t5.xz"]),
+    ("qa2-p1-zip-xz-flip", ["-zHn", "hit", "qa2/flip.xz"]), ("qa2-p1-zip-xz-second", ["-zHn", "hit", "qa2/two.xz"]),
+    ("qa2-p1-trim-replace", ["--trim", "-r", "X", " +", "qa2/trimr"]),
+    ("qa2-p1-ml-only-trim", ["-U", "-o", "--trim", r"a\n b", "qa/trim"]),
+    ("qa2-p1-ml-only-trim-replace", ["-U", "-o", "--trim", "-r", "<$0>", r"a\n b", "qa/trim"]),
+    ("qa2-p1-ml-omit-count", ["-U", "-r", "<$0|$1|$2|${n}|$$|${missing}>", "-M8", "^|$", "qa2/ml"]),
+    ("qa2-p1-ml-omit-preview", ["-U", "-r", "XY", "-M8", "--max-columns-preview", "^|$", "qa2/ml"]),
+    ("qa2-p1-type-add-emoji", ["--type-add", "\U0001F600:*.txt", "hit", "qa/typo"]),
+    ("qa2-p1-type-add-accented", ["--type-add", "\u00e91:*.rs", "-t\u00e91", "--files", "qa/walk"]),
+]: case(name, *flags,
+        native_rg=not any(flag in {"-PUo", "-PU", "-zHn"} for flag in flags))
+for name, flags in [
     ("qa-p1-hyperlink-file-encoded", ["-Hn", "--color=always", "--hyperlink-format", "file", "hit", "qa/strange #%.txt"]),
     ("qa-p1-hyperlink-path-encoded", ["--color", "always", "--hyperlink-format", "x://{path}", "-l", "hit", "qa/strange #%.txt", "qa/odd q?&=+,;@$!'()*[]~.txt"]),
 ]: case(name, *flags, posix_only=True)
@@ -579,6 +621,22 @@ def fixture(root):
     write("qa/walk/long.bin", b"just a hit\n" * 100)
     write("qa/walk/x.rs", "hit\n")
     write("qa/backtrack", b"a" * 30 + b"\n")
+    write("qa2/embedded", b"foo\nbar\0baz\0")
+    write("qa2/eof", b"foo\nbar")
+    write("qa2/eof3", b"foo\nbar\nbaz")
+    write("qa2/trimr", b"   a\n b\n")
+    write("qa2/ml", "one\nfoo\nbar\nx\nfoo\nbar\nbaz foo\nbar\n\nend")
+    write("qa2/hits", b"hit\n" * 160000)
+    damaged = dict(
+        bz2=bz2.compress(b"miss\nhit first\nhit second\n"),
+        xz=lzma.compress(b"miss\nhit first\nhit second\n"),
+        zst=base64.b64decode("KLUv/QRY0QAAbWlzcwpoaXQgZmlyc3QKaGl0IHNlY29uZAqTfvnr"),
+        lz4=base64.b64decode("BCJNGGRApxkAAADhbWlzcwpoaXQgZmlyc3QKAHBzZWNvbmQKAAAAAHssHwU="),
+    )
+    for ext, whole in damaged.items():
+        write(f"qa2/t5.{ext}", whole[:-5])
+        write(f"qa2/flip.{ext}", whole[:-2] + bytes([whole[-2] ^ 0x80]) + whole[-1:])
+        write(f"qa2/two.{ext}", whole + whole[:-5])
     qa_gzip = gzip.compress(b"miss\nhit first\nhit second\n", mtime=0)
     write("qa/truncate.gz", qa_gzip[:-5])
     write("qa/bad-magic.gz", bytes([qa_gzip[0] ^ 1]) + qa_gzip[1:])
@@ -754,6 +812,18 @@ def main():
                 ok = code == 0 and len(groups) == 8 and len(set(groups)) == 8 and len(lines) == 32768 and set(counts.values()) == {4096}
                 reports.append(dict(name=f"file-atomic-output-{jobs}", passed=ok))
                 if not ok: failures.append(f"file-atomic-output-{jobs}"); print("FAIL output blocks", jobs, error[:300])
+            for name, flags, size, digest in [
+                ("ml-stream-only-replace", ["-U", "-o", "-r", "longer replacement", r"hit|\n", "qa2/hits"], 6080000, "83db7ffeee9ef06fb47955fc325fd4b63e058614267ee5b411a5610b13bd8412"),
+                ("ml-stream-lines", ["-U", "-n", r"hit|\n", "qa2/hits"], 1648895, "906e086afd828f1377c0a6c25e024b8256c27d96ef497c93e125897ff8800a89"),
+                ("ml-stream-replace", ["-U", "-r", "longer replacement", r"hit|\n", "qa2/hits"], 5760001, "1f21d63a2d7a941eb57c3a07ec6d07d485743c16859658013db3d3a01693a67d"),
+            ]:
+                code, output, error = run(binary, flags, root)
+                ok = code == 0 and len(output) == size and hashlib.sha256(output).hexdigest() == digest
+                if rg:
+                    refcode, reference, _ = run(rg, flags, root)
+                    ok = ok and refcode == code and reference == output
+                reports.append(dict(name=name, passed=ok))
+                if not ok: failures.append(name); print("FAIL", name, len(output), error[:300])
             big_expected = []
             for i in range(200):
                 name = f"bigdir/f{i:03}.txt"

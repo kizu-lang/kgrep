@@ -92,9 +92,11 @@ fn type_defs_fill(a: Allocator, options: Options, var defs: array::Array<TypeDef
 }
 fn type_name_valid(name: []u8) -> bool {
     if mem::len(name) == 0 or equal(name, "all") { return false; }
-    for 0..mem::len(name) |i| {
-        let b = name[i];
-        if !((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b >= 0x80) { return false; }
+    var at = 0;
+    while at < mem::len(name) {
+        let d = utf8_decode_at(name, at);
+        if d.len < 1 or (name[at] >= 0x80 and d.len == 1) or !is_alphanumeric(d.cp) { return false; }
+        at = at + d.len;
     }
     return true;
 }
