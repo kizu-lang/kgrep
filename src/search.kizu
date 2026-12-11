@@ -156,6 +156,8 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
     var processed = 0;
     var base = 0;
     var first = true;
+    var replace_binary = true;
+    comptime if std::target::is_windows() { replace_binary = false; }
     while !state.stopped and !shared.stop.load(sync::Ordering::Relaxed) {
         if used == worker.buffer.len() {
             if used >= 268435456 { return AppError::InputLimit; }
@@ -175,7 +177,7 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
             }
         }
         first = false;
-        if state.binary {
+        if state.binary and replace_binary {
             let writable = worker.buffer.as_mut_bytes();
             for used - got..used |i| { if writable[i] == 0 { writable[i] = '\n'; } }
         }
@@ -183,6 +185,9 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
             let storage = worker.buffer.as_bytes(); let bytes = storage[0..used];
             processed = try scan_chunk(handle, a, shared, var worker.scan, var state, path, bytes, processed, base, got == 0);
             state.bytes = base + processed;
+            comptime if std::target::is_windows() {
+                if state.binary { state.bytes = 0; state.stopped = true; }
+            }
             if got == 0 or state.stopped { break; }
             keep = retain_start(bytes, processed, shared.options.before);
         }

@@ -149,7 +149,13 @@ fn packed_pair(bytes: []u8, start: i64, needle: []u8, first: i64, second: i64) -
         var mask = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
         while mask != 0 {
             let candidate = at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask)));
-            if literal_equal(bytes, candidate, needle, false) { return candidate; }
+            var valid = size <= length - candidate;
+            var index = 0;
+            while valid and index < size {
+                if bytes[candidate + index] != needle[index] { valid = false; }
+                index = index + 1;
+            }
+            if valid { return candidate; }
             mask = mask & (mask - 1);
         }
         at = at + 64;
@@ -158,13 +164,27 @@ fn packed_pair(bytes: []u8, start: i64, needle: []u8, first: i64, second: i64) -
         var mask = simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at + first), v1) & simd::eq_u8x16(simd::load_u8x16(bytes, at + second), v2));
         while mask != 0 {
             let candidate = at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask)));
-            if literal_equal(bytes, candidate, needle, false) { return candidate; }
+            var valid = size <= length - candidate;
+            var index = 0;
+            while valid and index < size {
+                if bytes[candidate + index] != needle[index] { valid = false; }
+                index = index + 1;
+            }
+            if valid { return candidate; }
             mask = mask & (mask - 1);
         }
         at = at + 16;
     }
     while at >= 0 and size <= length - at {
-        if bytes[at + first] == needle[first] and bytes[at + second] == needle[second] and literal_equal(bytes, at, needle, false) { return at; }
+        if bytes[at + first] == needle[first] and bytes[at + second] == needle[second] {
+            var valid = true;
+            var index = 0;
+            while index < size {
+                if bytes[at + index] != needle[index] { valid = false; break; }
+                index = index + 1;
+            }
+            if valid { return at; }
+        }
         at = at + 1;
     }
     return length;

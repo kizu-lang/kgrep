@@ -191,6 +191,7 @@ def platform_expected(data, flags, root):
                 if event["type"] == "end": details["stats"]["bytes_printed"] += file_extra
             if event["type"] == "summary": details["stats"]["bytes_printed"] += total_extra
         return json.dumps(events, sort_keys=True, separators=(",", ":")).encode()
+    data = data.replace(b"\x1b[35m", b"\x1b[36m")
     paths = [p.relative_to(root).as_posix().encode() for p in root.rglob("*") if p.is_file() or p.is_symlink()]
     for path in sorted(paths, key=len, reverse=True):
         data = data.replace(path, path.replace(b"/", b"\\"))
@@ -213,6 +214,8 @@ def main():
     rg = shutil.which("rg")
     golden_path = ROOT / "tests/golden.json"
     goldens = {} if args.record_goldens else json.loads(golden_path.read_text())
+    if os.name == "nt" and not args.record_goldens:
+        goldens.update(json.loads((ROOT / "tests/golden-windows.json").read_text()))
     reports = []
     failures = []
     with tempfile.TemporaryDirectory(prefix="kgrep-parity-") as tmp:

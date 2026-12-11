@@ -120,10 +120,12 @@ ripgrep when installed. Independently recorded ripgrep 15.2.0 expectations
 also run on every platform. JSON compares all event and statistics fields
 except elapsed times; elapsed times cannot be byte-identical between two
 executions. Text output is compared without sorting or normalization.
-Unsorted worker tests separately compare line multisets.
+Unsorted worker tests separately compare line multisets and verify that
+large output batches preserve contiguous file blocks. Windows expectations
+account for native separators, filename color, and binary JSON behavior.
 
-Current local verification: **96 fixture/parallel checks plus 8 real-repository
-checks passed**, against ripgrep 15.2.0. Tests cover ignore precedence,
+Current local verification: **12 unit test groups and 127 fixture/parallel
+checks plus 8 real-repository checks passed**, against ripgrep 15.2.0. Tests cover ignore precedence,
 negation, globstar, sorted directory order, symlink loops, binary detection,
 CRLF, empty input, final newline absence, stdin, gzip, context, output modes,
 multiple patterns, and reads spanning 128 KiB. Results and output SHA-256
@@ -144,8 +146,8 @@ Measured locally with the official v0.34.0 compiler and `--opt`, then stripped:
 
 | Target | Bytes | Dynamic linkage |
 | --- | ---: | --- |
-| macOS arm64 | 323,144 | `/usr/lib/libSystem.B.dylib` only |
-| Windows amd64 cross-build | 350,720 | allowlisted system DLLs only |
+| macOS arm64 | 339,672 | `/usr/lib/libSystem.B.dylib` only |
+| Windows amd64 cross-build | 357,376 | allowlisted system DLLs only |
 
 ```sh
 wc -c .artifacts/kgrep
@@ -174,6 +176,9 @@ and thread counts.
 - Regex compilation is capped at 4,096 AST nodes, 8,192 instructions, 64
   nested groups, and repeat bounds of 1,000. Lazy DFA storage has explicit
   state/member caps below 2 MiB; saturation selects the VM.
+- The official compiler retains some redundant SIMD load bounds checks,
+  despite the nonnegative-offset and remaining-length loop guards. SIMD
+  vectors stay in registers; bounds-check elimination is not claimed.
 - Individual lines, gzip input, and decompressed gzip output are capped at
   256 MiB. Gzip uses the pure-Kizu whole-buffer decoder. Other compression
   formats are rejected under `-z` rather than invoking external programs.

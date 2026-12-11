@@ -91,7 +91,10 @@ fn json_line(a: Allocator, var out: string::String, path: []u8, raw: []u8, line:
     try out.append_bytes_alloc(a, "]}}\n"); return;
 }
 fn colored_path(a: Allocator, var out: string::String, path: []u8, color: bool) -> Failure!void {
-    if color { try out.append_bytes_alloc(a, "\x1b[0m\x1b[35m"); }
+    if color {
+        comptime if std::target::is_windows() { try out.append_bytes_alloc(a, "\x1b[0m\x1b[36m"); }
+        else { try out.append_bytes_alloc(a, "\x1b[0m\x1b[35m"); }
+    }
     try out.append_bytes_alloc(a, path);
     if color { try out.append_bytes_alloc(a, "\x1b[0m"); }
     return;
