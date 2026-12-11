@@ -434,5 +434,29 @@
   "empty-pattern-file": {
     "code": 1,
     "stdout": ""
+  },
+  "parent-anchored": {
+    "code": 0,
+    "stdout": "cGFyZW50L25lc3QvZGVlcC9rZWVwLnR4dApwYXJlbnQvbmVzdC9rZWVwLnR4dAo="
+  },
+  "parent-disabled": {
+    "code": 0,
+    "stdout": "cGFyZW50L25lc3QvZGVlcC9kcm9wLnR4dApwYXJlbnQvbmVzdC9kZWVwL2tlZXAudHh0CnBhcmVudC9uZXN0L2Ryb3AudHh0CnBhcmVudC9uZXN0L2tlZXAudHh0Cg=="
+  },
+  "nested-repo": {
+    "code": 0,
+    "stdout": "bmVzdGVkL2NoaWxkL2tlZXAubG9nCm5lc3RlZC9rZWVwCg=="
+  },
+  "nested-explicit": {
+    "code": 0,
+    "stdout": "bmVzdGVkL2NoaWxkL2tlZXAubG9nCg=="
+  },
+  "worktree-exclude": {
+    "code": 0,
+    "stdout": "d29ya3RyZWUva2VlcC50eHQK"
+  },
+  "repo-exclude": {
+    "code": 0,
+    "stdout": "ZXhjbHVkZWQva2VlcC50eHQK"
   }
 }

@@ -49,3 +49,38 @@ fn load_globals(handle: Io, a: Allocator, var context: IgContext) -> Failure!voi
     if exclude.len() > 0 { try load_ignore(handle, a, var context, "", exclude.as_bytes(), 0); }
     return;
 }
+
+fn absolute_path(path: []u8) -> bool {
+    if mem::len(path) == 0 { return false; }
+    if path_separator(path[0]) { return true; }
+    comptime if std::target::is_windows() { if mem::len(path) > 1 and path[1] == ':' { return true; } }
+    return false;
+}
+fn load_repo_exclude(handle: Io, a: Allocator, var context: IgContext, path: []u8) -> Failure!void {
+    var gitdir = string::new_alloc(a); defer gitdir.deinit(a);
+    var scratch = string::new_alloc(a); defer scratch.deinit(a);
+    try join_path(a, var gitdir, path, ".git");
+    let metadata = try fs::file_metadata(handle, gitdir.as_bytes());
+    if metadata.kind == fs::EntryKind::File {
+        let text = try fs::read_file_alloc(handle, a, gitdir.as_bytes(), mem::Limit::Bytes(4194304));
+        defer text.deinit(a);
+        let bytes = text.as_bytes(); let line = trim_ascii(bytes[0..scan1(bytes, 0, '\n')]);
+        if starts(line, "gitdir:") {
+            let target = trim_ascii(line[7..mem::len(line)]);
+            if absolute_path(target) { scratch.clear(); try scratch.append_bytes_alloc(a, target); }
+            else { try join_path(a, var scratch, path, target); }
+            gitdir.clear(); try gitdir.append_bytes_alloc(a, scratch.as_bytes());
+        }
+    }
+    try join_path(a, var scratch, gitdir.as_bytes(), "commondir");
+    if fs::read_file_alloc(handle, a, scratch.as_bytes(), mem::Limit::Bytes(4194304)) |text| {
+        defer text.deinit(a);
+        let bytes = text.as_bytes(); let target = trim_ascii(bytes[0..scan1(bytes, 0, '\n')]);
+        if absolute_path(target) { scratch.clear(); try scratch.append_bytes_alloc(a, target); }
+        else { try join_path(a, var scratch, gitdir.as_bytes(), target); }
+        gitdir.clear(); try gitdir.append_bytes_alloc(a, scratch.as_bytes());
+    } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory { return failure; } }
+    try join_path(a, var scratch, gitdir.as_bytes(), "info/exclude");
+    try load_ignore(handle, a, var context, path, scratch.as_bytes(), 0);
+    return;
+}

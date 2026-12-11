@@ -175,7 +175,7 @@ fn worker_entry(shared: Shared, move id: i64) -> void {
     region scratch(mem::page_backing()) {
         let a = mem::region_allocator(var scratch);
         if worker_loop(handle, a, shared, id) {} else |failure| {
-            report_error(handle, shared, "", failure); shared.stop.store(true, sync::Ordering::Release); shared.wake.notify_all();
+            report_error(handle, shared, "", failure); stop_all(shared);
         }
     }
     return;
@@ -196,7 +196,7 @@ fn add_cli_glob(a: Allocator, var result: IgContext, bytes: []u8, priority: i64)
     var at = 0; var include = true;
     if mem::len(bytes) > 0 and bytes[0] == '!' { at = 1; include = false; }
     let glob = try glob_compile(a, bytes[at..mem::len(bytes)]); errdefer glob.deinit(a);
-    try result.rules.push_alloc(a, Rule { glob: move glob, base: string::new_alloc(a), include: include, priority: priority }); return;
+    try result.rules.push_alloc(a, Rule { glob: move glob, base: string::new_alloc(a), prefix: string::new_alloc(a), include: include, priority: priority }); return;
 }
 fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
     errdefer options.deinit(a);
@@ -215,7 +215,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
     let shared = Shared {
         options: move options, matcher: move matcher, globs: move globs,
         scheduler: sync::mutex<Scheduler>(Scheduler { deques: move queues, outstanding: 0 }),
-        writer: sync::mutex<Writer>(Writer { active: -1, any_output: false, totals: totals_new() }), wake: sync::condvar(),
+        writer: sync::mutex<Writer>(Writer { active: -1, any_output: false, totals: totals_new() }), wake: sync::condvar(), output_wake: sync::condvar(),
         stop: sync::atomic_bool(false), matched: sync::atomic_bool(false), errors: sync::atomic_bool(false), show_filename: filename, started_at: now_millis(),
     };
     defer shared.deinit(a);
@@ -241,8 +241,9 @@ fn root_task(handle: Io, a: Allocator, shared: Shared, path: []u8) -> Failure!Ta
     if metadata.kind == fs::EntryKind::Directory {
         task.kind = 0; task.device = metadata.id.device;
         if shared.options.follow { try task.ancestors.push_alloc(a, FileIdentity { device: metadata.id.device, inode: metadata.id.inode }); }
-        if !shared.options.no_parent and !shared.options.no_ignore {
-            var parent = try fs::real_path_alloc(handle, a, path); defer parent.deinit(a);
+        if !shared.options.no_ignore {
+            let absolute = try fs::real_path_alloc(handle, a, path); defer absolute.deinit(a);
+            var parent = try string::from_bytes_alloc(a, absolute.as_bytes()); defer parent.deinit(a);
             var end = parent.len();
             { let bytes = parent.as_bytes(); while end > 1 and !path_separator(bytes[end - 1]) { end = end - 1; } }
             if end > 1 {
@@ -256,9 +257,24 @@ fn root_task(handle: Io, a: Allocator, shared: Shared, path: []u8) -> Failure!Ta
                 var index = ancestors.len();
                 while index > 0 {
                     index = index - 1;
-                    if ancestors.at(index) |ancestor| { try enter_directory(handle, a, shared.options, var task.context, ancestor.as_bytes()); }
+                    if ancestors.at(index) |ancestor| {
+                        if shared.options.no_parent {
+                            try join_path(a, var parent, ancestor.as_bytes(), ".git");
+                            if try fs::exists(handle, parent.as_bytes()) { task.context.repo = true; }
+                        } else { try enter_directory(handle, a, shared.options, var task.context, ancestor.as_bytes()); }
+                    }
                 }
-                for 0..task.context.rules.len() |i| { if task.context.rules.at_mut(i) |rule| { rule.base.clear(); } }
+                for 0..task.context.rules.len() |i| { if task.context.rules.at_mut(i) |rule| {
+                    if rule.base.len() == 0 { continue; }
+                    {
+                        let root = absolute.as_bytes(); let base = rule.base.as_bytes();
+                        if mem::len(root) > mem::len(base) and starts(root, base) {
+                            try rule.prefix.append_bytes_alloc(a, root[mem::len(base) + 1..mem::len(root)]);
+                            try rule.prefix.append_byte_alloc(a, '/');
+                        }
+                    }
+                    rule.base.clear(); try rule.base.append_bytes_alloc(a, path);
+                } }
             }
         }
     } else if metadata.kind != fs::EntryKind::File { return AppError::InvalidOption; }

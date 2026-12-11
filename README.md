@@ -80,8 +80,10 @@ SQL, Java, Ruby, Nix, and Blood.
 - Regex compiles to a bounded Thompson program. Ordered PikeVM execution
   preserves greedy/lazy and alternation priority without exponential
   backtracking. Eligible boolean searches use a bounded lazy DFA; assertions
-  and cache saturation fall back to the VM. First-byte-set extraction skips
-  regions that cannot start a match.
+  and cache saturation fall back to the VM. Literal-prefix and required-inner-literal
+  extraction use the packed-pair scanner; first-byte-set extraction handles
+  remaining candidates. Optional and branching expressions are extracted
+  conservatively to avoid skipping valid matches.
 - Unsorted `ReadDir` preserves entry kinds. Ordinary discovered files and
   directories need no per-entry metadata query. Unknown kinds, symlinks,
   explicit roots, and filesystem boundaries are checked when required.
@@ -124,7 +126,7 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-Current local verification: **12 unit test groups and 127 fixture/parallel
+Current local verification: **13 unit test groups and 136 fixture/parallel
 checks plus 8 real-repository checks passed**, against ripgrep 15.2.0. Tests cover ignore precedence,
 negation, globstar, sorted directory order, symlink loops, binary detection,
 CRLF, empty input, final newline absence, stdin, gzip, context, output modes,
@@ -146,8 +148,8 @@ Measured locally with the official v0.34.0 compiler and `--opt`, then stripped:
 
 | Target | Bytes | Dynamic linkage |
 | --- | ---: | --- |
-| macOS arm64 | 339,672 | `/usr/lib/libSystem.B.dylib` only |
-| Windows amd64 cross-build | 357,376 | allowlisted system DLLs only |
+| macOS arm64 | 356,200 | `/usr/lib/libSystem.B.dylib` only |
+| Windows amd64 cross-build | 373,760 | allowlisted system DLLs only |
 
 ```sh
 wc -c .artifacts/kgrep

@@ -41,7 +41,7 @@ fn intern_dfa(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache) -> Fa
     try cache.slots.set(slot, id); return id;
 }
 fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes: []u8) -> Failure!bool {
-    if regex.start < 0 { return false; }
+    if regex.start < 0 or !required_present(regex, bytes, 0) { return false; }
     if cache.disabled or !dfa_eligible(regex) { return (try regex_find(a, regex, var vm, bytes, 0)) != null; }
     while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
     if cache.states.len() == 0 {
@@ -51,7 +51,9 @@ fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes:
     }
     var state = 0;
     if cache.states.get_or_panic(state).accept { return true; }
-    for 0..mem::len(bytes) |at| {
+    var at = 0;
+    while at < mem::len(bytes) {
+        if state == 0 { at = regex_candidate(regex, bytes, at); if at >= mem::len(bytes) { return false; } }
         let edge = state * 256 + cast<i64>(bytes[at]);
         var next = cache.edges.get_or_panic(edge);
         if next < 0 {
@@ -70,6 +72,7 @@ fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes:
         }
         state = next;
         if cache.states.get_or_panic(state).accept { return true; }
+        at = at + 1;
     }
     return false;
 }

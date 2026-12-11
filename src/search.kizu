@@ -12,7 +12,7 @@ fn (var self: Input) read(handle: Io, var bytes: []u8) -> Failure!i64 {
 
 fn record_match(shared: Shared) -> void {
     shared.matched.store(true, sync::Ordering::Release);
-    if shared.options.mode == Mode::Quiet { shared.stop.store(true, sync::Ordering::Release); shared.wake.notify_all(); }
+    if shared.options.mode == Mode::Quiet { stop_all(shared); }
     return;
 }
 fn collect_matches(a: Allocator, shared: Shared, var scan: Scan, bytes: []u8) -> Failure!bool {

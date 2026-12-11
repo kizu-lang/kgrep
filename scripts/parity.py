@@ -111,6 +111,13 @@ case("count-json", "-c", "--json", "foo", "tree")
 case("json-heading", "--json", "--heading", "foo", "tree")
 case("empty-pattern-file", "-f", "empty", "tree")
 
+case("parent-anchored", "--files", "parent/nest")
+case("parent-disabled", "--files", "--no-ignore-parent", "parent/nest")
+case("nested-repo", "--files", "nested")
+case("nested-explicit", "--files", "nested/child")
+case("worktree-exclude", "--files", "worktree")
+case("repo-exclude", "--files", "excluded")
+
 
 def fixture(root):
     def write(name, data):
@@ -143,6 +150,26 @@ def fixture(root):
     write("huge", "x" * 131070 + "needle" + "x" * 131070 + "\n")
     write("stream", "blank\n" * 21844 + "needle\n" + "after\n" * 4 + "blank\n" * 21844 + "needle\n")
     write("links/plain", "foo\n")
+    (root / "parent/.git").mkdir(parents=True)
+    write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
+    write("parent/nest/.gitignore", "local.txt\n")
+    for name in ("keep.txt", "drop.txt", "local.txt", "deep/drop.txt", "deep/keep.txt"):
+        write("parent/nest/" + name, "foo\n")
+    (root / "nested/.git").mkdir(parents=True)
+    (root / "nested/child/.git").mkdir(parents=True)
+    write("nested/.gitignore", "*.log\n")
+    write("nested/.ignore", "*.bak\n")
+    write("nested/child/.gitignore", "*.tmp\n")
+    for name in ("keep", "drop.log", "child/keep.log", "child/drop.tmp", "child/drop.bak"):
+        write("nested/" + name, "foo\n")
+    write("worktree/.git", "gitdir: " + str(root / "metadata/worktrees/demo") + "\n")
+    write("metadata/worktrees/demo/commondir", "../..\n")
+    write("metadata/info/exclude", "excluded.txt\n")
+    write("worktree/keep.txt", "foo\n")
+    write("worktree/excluded.txt", "foo\n")
+    write("excluded/.git/info/exclude", "drop.txt\n")
+    write("excluded/drop.txt", "foo\n")
+    write("excluded/keep.txt", "foo\n")
     linked = True
     try:
         (root / "links/alias").symlink_to("plain")
@@ -274,6 +301,10 @@ def main():
                     ok = code == 0 and sorted(output.splitlines()) == sorted(expected_paths)
                     reports.append(dict(name=f"stealing-{mode}-{jobs}", passed=ok))
                     if not ok: failures.append(f"stealing-{mode}-{jobs}"); print("FAIL stealing", mode, jobs, error[:300])
+                code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "-q", "needle", "stress"], root)
+                ok = code == 0 and output == b""
+                reports.append(dict(name=f"quiet-cancellation-{jobs}", passed=ok))
+                if not ok: failures.append(f"quiet-cancellation-{jobs}"); print("FAIL quiet", jobs, error[:300])
                 code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "needle", "blocks"], root)
                 lines = output.splitlines()
                 counts = {}

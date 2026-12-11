@@ -142,3 +142,38 @@ test "gitignore escaping negation and source precedence" {
     testing::expect(ignored(context, "root/space ", false));
     testing::expect(!ignored(context, "root/space", false));
 }
+
+fn check_prefilter_equivalence(pattern: []u8) -> Failure!void {
+    let a = mem::page_allocator();
+    var fast = regex_new(a); defer fast.deinit(a);
+    var plain = regex_new(a); defer plain.deinit(a);
+    var vm = vm_new(a); defer vm.deinit(a);
+    var plain_vm = vm_new(a); defer plain_vm.deinit(a);
+    var cache = dfa_new(a); defer cache.deinit(a);
+    try regex_add(a, var fast, pattern, false, false, false); try extract_first(a, var fast);
+    try regex_add(a, var plain, pattern, false, false, false);
+    plain.prefix.clear(); plain.required.clear();
+    var storage = [9]u8{};
+    for 0..10 |width| {
+        let limit = cast<i64>(cast<u64>(1) << cast<u64>(width));
+        for 0..limit |bits| {
+            for 0..width |i| { storage[i] = 'a'; if (cast<u64>(bits) & (cast<u64>(1) << cast<u64>(i))) != 0 { storage[i] = 'b'; } }
+            let view = storage.as_bytes(); let bytes = view[0..width];
+            let reference = try regex_find(a, plain, var plain_vm, bytes, 0);
+            let found = try regex_find(a, fast, var vm, bytes, 0);
+            testing::expect((found == null) == (reference == null));
+            if found |result| { if reference |expected| { testing::expect(result.start == expected.start and result.end == expected.end); } }
+            testing::expect((try regex_has(a, fast, var vm, var cache, bytes)) == (reference != null));
+        }
+    }
+    return;
+}
+
+test "literal prefilters preserve VM and DFA results over exhaustive inputs" {
+    try check_prefilter_equivalence("ab[ab]+");
+    try check_prefilter_equivalence("[ab]+ab[ab]");
+    try check_prefilter_equivalence("(?:a|b)*aba");
+    try check_prefilter_equivalence("a?ba");
+    try check_prefilter_equivalence("(?:ab){0,2}ba");
+    try check_prefilter_equivalence("^ab.*ba$");
+}

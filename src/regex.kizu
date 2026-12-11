@@ -1,12 +1,13 @@
 import std::array;
 import std::mem;
+import std::string;
 
 enum RKind { Empty, Class, Concat, Alt, Repeat, Begin, End, Boundary, NotBoundary }
 struct RNode { kind: RKind, left: i64, right: i64, lo: i64, hi: i64, lazy: bool, bits: [4]u64 }
 struct Parser { source: []u8, at: i64, fold: bool, nodes: array::Array<RNode>, depth: i64 }
 enum Op { Class, Split, Begin, End, Boundary, NotBoundary, WordStart, WordEnd, Accept }
 struct Inst { op: Op, x: i64, y: i64, bits: [4]u64 }
-struct Regex { code: array::Array<Inst>, start: i64, first: [3]u8, first_count: i64, assertions: bool }
+struct Regex { code: array::Array<Inst>, start: i64, first: [3]u8, first_count: i64, assertions: bool, prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span }
 struct Span { start: i64, end: i64 }
 struct ThreadState { pc: i64, start: i64 }
 struct Vm {
@@ -15,7 +16,7 @@ struct Vm {
 }
 
 pub fn (move self: Parser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
-pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); return; }
+pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); self.prefix.deinit(a); self.required.deinit(a); return; }
 pub fn (move self: Vm) deinit(a: Allocator) -> void { self.active.deinit(a); self.next.deinit(a); self.stack.deinit(a); self.seen.deinit(a); return; }
 fn vm_new(a: Allocator) -> Vm {
     return Vm { active: array::new_alloc<ThreadState>(a), next: array::new_alloc<ThreadState>(a), stack: array::new_alloc<ThreadState>(a), seen: array::new_alloc<i64>(a), generation: 0 };
@@ -208,12 +209,13 @@ fn compile_node(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, at: 
     if n.kind == RKind::NotBoundary { op = Op::NotBoundary; regex.assertions = true; }
     return emit(a, var regex, op, next, 0, n.bits);
 }
-fn regex_new(a: Allocator) -> Regex { return Regex { code: array::new_alloc<Inst>(a), start: -1, first: [3]u8{}, first_count: 0, assertions: false }; }
+fn regex_new(a: Allocator) -> Regex { return Regex { code: array::new_alloc<Inst>(a), start: -1, first: [3]u8{}, first_count: 0, assertions: false, prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 } }; }
 fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: bool, words: bool) -> Failure!void {
     var p = Parser { source: pattern, at: 0, fold: fold, nodes: array::new_alloc<RNode>(a), depth: 0 };
     defer p.deinit(a);
     let root = try parse_alt(a, var p);
     if p.at != mem::len(pattern) { return AppError::InvalidRegex; }
+    try extract_literals(a, var regex, p.nodes, root);
     var next = try emit(a, var regex, Op::Accept, 0, 0, [4]u64{});
     if whole { next = try emit(a, var regex, Op::End, next, 0, [4]u64{}); }
     if words { next = try emit(a, var regex, Op::WordEnd, next, 0, [4]u64{}); regex.assertions = true; }
@@ -276,18 +278,14 @@ fn closure(a: Allocator, regex: Regex, var vm: Vm, state: ThreadState, bytes: []
     return;
 }
 fn regex_find(a: Allocator, regex: Regex, var vm: Vm, bytes: []u8, from: i64) -> Failure!?Span {
-    if regex.start < 0 or from > mem::len(bytes) { return null; }
+    if regex.start < 0 or from > mem::len(bytes) or !required_present(regex, bytes, from) { return null; }
     while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
     vm.active.clear(a); vm.next.clear(a); vm.generation = vm.generation + 1;
     var at = from;
     var found: ?Span = null;
     while at <= mem::len(bytes) {
         if found == null {
-            if vm.active.len() == 0 and regex.first_count > 0 {
-                if regex.first_count == 1 { at = scan1(bytes, at, regex.first[0]); }
-                else if regex.first_count == 2 { at = scan2(bytes, at, regex.first[0], regex.first[1]); }
-                else { at = scan3(bytes, at, regex.first[0], regex.first[1], regex.first[2]); }
-            }
+            if vm.active.len() == 0 { at = regex_candidate(regex, bytes, at); }
             try closure(a, regex, var vm, ThreadState { pc: regex.start, start: at }, bytes, at, false);
         }
         vm.next.clear(a); vm.generation = vm.generation + 1;

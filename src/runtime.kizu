@@ -15,7 +15,7 @@ struct Totals { elapsed: i64, searches: i64, searches_matched: i64, bytes_search
 struct Writer { active: i64, any_output: bool, totals: Totals }
 resource struct Shared {
     options: Options, matcher: Matcher, globs: IgContext,
-    scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>, wake: sync::Condvar,
+    scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>, wake: sync::Condvar, output_wake: sync::Condvar,
     stop: sync::AtomicBool, matched: sync::AtomicBool, errors: sync::AtomicBool,
     show_filename: bool, started_at: i64,
 }
@@ -31,7 +31,7 @@ pub fn (move self: Scheduler) deinit(a: Allocator) -> void { self.deques.deinit(
 pub fn (move self: Shared) deinit(a: Allocator) -> void {
     self.options.deinit(a); self.matcher.deinit(a); self.globs.deinit(a);
     let scheduler = self.scheduler.into_inner(); scheduler.deinit(a);
-    self.writer.deinit(); self.wake.deinit(); return;
+    self.writer.deinit(); self.wake.deinit(); self.output_wake.deinit(); return;
 }
 pub fn (move self: Worker) deinit(a: Allocator) -> void {
     self.buffer.deinit(a); self.path.deinit(a); self.name.deinit(a); self.scan.deinit(a); return;
@@ -109,7 +109,7 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
     while true {
         if shared.stop.load(sync::Ordering::Acquire) { return io::Error::WriteFailed; }
         { let writer = guard.borrow(); if writer.active < 0 or writer.active == worker.id { break; } }
-        shared.wake.wait<Writer>(var guard);
+        shared.output_wake.wait<Writer>(var guard);
     }
     {
         let writer = guard.borrow_mut(); writer.active = worker.id; worker.claimed = true;
@@ -125,14 +125,14 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
         }
         if last { writer.active = -1; worker.claimed = false; }
     }
-    if last { shared.wake.notify_all(); }
+    if last { shared.output_wake.notify_all(); }
     return;
 }
 fn output_release(shared: Shared, var worker: Scan) -> void {
     if worker.claimed {
         var guard = shared.writer.lock(); defer guard.unlock();
         let writer = guard.borrow_mut(); writer.active = -1; worker.claimed = false;
-        shared.wake.notify_all();
+        shared.output_wake.notify_all();
     }
     return;
 }
@@ -144,4 +144,9 @@ fn report_error(handle: Io, shared: Shared, path: []u8, failure: Failure) -> voi
     return;
 }
 
-fn stop_all(shared: Shared) -> void { shared.stop.store(true, sync::Ordering::Release); shared.wake.notify_all(); return; }
+fn stop_all(shared: Shared) -> void {
+    shared.stop.store(true, sync::Ordering::Release);
+    { var guard = shared.scheduler.lock(); defer guard.unlock(); shared.wake.notify_all(); }
+    { var guard = shared.writer.lock(); defer guard.unlock(); shared.output_wake.notify_all(); }
+    return;
+}

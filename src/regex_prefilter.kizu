@@ -1,0 +1,72 @@
+import std::array;
+import std::mem;
+import std::string;
+
+fn save_required(a: Allocator, var current: string::String, var best: string::String) -> Failure!void {
+    if current.len() > best.len() { best.clear(); try best.append_bytes_alloc(a, current.as_bytes()); }
+    current.clear(); return;
+}
+fn required_walk(a: Allocator, nodes: array::Array<RNode>, node: i64, var prefix: string::String, var open: bool, var current: string::String, var best: string::String) -> Failure!void {
+    let value = nodes.get_or_panic(node);
+    if value.kind == RKind::Concat {
+        try required_walk(a, nodes, value.left, var prefix, var open, var current, var best);
+        try required_walk(a, nodes, value.right, var prefix, var open, var current, var best);
+    } else if value.kind == RKind::Class {
+        if single_class_byte(value) |byte| {
+            if current.len() < 64 { try current.append_byte_alloc(a, byte); }
+            if open and prefix.len() < 64 { try prefix.append_byte_alloc(a, byte); }
+        } else { try save_required(a, var current, var best); open = false; }
+    } else if value.kind == RKind::Alt or value.kind == RKind::Repeat {
+        try save_required(a, var current, var best); open = false;
+        if value.kind == RKind::Repeat and value.lo > 0 {
+            try required_walk(a, nodes, value.left, var prefix, var open, var current, var best);
+            try save_required(a, var current, var best);
+        }
+    }
+    return;
+}
+fn prefilter_pair(bytes: []u8) -> Span {
+    var first = 0; var second = 0;
+    for 0..mem::len(bytes) |i| { if byte_frequency(bytes[i]) < byte_frequency(bytes[first]) { first = i; } }
+    if mem::len(bytes) > 1 {
+        if first == 0 { second = 1; }
+        for 0..mem::len(bytes) |i| { if i != first and byte_frequency(bytes[i]) < byte_frequency(bytes[second]) { second = i; } }
+    }
+    return Span { start: first, end: second };
+}
+fn extract_literals(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, root: i64) -> Failure!void {
+    var prefix = string::new_alloc(a); defer prefix.deinit(a);
+    var current = string::new_alloc(a); defer current.deinit(a);
+    var best = string::new_alloc(a); defer best.deinit(a);
+    var open = true;
+    try required_walk(a, nodes, root, var prefix, var open, var current, var best);
+    try save_required(a, var current, var best);
+    if regex.start < 0 {
+        try regex.prefix.append_bytes_alloc(a, prefix.as_bytes());
+        try regex.required.append_bytes_alloc(a, best.as_bytes());
+    } else {
+        var common = 0;
+        { let left = regex.prefix.as_bytes(); let right = prefix.as_bytes();
+            while common < mem::len(left) and common < mem::len(right) and left[common] == right[common] { common = common + 1; }
+        }
+        try regex.prefix.truncate(common);
+        if !equal(regex.required.as_bytes(), best.as_bytes()) { regex.required.clear(); }
+    }
+    regex.prefix_pair = prefilter_pair(regex.prefix.as_bytes()); regex.required_pair = prefilter_pair(regex.required.as_bytes());
+    return;
+}
+fn required_present(regex: Regex, bytes: []u8, from: i64) -> bool {
+    let needle = regex.required.as_bytes();
+    if mem::len(needle) == 0 or mem::len(needle) <= regex.prefix.len() { return true; }
+    if mem::len(needle) == 1 { return scan1(bytes, from, needle[0]) < mem::len(bytes); }
+    return packed_pair(bytes, from, needle, regex.required_pair.start, regex.required_pair.end) < mem::len(bytes);
+}
+fn regex_candidate(regex: Regex, bytes: []u8, from: i64) -> i64 {
+    let prefix = regex.prefix.as_bytes();
+    if mem::len(prefix) > 1 { return packed_pair(bytes, from, prefix, regex.prefix_pair.start, regex.prefix_pair.end); }
+    if mem::len(prefix) == 1 { return scan1(bytes, from, prefix[0]); }
+    if regex.first_count == 1 { return scan1(bytes, from, regex.first[0]); }
+    if regex.first_count == 2 { return scan2(bytes, from, regex.first[0], regex.first[1]); }
+    if regex.first_count == 3 { return scan3(bytes, from, regex.first[0], regex.first[1], regex.first[2]); }
+    return from;
+}
