@@ -2366,5 +2366,85 @@
   "qa3-p2-pcre-octal-class": {
     "code": 0,
     "stdout": "NToACjk6AQoxMzoHCg=="
+  },
+  "qa4-p0-nul-ml-caret-eats": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-start-eats": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-caret-eats-count": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-start-eats-term": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-dollar-eats": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-end-eats": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-end-eats-tail": {
+    "code": 0,
+    "stdout": "Mjo0OnRhaWwA"
+  },
+  "qa4-p0-nul-ml-end-eats-term": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-caret-eats-nl": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-dollar-eats-nl": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-multi-eats-nl": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-nul-then-caret": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-nul-then-start": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-caret-lines": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-dollar-lines": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-end-lines": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-pcre-caret-eats": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-pcre-start-eats": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-pcre-caret": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa4-p0-nul-ml-pcre-end-eats": {
+    "code": 1,
+    "stdout": ""
   }
 }
