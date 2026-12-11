@@ -220,7 +220,7 @@ for name, flags in [
     ("nul-walk", ["-n"]), ("nul-binary", ["-n", "--binary"]), ("nul-binary-count", ["-c", "--binary"]), ("nul-text", ["-n", "-a"]),
     ("nul-count", ["-c"]), ("nul-count-matches", ["--count-matches"]), ("nul-list", ["-l"]), ("nul-without", ["--files-without-match"]),
     ("nul-json", ["--json"]), ("nul-binary-json", ["--json", "--binary"]), ("nul-only", ["-o", "-b"]), ("nul-multiline", ["-U", "-n"]),
-]: case(name, *flags, "NEEDLE", "nul")
+]: case(name, *flags, "NEEDLE", "nulbin")
 for name, flags in [
     ("invert-column", ["-n", "--column", "-v"]), ("invert-only", ["-o", "-v"]), ("invert-vimgrep", ["--vimgrep", "-v"]),
     ("invert-context-column", ["-n", "--column", "-v", "-C1"]), ("invert-context-color", ["--color", "always", "-n", "--column", "-v", "-C1"]),
@@ -341,13 +341,13 @@ def fixture(root):
     write("zip/t.xz", lzma.compress(zip_text, format=lzma.FORMAT_XZ))
     write("zip/t.zst", base64.b64decode("KLUv/SQlKQEAYWxwaGEKYmV0YSBuZWVkbGUKZ2FtbWEKbmVlZGxlIGFnYWluCtBbfck="))
     write("zip/t.lz4", base64.b64decode("BCJNGGRApyQAAADyCWFscGhhCmJldGEgbmVlZGxlCmdhbW1hCg0AcCBhZ2FpbgoAAAAAA6cdxw=="))
-    write("nul/a100.txt", b"NEEDLE start\n" + b"x" * 100 + b"\0\nNEEDLE after\n")
+    write("nulbin/a100.txt", b"NEEDLE start\n" + b"x" * 100 + b"\0\nNEEDLE after\n")
     filler = b"".join(b"f filler line %06d padding\n" % i for i in range(500))
-    write("nul/b16k.txt", b"NEEDLE first\n" + filler + b"y" * (16384 - 13 - len(filler)) + b"\0zz\nNEEDLE after16k\n")
+    write("nulbin/b16k.txt", b"NEEDLE first\n" + filler + b"y" * (16384 - 13 - len(filler)) + b"\0zz\nNEEDLE after16k\n")
     big = b"".join((b"NEEDLE middle %06d\n" if i in (3000, 9000) else b"g filler line %06d padding\n") % i for i in range(10000))
-    write("nul/c300k.txt", b"NEEDLE first\n" + big + b"w" * (307200 - 13 - len(big)) + b"\0\nNEEDLE after300k\n")
-    write("nul/plain.txt", b"NEEDLE plain\n")
-    write("nul/utf16.txt", b"\xff\xfe" + "NEEDLE wide\nother\n".encode("utf-16-le"))
+    write("nulbin/c300k.txt", b"NEEDLE first\n" + big + b"w" * (307200 - 13 - len(big)) + b"\0\nNEEDLE after300k\n")
+    write("nulbin/plain.txt", b"NEEDLE plain\n")
+    write("nulbin/utf16.txt", b"\xff\xfe" + "NEEDLE wide\nother\n".encode("utf-16-le"))
     write("links/plain", "foo\n")
     (root / "parent/.git").mkdir(parents=True)
     write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
