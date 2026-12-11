@@ -84,6 +84,21 @@ fn collect_context(a: Allocator, shared: Shared, var scan: Scan, bytes: []u8) ->
     }
     return;
 }
+fn collect_line(a: Allocator, shared: Shared, var scan: Scan, bytes: []u8, context: bool) -> Failure!bool {
+    if !shared.options.null_data {
+        if context { try collect_context(a, shared, var scan, bytes); return true; }
+        return collect_matches(a, shared, var scan, bytes);
+    }
+    var copy = array::new_alloc<u8>(a); defer copy.deinit(a);
+    try copy.push_bytes_alloc(a, bytes);
+    {
+        let writable = copy.as_mut_bytes();
+        swap_nul_newline(var writable);
+    }
+    let view = copy.as_bytes();
+    if context { try collect_context(a, shared, var scan, view); return true; }
+    return collect_matches(a, shared, var scan, view);
+}
 fn collect_matches(a: Allocator, shared: Shared, var scan: Scan, bytes: []u8) -> Failure!bool {
     scan.spans.clear(a);
     let all = shared.options.only or shared.options.vimgrep or shared.options.json or shared.options.mode == Mode::CountMatches or shared.options.color == 1 or (shared.options.has_replace and shared.options.mode == Mode::Lines) or shared.options.stats or shared.options.max_columns > 0;
@@ -128,7 +143,7 @@ fn emit_context(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
             var context_end = end;
             if context_end > start and bytes[context_end - 1] == '\n' { context_end = context_end - 1; }
             if shared.options.crlf and context_end > start and bytes[context_end - 1] == '\r' { context_end = context_end - 1; }
-            try collect_context(a, shared, var scan, bytes[start..context_end]);
+            let _ = try collect_line(a, shared, var scan, bytes[start..context_end], true);
             try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], line, base + start, false); state.last_printed = line;
         }
         start = end; line = line + 1;
@@ -139,7 +154,7 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
     var length = end;
     if end > start and bytes[end - 1] == '\n' { length = end - 1; }
     if shared.options.crlf and length > start and bytes[length - 1] == '\r' { length = length - 1; }
-    let matched = try collect_matches(a, shared, var scan, bytes[start..length]);
+    let matched = try collect_line(a, shared, var scan, bytes[start..length], false);
     let selected = matched != shared.options.invert and state.selected < shared.options.max_count;
     if selected {
         state.selected = state.selected + 1;
@@ -155,7 +170,7 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
             try begin_output(a, shared, var scan, var state, path);
             if shared.options.before > 0 or shared.options.after > 0 {
                 try emit_context(a, shared, var scan, var state, path, bytes, start, base);
-                let _ = try collect_matches(a, shared, var scan, bytes[start..length]);
+                let _ = try collect_line(a, shared, var scan, bytes[start..length], false);
                 if shared.options.invert { scan.spans.clear(a); }
             }
             try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], state.line, base + start, true);
@@ -163,7 +178,7 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
         }
     } else if (shared.options.passthru or (shared.options.after > 0 and state.line <= state.after_until)) and shared.options.mode == Mode::Lines {
         if shared.options.passthru { try begin_output(a, shared, var scan, var state, path); }
-        if matched { try collect_context(a, shared, var scan, bytes[start..length]); } else { scan.spans.clear(a); }
+        if matched { let _ = try collect_line(a, shared, var scan, bytes[start..length], true); } else { scan.spans.clear(a); }
         try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], state.line, base + start, matched != shared.options.invert); state.last_printed = state.line;
     }
     if state.selected >= shared.options.max_count and (shared.options.after == 0 or state.line >= state.after_until) { state.stopped = true; }
@@ -645,10 +660,10 @@ fn search_bytes(handle: Io, a: Allocator, shared: Shared, var scan: Scan, path: 
     }
     try finish_file(handle, a, shared, var scan, var state, path); return;
 }
-fn search_memory(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, raw: []u8, explicit: bool) -> Failure!void {
-    if shared.options.null_data {
+fn search_decoded(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, bytes: []u8, explicit: bool) -> Failure!void {
+    if shared.options.null_data and !shared.matcher.multiline {
         var copy = array::new_alloc<u8>(a); defer copy.deinit(a);
-        try copy.push_bytes_alloc(a, raw);
+        try copy.push_bytes_alloc(a, bytes);
         {
             let writable = copy.as_mut_bytes();
             swap_nul_newline(var writable);
@@ -656,16 +671,20 @@ fn search_memory(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
         try search_bytes(handle, a, shared, var worker.scan, path, copy.as_bytes(), explicit);
         return;
     }
+    try search_bytes(handle, a, shared, var worker.scan, path, bytes, explicit);
+    return;
+}
+fn search_memory(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, raw: []u8, explicit: bool) -> Failure!void {
     let enc = shared.options.encoding;
     var transcode = enc != Encoding::None and enc != Encoding::Auto;
     if enc == Encoding::Auto and detect_bom(raw[0..minimum(3, mem::len(raw))]).kind != DetectedBom::None { transcode = true; }
     if transcode {
         var out = string::new_alloc(a); defer out.deinit(a);
         try transcode_to_utf8(a, enc, raw, var out);
-        try search_bytes(handle, a, shared, var worker.scan, path, out.as_bytes(), explicit);
+        try search_decoded(handle, a, shared, var worker, path, out.as_bytes(), explicit);
         return;
     }
-    try search_bytes(handle, a, shared, var worker.scan, path, raw, explicit);
+    try search_decoded(handle, a, shared, var worker, path, raw, explicit);
     return;
 }
 fn compressed_extension(path: []u8) -> bool {
@@ -699,16 +718,19 @@ fn search_file(handle: Io, a: Allocator, shared: Shared, var worker: Worker, pat
         }
         let header = head.as_bytes();
         let kind = detect_compression(header[0..got]);
-        if kind != CompressionKind::None or (whole and compressed_extension(path)) {
+        if kind == CompressionKind::None and compressed_extension(path) { return AppError::UnsupportedCompression; }
+        if kind != CompressionKind::None {
             region compressed(mem::page_backing()) {
                 let temporary = mem::region_allocator(var compressed);
                 let input = try read_small_file_alloc(handle, temporary, path, 268435456); defer input.deinit(temporary);
                 var out = string::new_alloc(temporary); defer out.deinit(temporary);
+                var broken = false;
                 if decompress_bytes(temporary, kind, input.as_bytes(), var out, 268435456) {} else |failure| {
                     if failure == DecompressError::LimitExceeded { return AppError::InputLimit; }
-                    return AppError::UnsupportedCompression;
+                    broken = true;
                 }
                 try search_memory(handle, a, shared, var worker, display_path(shared.options, path), out.as_bytes(), explicit);
+                if broken { return AppError::CorruptCompression; }
             }
             return;
         }

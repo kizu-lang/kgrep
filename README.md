@@ -256,12 +256,17 @@ ldd .artifacts/kgrep
 - Ignore files support inherited directory rules, VCS boundaries, global
   excludes, and the documented wildcard forms. Git configuration includes,
   conditional includes, and arbitrary gitconfig syntax are not implemented.
-- Regex compilation is capped at 4,096 AST nodes, 8,192 instructions, 64
-  nested groups, and repeat bounds of 1,000. Lazy DFA storage has explicit
+- The legacy byte regex engine is capped at 4,096 AST nodes, 8,192
+  instructions, 64 nested groups, and repeat bounds of 1,000; patterns beyond
+  it use the PCRE-style engine, which caps group depth at 128, AST nodes at
+  65,536, and emitted instructions at 200,000. Lazy DFA storage has explicit
   state/member caps below 2 MiB; saturation selects the VM.
-- Individual lines, gzip input, and decompressed gzip output are capped at
-  256 MiB. Gzip uses the pure-Kizu whole-buffer decoder. Other compression
-  formats are rejected under `-z` rather than invoking external programs.
+- Individual lines, compressed input, and decompressed output are capped at
+  256 MiB. gzip, bzip2, xz, zstd, and lz4 use pure-Kizu whole-buffer decoders
+  that enforce the output cap before appending. Under `-z`, a compressed file
+  suffix whose contents are not in one of those formats is reported as an
+  error, as is corrupt or truncated data (after searching any decoded prefix);
+  no external programs are invoked.
 - Filesystem races and output failures are reported. Stderr ordering in
   parallel traversal is nondeterministic. Blocking OS reads are checked for
   cancellation between operations, not interrupted in progress.

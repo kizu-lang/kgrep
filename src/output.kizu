@@ -113,6 +113,20 @@ fn render_replacement(a: Allocator, var out: string::String, matcher: Matcher, r
     return;
 }
 fn json_line(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
+    if options.null_data and !matcher.multiline {
+        var copy = array::new_alloc<u8>(a); defer copy.deinit(a);
+        try copy.push_bytes_alloc(a, raw);
+        {
+            let writable = copy.as_mut_bytes();
+            swap_nul_newline(var writable);
+        }
+        try json_line_raw(a, var out, matcher, options, caps, path, copy.as_bytes(), line, offset, spans, selected);
+        return;
+    }
+    try json_line_raw(a, var out, matcher, options, caps, path, raw, line, offset, spans, selected);
+    return;
+}
+fn json_line_raw(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
     if selected { try out.append_bytes_alloc(a, "{\"type\":\"match\",\"data\":{\"path\":"); }
     else { try out.append_bytes_alloc(a, "{\"type\":\"context\",\"data\":{\"path\":"); }
     try json_text(a, var out, path); try out.append_bytes_alloc(a, ",\"lines\":"); try json_text(a, var out, raw);
@@ -154,6 +168,20 @@ fn colored_path(a: Allocator, var out: string::String, path: []u8, options: Opti
     if color { try out.append_bytes_alloc(a, "\x1b[0m"); }
     return;
 }
+fn append_uri_path(a: Allocator, var out: string::String, path: []u8) -> Failure!void {
+    let hex = "0123456789ABCDEF";
+    for 0..mem::len(path) |i| {
+        let b = path[i];
+        if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '/' or b == ':' or b == '-' or b == '.' or b == '_' or b == '~' or b >= 0x80 {
+            try out.append_byte_alloc(a, b);
+        } else {
+            try out.append_byte_alloc(a, '%');
+            try out.append_byte_alloc(a, hex[cast<i64>(b / 16)]);
+            try out.append_byte_alloc(a, hex[cast<i64>(b % 16)]);
+        }
+    }
+    return;
+}
 fn hyperlink_open(a: Allocator, var out: string::String, options: Options, path: []u8, line: i64, column: i64) -> Failure!void {
     var absolute = string::new_alloc(a); defer absolute.deinit(a);
     if fs::real_path_alloc(io::blocking(), a, path) |resolved| {
@@ -169,7 +197,7 @@ fn hyperlink_open(a: Allocator, var out: string::String, options: Options, path:
     var at = 0;
     while at < mem::len(format) {
         let rest = format[at..mem::len(format)];
-        if starts(rest, "{path}") { try out.append_bytes_alloc(a, absolute.as_bytes()); at = at + 6; }
+        if starts(rest, "{path}") { try append_uri_path(a, var out, absolute.as_bytes()); at = at + 6; }
         else if starts(rest, "{line}") { try append_number(a, var out, line); at = at + 6; }
         else if starts(rest, "{column}") { try append_number(a, var out, column); at = at + 8; }
         else { try out.append_byte_alloc(a, format[at]); at = at + 1; }
@@ -373,32 +401,55 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
         if worker.spans.len() > 0 { column = worker.spans.get_or_panic(0).start + 1; }
         try format_prefix(a, var worker.output, options, filename, path, line, column, offset, selected);
         var at0 = 0;
-        if !options.plain {
-            if options.trim { at0 = trim_start(raw, length); }
-            if options.max_columns > 0 {
-                var total = length - at0;
-                if length < mem::len(raw) { total = total + 1; }
-                if total > options.max_columns {
-                    try write_exceeded(a, options, var worker.output, raw, at0, length, worker.spans, selected);
-                    try worker.output.append_byte_alloc(a, '\n');
-                    return;
-                }
-            }
-        }
+        if !options.plain and options.trim { at0 = trim_start(raw, length); }
         if replace {
+            var text = string::new_alloc(a); defer text.deinit(a);
+            var marks = array::new_alloc<Span>(a); defer marks.deinit(a);
+            let repl_bytes = options.replace.as_bytes();
             var at = at0;
             for 0..worker.spans.len() |i| {
                 let span = worker.spans.get_or_panic(i);
                 if span.start < at { continue; }
-                try worker.output.append_bytes_alloc(a, raw[at..span.start]);
-                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
-                let repl_bytes = options.replace.as_bytes();
-                try render_replacement(a, var worker.output, matcher, repl_bytes, raw, worker.spans, worker.caps, i);
-                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+                try text.append_bytes_alloc(a, raw[at..span.start]);
+                let mark_start = text.len();
+                try render_replacement(a, var text, matcher, repl_bytes, raw, worker.spans, worker.caps, i);
+                try marks.push_alloc(a, Span { start: mark_start, end: text.len() });
                 at = span.end;
             }
-            try worker.output.append_bytes_alloc(a, raw[at..length]);
-        } else if options.color == 1 and worker.spans.len() > 0 {
+            try text.append_bytes_alloc(a, raw[at..length]);
+            let shown = text.as_bytes();
+            if !options.plain and options.max_columns > 0 {
+                var total = mem::len(shown);
+                if length < mem::len(raw) { total = total + 1; }
+                if total > options.max_columns {
+                    try write_exceeded(a, options, var worker.output, shown, 0, mem::len(shown), marks, selected);
+                    try worker.output.append_byte_alloc(a, '\n');
+                    return;
+                }
+            }
+            var from = 0;
+            for 0..marks.len() |i| {
+                let mark = marks.get_or_panic(i);
+                try worker.output.append_bytes_alloc(a, shown[from..mark.start]);
+                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                try worker.output.append_bytes_alloc(a, shown[mark.start..mark.end]);
+                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+                from = mark.end;
+            }
+            try worker.output.append_bytes_alloc(a, shown[from..mem::len(shown)]);
+            try worker.output.append_byte_alloc(a, '\n');
+            return;
+        }
+        if !options.plain and options.max_columns > 0 {
+            var total = length - at0;
+            if length < mem::len(raw) { total = total + 1; }
+            if total > options.max_columns {
+                try write_exceeded(a, options, var worker.output, raw, at0, length, worker.spans, selected);
+                try worker.output.append_byte_alloc(a, '\n');
+                return;
+            }
+        }
+        if options.color == 1 and worker.spans.len() > 0 {
             var at = at0;
             for 0..worker.spans.len() |i| {
                 let span = worker.spans.get_or_panic(i);

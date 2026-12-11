@@ -41,7 +41,7 @@ fn literal_pattern(a: Allocator, var out: array::Array<Literal>, bytes: []u8, fi
             b = bytes[at]; at = at + 1;
             if b == 'n' { b = '\n'; } else if b == 'r' { b = '\r'; } else if b == 't' { b = '\t'; }
             else if b == 'x' {
-                if mem::len(bytes) - at < 2 { return false; }
+                if mem::len(bytes) - at < 2 or bytes[at] == '{' { return false; }
                 b = (try hex_digit(bytes[at])) * 16 + (try hex_digit(bytes[at + 1])); at = at + 2;
             } else if word(b) { return false; }
         } else if b == '|' {
@@ -257,7 +257,14 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
     if options.unicode { px_flags = px_flags | px_f_uni; }
     if out.fold { px_flags = px_flags | px_f_fold; }
     if options.dotall { px_flags = px_flags | px_f_dotall; }
-    if options.engine == 1 {
+    if options.crlf { px_flags = px_flags | px_f_crlf; }
+    var engine = options.engine;
+    if engine == 2 {
+        var probe = px_new(a); defer probe.deinit(a);
+        engine = 0;
+        if px_build(a, var probe, options.patterns, options.fixed, px_flags, false, false, options.whole, options.word) {} else |_| { engine = 1; }
+    }
+    if engine == 1 {
         try px_build(a, var out.px, options.patterns, options.fixed, px_flags, true, true, options.whole, options.word);
         out.px_mode = 2;
         out.literal = false;
@@ -277,13 +284,14 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
             if old_ok { try extract_first(a, var out.regex); }
         }
         var px_ok = true;
-        if px_build(a, var out.px, options.patterns, options.fixed, px_flags, false, options.engine == 2, options.whole, options.word) {} else |failure| {
+        if px_build(a, var out.px, options.patterns, options.fixed, px_flags, false, false, options.whole, options.word) {} else |failure| {
             px_ok = false;
             if !old_ok { return failure; }
         }
         if !px_ok { out.px.active = false; }
         else if out.px.fancy or !old_ok { out.px_mode = 2; }
         else if out.px.sensitive { out.px_mode = 1; }
+        if options.null_data { out.px_mode = 2; }
         if out.px_mode == 2 { out.literal = false; out.regex.start = -1; }
     }
     if options.has_replace {

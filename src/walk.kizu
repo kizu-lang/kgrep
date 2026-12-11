@@ -18,8 +18,7 @@ fn glob_decision(shared: Shared, path: []u8, is_dir: bool) -> i64 {
     if result == 0 and has_positive and !is_dir { return -1; }
     return result;
 }
-fn accept_file_filters(shared: Shared, path: []u8) -> bool {
-    if shared.types.active and type_filtered(shared.types, path) { return false; }
+fn accept_size(shared: Shared, path: []u8) -> bool {
     if shared.options.max_filesize >= 0 {
         if fs::file_metadata(io::blocking(), path) |meta| {
             if meta.size > cast<u64>(shared.options.max_filesize) { return false; }
@@ -27,11 +26,15 @@ fn accept_file_filters(shared: Shared, path: []u8) -> bool {
     }
     return true;
 }
+fn accept_file_filters(shared: Shared, path: []u8) -> bool {
+    if shared.types.active and type_filtered(shared.types, path) { return false; }
+    return accept_size(shared, path);
+}
 fn accept_path_no_ignore(shared: Shared, path: []u8, name: []u8, is_dir: bool) -> Failure!bool {
     if shared.globs.rules.len() > 0 {
         let cli = glob_decision(shared, path, is_dir);
         if cli < 0 { return false; }
-        if cli > 0 { return true; }
+        if cli > 0 { return is_dir or accept_size(shared, path); }
     }
     if !shared.options.hidden and mem::len(name) > 0 and name[0] == '.' { return false; }
     if !is_dir and (shared.types.active or shared.options.max_filesize >= 0) {
@@ -43,7 +46,7 @@ fn accept_path_store(shared: Shared, store: IgStore, ctx_id: i64, path: []u8, na
     if shared.globs.rules.len() > 0 {
         let cli = glob_decision(shared, path, is_dir);
         if cli < 0 { return false; }
-        if cli > 0 { return true; }
+        if cli > 0 { return is_dir or accept_size(shared, path); }
     }
     let is_hidden = !shared.options.hidden and mem::len(name) > 0 and name[0] == '.';
     if shared.options.no_ignore {
@@ -63,7 +66,7 @@ fn accept_path_split(shared: Shared, dyn_store: IgStore, ctx_id: i64, path: []u8
     if shared.globs.rules.len() > 0 {
         let cli = glob_decision(shared, path, is_dir);
         if cli < 0 { return false; }
-        if cli > 0 { return true; }
+        if cli > 0 { return is_dir or accept_size(shared, path); }
     }
     let is_hidden = !shared.options.hidden and mem::len(name) > 0 and name[0] == '.';
     if shared.options.no_ignore {
@@ -716,7 +719,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
             if fs::open(handle, single_path.as_bytes()) |opened| {
                 var file = move opened;
                 var is_binary = false;
-                if !options.text {
+                if !options.text or options.encoding == Encoding::Auto {
                     var head = [8192]u8{};
                     let check_len = minimum(8192, cast<i64>(single_size));
                     var got: i64 = 0;
@@ -727,7 +730,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
                     if got < 0 { is_binary = true; }
                     else {
                         let hv = head.as_bytes();
-                        if scan1(hv[0..got], 0, 0) < got { is_binary = true; }
+                        if !options.text and scan1(hv[0..got], 0, 0) < got { is_binary = true; }
                         if options.encoding == Encoding::Auto and detect_bom(hv[0..got]).kind != DetectedBom::None { is_binary = true; }
                     }
                 }

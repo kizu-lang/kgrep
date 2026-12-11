@@ -8,6 +8,7 @@ const px_f_neg = 4;
 const px_f_dotall = 8;
 const px_f_multi = 16;
 const px_f_ext = 32;
+const px_f_crlf = 64;
 
 const px_n_empty = 0;
 const px_n_lit = 1;
@@ -50,7 +51,7 @@ struct Px {
     names: array::Array<PxName>, name_text: string::String,
     groups: i64, regs: i64, active: bool,
     first: [4]u64, prefilter: bool,
-    sensitive: bool, can_nl: bool, fancy: bool, uni: bool,
+    sensitive: bool, can_nl: bool, fancy: bool, uni: bool, required: i64,
 }
 struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64 }
 struct PxParser {
@@ -70,7 +71,7 @@ fn px_new(a: Allocator) -> Px {
         code: array::new_alloc<PxInst>(a), items: array::new_alloc<PxItem>(a),
         names: array::new_alloc<PxName>(a), name_text: string::new_alloc(a),
         groups: 1, regs: 0, active: false, first: [4]u64{}, prefilter: false,
-        sensitive: false, can_nl: false, fancy: false, uni: true,
+        sensitive: false, can_nl: false, fancy: false, uni: true, required: -1,
     };
 }
 fn px_state_new(a: Allocator) -> PxState {
@@ -345,6 +346,21 @@ fn px_parse_escape(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Fail
         if group < 0 { return AppError::InvalidRegex; }
         return px_backref(a, var p, group);
     }
+    if b == 'R' and p.pcre {
+        p.at = p.at + 1;
+        p.fancy = true;
+        let line_flags = p.flags & ~px_f_neg & ~px_f_fold;
+        let cr = try px_node(a, var p, px_n_lit, 13, 0, 0, 0, line_flags);
+        let lf = try px_node(a, var p, px_n_lit, 10, 0, 0, 0, line_flags);
+        let pair = try px_node(a, var p, px_n_concat, cr, lf, 0, 0, 0);
+        let first = px.items.len();
+        try px.items.push_alloc(a, PxItem { kind: 0, lo: 10, hi: 13, neg: false });
+        try px.items.push_alloc(a, PxItem { kind: 0, lo: 0x85, hi: 0x85, neg: false });
+        try px.items.push_alloc(a, PxItem { kind: 0, lo: 0x2028, hi: 0x2029, neg: false });
+        let single = try px_node(a, var p, px_n_class, first, 3, 0, 0, line_flags);
+        let either = try px_node(a, var p, px_n_alt, pair, single, 0, 0, 0);
+        return px_node(a, var p, px_n_atomic, either, 0, 0, 0, 0);
+    }
     let value = try px_class_escape(a, var p, src, var px, false);
     if value < 0 {
         let start = px.items.len() - 1;
@@ -524,13 +540,34 @@ fn px_parse_repeat(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Fail
     } else { return atom; }
     var mode = 0;
     if px_peek(p, src, '?') { mode = 1; p.at = p.at + 1; }
-    else if px_peek(p, src, '+') {
+    else if px_peek(p, src, '+') and p.pcre {
         if !p.allow_fancy { return AppError::InvalidRegex; }
         mode = 2; p.fancy = true; p.at = p.at + 1;
     }
     let kind = p.nodes.get_or_panic(atom).kind;
     if kind == px_n_empty and !p.pcre { return AppError::InvalidRegex; }
-    return px_node(a, var p, px_n_repeat, atom, mode, lo, hi, 0);
+    var node = try px_node(a, var p, px_n_repeat, atom, mode, lo, hi, 0);
+    if p.pcre { return node; }
+    while true {
+        px_skip_ext(var p, src);
+        if p.at >= mem::len(src) { break; }
+        let c = src[p.at];
+        var slo = 0;
+        var shi = -1;
+        if c == '*' { p.at = p.at + 1; }
+        else if c == '+' { slo = 1; p.at = p.at + 1; }
+        else if c == '?' { shi = 1; p.at = p.at + 1; }
+        else if c == '{' {
+            if !px_counted(var p, src, var slo, var shi) { return AppError::InvalidRegex; }
+            if shi >= 0 and shi < slo { return AppError::InvalidRegex; }
+            if slo > 1000 or shi > 1000 { return AppError::RegexLimit; }
+        } else { break; }
+        var smode = 0;
+        if px_peek(p, src, '?') { smode = 1; p.at = p.at + 1; }
+        let wrapped = try px_node(a, var p, px_n_group, node, -1, 0, 0, 0);
+        node = try px_node(a, var p, px_n_repeat, wrapped, smode, slo, shi, 0);
+    }
+    return node;
 }
 fn px_parse_concat(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
     var result = try px_node(a, var p, px_n_empty, 0, 0, 0, 0, 0);
@@ -756,8 +793,16 @@ fn px_word_after(s: []u8, pos: i64, uni: bool) -> bool {
 }
 fn px_assert(s: []u8, pos: i64, kind: i64, flags: i64) -> bool {
     let n = mem::len(s);
-    if kind == 0 { return pos == 0 or s[pos - 1] == '\n'; }
-    if kind == 1 { return pos == n or s[pos] == '\n'; }
+    let crlf = (flags & px_f_crlf) != 0;
+    if kind == 0 {
+        if pos == 0 or s[pos - 1] == '\n' { return true; }
+        return crlf and s[pos - 1] == '\r' and (pos >= n or s[pos] != '\n');
+    }
+    if kind == 1 {
+        if pos == n { return true; }
+        if crlf { return s[pos] == '\r' or (s[pos] == '\n' and (pos == 0 or s[pos - 1] != '\r')); }
+        return s[pos] == '\n';
+    }
     if kind == 2 { return pos == 0; }
     if kind == 3 { return pos == n; }
     if kind == 8 { return pos == n or (pos == n - 1 and s[pos] == '\n'); }
@@ -826,7 +871,7 @@ fn px_exec(a: Allocator, px: Px, var st: PxState, s: []u8, pc0: i64, pos0: i64, 
     var pos = pos0;
     while true {
         st.steps = st.steps + 1;
-        if st.steps > px_step_limit { return AppError::RegexLimit; }
+        if st.steps > px_step_limit { return AppError::BacktrackLimit; }
         let inst = code[pc];
         let op = inst.op;
         var ok = true;
@@ -853,7 +898,7 @@ fn px_exec(a: Allocator, px: Px, var st: PxState, s: []u8, pc0: i64, pos0: i64, 
             ok = false;
             if pos < n {
                 let d = px_unit(s, pos, (inst.y & px_f_uni) != 0);
-                if d.cp != cast<u32>(px_invalid_cp) and (d.cp != 10 or (inst.y & px_f_dotall) != 0) { ok = true; pos = pos + d.len; pc = pc + 1; }
+                if d.cp != cast<u32>(px_invalid_cp) and ((d.cp != 10 and (d.cp != 13 or (inst.y & px_f_crlf) == 0)) or (inst.y & px_f_dotall) != 0) { ok = true; pos = pos + d.len; pc = pc + 1; }
             }
         } else if op == px_op_assert {
             ok = px_assert(s, pos, inst.x, inst.y);
@@ -1003,13 +1048,29 @@ fn px_analyze(var px: Px, nodes: array::Array<PxNode>, fixed: bool) -> void {
             if (node.flags & px_f_dotall) != 0 { px.can_nl = true; }
             if uni { px.sensitive = true; }
         } else if node.kind == px_n_assert {
-            if node.a == 2 or node.a == 3 { px.can_nl = true; }
+            if node.a == 0 or node.a == 1 or node.a == 2 or node.a == 3 or node.a == 8 { px.can_nl = true; }
             if uni and node.a >= 4 and node.a != 8 { px.sensitive = true; }
         } else if node.kind == px_n_backref { px.sensitive = true; }
     }
     return;
 }
 
+fn px_required(nodes: array::Array<PxNode>, n: i64, depth: i64) -> i64 {
+    if depth > 256 { return -1; }
+    let node = nodes.get_or_panic(n);
+    if node.kind == px_n_lit {
+        if node.a < 128 and (node.flags & px_f_fold) == 0 { return node.a; }
+        return -1;
+    }
+    if node.kind == px_n_concat {
+        let right = px_required(nodes, node.b, depth + 1);
+        if right >= 0 { return right; }
+        return px_required(nodes, node.a, depth + 1);
+    }
+    if node.kind == px_n_group or node.kind == px_n_atomic { return px_required(nodes, node.a, depth + 1); }
+    if node.kind == px_n_repeat and node.lo >= 1 { return px_required(nodes, node.a, depth + 1); }
+    return -1;
+}
 fn px_wrap(a: Allocator, var p: PxParser, root: i64, flags: i64, whole: bool, words: bool) -> Failure!i64 {
     var node = try px_node(a, var p, px_n_group, root, -1, 0, 0, 0);
     if words {
@@ -1056,6 +1117,7 @@ fn px_build(a: Allocator, var px: Px, patterns: array::Array<string::String>, fi
     if root < 0 { return; }
     if words { px.sensitive = (flags & px_f_uni) != 0; }
     px_analyze(var px, p.nodes, fixed);
+    px.required = px_required(p.nodes, root, 0);
     let _ = try px_emit(a, var px, px_op_save, 0, 0, 0);
     try px_compile_node(a, var px, p.nodes, root, 0);
     let _ = try px_emit(a, var px, px_op_save, 1, 0, 0);
@@ -1079,6 +1141,7 @@ fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure
     if !px.active { return null; }
     let n = mem::len(s);
     if from > n { return null; }
+    if px.required >= 0 and scan1(s, from, cast<u8>(px.required)) >= n { return null; }
     try px_prepare(a, px, var st);
     let uni = px.uni;
     var at = from;

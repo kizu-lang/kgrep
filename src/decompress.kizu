@@ -49,6 +49,17 @@ fn dz_limit(out: string::String, base: i64, limit: i64) -> DecompressError!void 
     return;
 }
 
+fn dz_room(out: string::String, add: i64, block_cap: i64, limit_cap: i64) -> DecompressError!void {
+    if limit_cap >= 0 and out.len() + add > limit_cap { return DecompressError::LimitExceeded; }
+    if add < 0 or out.len() + add > block_cap { return DecompressError::Malformed; }
+    return;
+}
+
+fn dz_limit_cap(base: i64, limit: i64) -> i64 {
+    if limit < 0 { return -1; }
+    return base + limit;
+}
+
 fn dz_need(input: []u8, at: i64, count: i64) -> DecompressError!void {
     if count < 0 or at < 0 or at + count > mem::len(input) { return DecompressError::Truncated; }
     return;
@@ -209,7 +220,7 @@ fn dz_out_xxh64(out: string::String, from: i64) -> u64 {
     return dz_xxh64(view[from..out.len()]);
 }
 
-fn dz_lz4_block(a: Allocator, input: []u8, start: i64, end: i64, var out: string::String, window: i64) -> DecompressFailure!void {
+fn dz_lz4_block(a: Allocator, input: []u8, start: i64, end: i64, var out: string::String, window: i64, block_cap: i64, limit_cap: i64) -> DecompressFailure!void {
     var p = start;
     if p >= end { return DecompressError::Malformed; }
     while true {
@@ -227,6 +238,7 @@ fn dz_lz4_block(a: Allocator, input: []u8, start: i64, end: i64, var out: string
             }
         }
         if p + lit > end { return DecompressError::Malformed; }
+        try dz_room(out, lit, block_cap, limit_cap);
         if lit > 0 { try out.append_bytes_alloc(a, input[p..p + lit]); }
         p = p + lit;
         if p == end { break; }
@@ -244,6 +256,7 @@ fn dz_lz4_block(a: Allocator, input: []u8, start: i64, end: i64, var out: string
                 length = length + more;
             }
         }
+        try dz_room(out, length + 4, block_cap, limit_cap);
         try dz_copy_back(a, var out, offset, length + 4);
     }
     return;
@@ -290,11 +303,13 @@ fn dz_lz4_frame(a: Allocator, input: []u8, start: i64, var out: string::String, 
             if cast<i64>(dz_xxh32(input[p..p + size], 0)) != dz_le32(input, p + size) { return DecompressError::ChecksumMismatch; }
         }
         let before = out.len();
-        if raw { try out.append_bytes_alloc(a, input[p..p + size]); }
-        else {
+        if raw {
+            try dz_room(out, size, before + block_max, dz_limit_cap(base, limit));
+            try out.append_bytes_alloc(a, input[p..p + size]);
+        } else {
             var window = frame_base;
             if independent { window = before; }
-            try dz_lz4_block(a, input, p, p + size, var out, window);
+            try dz_lz4_block(a, input, p, p + size, var out, window, before + block_max, dz_limit_cap(base, limit));
         }
         if out.len() - before > block_max { return DecompressError::Malformed; }
         try dz_limit(out, base, limit);
@@ -319,7 +334,7 @@ fn dz_lz4_legacy(a: Allocator, input: []u8, start: i64, var out: string::String,
         p = p + 4;
         try dz_need(input, p, size);
         let before = out.len();
-        try dz_lz4_block(a, input, p, p + size, var out, before);
+        try dz_lz4_block(a, input, p, p + size, var out, before, before + 8388608, dz_limit_cap(base, limit));
         if out.len() - before > 8388608 { return DecompressError::Malformed; }
         try dz_limit(out, base, limit);
         p = p + size;
@@ -709,7 +724,7 @@ fn dz_seq_table(input: []u8, p: i64, end: i64, mode: i64, var t: DzFse, has: boo
     return p;
 }
 
-fn dz_sequences(a: Allocator, input: []u8, start: i64, end: i64, var z: DzZstd, lits: string::String, var out: string::String, frame_base: i64) -> DecompressFailure!void {
+fn dz_sequences(a: Allocator, input: []u8, start: i64, end: i64, var z: DzZstd, lits: string::String, var out: string::String, frame_base: i64, block_cap: i64, limit_cap: i64) -> DecompressFailure!void {
     var p = start;
     if p >= end { return DecompressError::Malformed; }
     let b0 = cast<i64>(input[p]);
@@ -760,6 +775,7 @@ fn dz_sequences(a: Allocator, input: []u8, start: i64, end: i64, var z: DzZstd, 
             of_state = dz_fse_update(input, z.of, var r, of_state);
         }
         if lit_pos + lit_len > lit_total { return DecompressError::Malformed; }
+        try dz_room(out, lit_len, block_cap, limit_cap);
         if lit_len > 0 { try out.append_bytes_alloc(a, lit_bytes[lit_pos..lit_pos + lit_len]); }
         lit_pos = lit_pos + lit_len;
         var offset = 0;
@@ -778,10 +794,14 @@ fn dz_sequences(a: Allocator, input: []u8, start: i64, end: i64, var z: DzZstd, 
             }
         }
         if offset <= 0 or offset > out.len() - frame_base { return DecompressError::Malformed; }
+        try dz_room(out, match_len, block_cap, limit_cap);
         try dz_copy_back(a, var out, offset, match_len);
     }
     if r.pos != 0 { return DecompressError::Malformed; }
-    if lit_pos < lit_total { try out.append_bytes_alloc(a, lit_bytes[lit_pos..lit_total]); }
+    if lit_pos < lit_total {
+        try dz_room(out, lit_total - lit_pos, block_cap, limit_cap);
+        try out.append_bytes_alloc(a, lit_bytes[lit_pos..lit_total]);
+    }
     return;
 }
 
@@ -842,6 +862,7 @@ fn dz_zstd_frame(a: Allocator, input: []u8, start: i64, var out: string::String,
         let btype = (h >> 1) & 3;
         let size = h >> 3;
         if size > 131072 { return DecompressError::Malformed; }
+        if btype != 2 { try dz_room(out, size, out.len() + 131072, dz_limit_cap(base, limit)); }
         if btype == 0 {
             try dz_need(input, q, size);
             try out.append_bytes_alloc(a, input[q..q + size]);
@@ -853,7 +874,8 @@ fn dz_zstd_frame(a: Allocator, input: []u8, start: i64, var out: string::String,
         } else if btype == 2 {
             try dz_need(input, q, size);
             let lend = try dz_literals(a, input, q, q + size, var z, var lits);
-            try dz_sequences(a, input, lend, q + size, var z, lits, var out, frame_base);
+            let block_start = out.len();
+            try dz_sequences(a, input, lend, q + size, var z, lits, var out, frame_base, block_start + 131072, dz_limit_cap(base, limit));
             q = q + size;
         } else { return DecompressError::Malformed; }
         try dz_limit(out, base, limit);
