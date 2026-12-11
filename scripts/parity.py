@@ -202,6 +202,12 @@ def normalized(data, args):
 def platform_expected(data, flags, root):
     if os.name != "nt":
         return data
+    roots = sorted((arg for arg in flags if "/" in arg and (root / arg).exists()), key=len, reverse=True)
+    def native_path(path):
+        for spelling in roots:
+            if path == spelling or path.startswith(spelling + "/"):
+                return spelling + path[len(spelling):].replace("/", "\\")
+        return path.replace("/", "\\")
     if json_mode(flags):
         events = json.loads(data)
         file_extra = 0
@@ -210,18 +216,20 @@ def platform_expected(data, flags, root):
             details = event["data"]
             if "path" in details and "text" in details["path"]:
                 path = details["path"]["text"]
-                details["path"]["text"] = path.replace("/", "\\")
+                converted = native_path(path)
+                details["path"]["text"] = converted
+                extra = converted.count("\\") - path.count("\\")
                 if event["type"] == "begin": file_extra = 0
                 if event["type"] in {"begin", "match", "context"}:
-                    file_extra += path.count("/")
-                    total_extra += path.count("/")
+                    file_extra += extra
+                    total_extra += extra
                 if event["type"] == "end": details["stats"]["bytes_printed"] += file_extra
             if event["type"] == "summary": details["stats"]["bytes_printed"] += total_extra
         return json.dumps(events, sort_keys=True, separators=(",", ":")).encode()
     data = data.replace(b"\x1b[35m", b"\x1b[36m")
     paths = [p.relative_to(root).as_posix().encode() for p in root.rglob("*") if p.is_file() or p.is_symlink()]
     for path in sorted(paths, key=len, reverse=True):
-        data = data.replace(path, path.replace(b"/", b"\\"))
+        data = data.replace(path, native_path(path.decode()).encode())
     return data
 
 
