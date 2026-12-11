@@ -91,7 +91,7 @@ SQL, Java, Ruby, Nix, and Blood.
   128 KiB read buffers. Scanning uses byte offsets; lines are not allocated
   as Strings. Oversized lines grow the buffer within an explicit bound.
 - Per-worker deques share a short scheduler mutex. Idle workers steal up to
-  32 tasks at a time. Directory traversal and file searching overlap;
+  32 tasks at a time with constant-time swap-and-pop removal. Directory traversal and file searching overlap;
   batches contain up to 64 basenames in one slab rather than allocating a
   full path for each file. An outstanding-task counter and condition
   variable cover both queued and running work.
@@ -148,8 +148,8 @@ Measured locally with the official v0.34.0 compiler and `--opt`, then stripped:
 
 | Target | Bytes | Dynamic linkage |
 | --- | ---: | --- |
-| macOS arm64 | 356,200 | `/usr/lib/libSystem.B.dylib` only |
-| Windows amd64 cross-build | 373,760 | allowlisted system DLLs only |
+| macOS arm64 | 339,688 | `/usr/lib/libSystem.B.dylib` only |
+| Windows amd64 cross-build | 373,248 | allowlisted system DLLs only |
 
 ```sh
 wc -c .artifacts/kgrep

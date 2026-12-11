@@ -76,7 +76,8 @@ fn take_task(shared: Shared, id: i64) -> Failure!?Task {
                         let count = minimum(32, (queue.tasks.len() + 1) / 2);
                         try stolen.reserve_alloc(a, count);
                         for 0..count |_| {
-                            let task = try queue.tasks.remove(0); errdefer task.deinit(a);
+                            try queue.tasks.swap(0, queue.tasks.len() - 1);
+                            let task = queue.tasks.pop_or_panic(); errdefer task.deinit(a);
                             try stolen.push_alloc(a, move task);
                         }
                     }
