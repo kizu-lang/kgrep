@@ -75,20 +75,32 @@ fn json_line(a: Allocator, var out: string::String, path: []u8, raw: []u8, line:
     }
     try out.append_bytes_alloc(a, "]}}\n"); return;
 }
-fn path_output(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
+fn colored_path(a: Allocator, var out: string::String, path: []u8, color: bool) -> Failure!void {
+    if color { try out.append_bytes_alloc(a, "\x1b[0m\x1b[35m"); }
     try out.append_bytes_alloc(a, path);
+    if color { try out.append_bytes_alloc(a, "\x1b[0m"); }
+    return;
+}
+fn colored_number(a: Allocator, var out: string::String, n: i64, color: bool, line: bool) -> Failure!void {
+    if color { try out.append_bytes_alloc(a, "\x1b[0m"); if line { try out.append_bytes_alloc(a, "\x1b[32m"); } }
+    try append_number(a, var out, n);
+    if color { try out.append_bytes_alloc(a, "\x1b[0m"); }
+    return;
+}
+fn path_output(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
+    try colored_path(a, var out, path, options.color == 1);
     if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, '\n'); }
     return;
 }
 fn format_prefix(a: Allocator, var out: string::String, options: Options, filename: bool, path: []u8, line: i64, column: i64, offset: i64, selected: bool) -> Failure!void {
     var delimiter: u8 = ':'; if !selected { delimiter = '-'; }
     if filename and !options.heading {
-        try out.append_bytes_alloc(a, path);
+        try colored_path(a, var out, path, options.color == 1);
         if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, delimiter); }
     }
-    if options.line_number { try append_number(a, var out, line); try out.append_byte_alloc(a, delimiter); }
-    if options.column { try append_number(a, var out, column); try out.append_byte_alloc(a, delimiter); }
-    if options.byte_offset { try append_number(a, var out, offset); try out.append_byte_alloc(a, delimiter); }
+    if options.line_number { try colored_number(a, var out, line, options.color == 1, true); try out.append_byte_alloc(a, delimiter); }
+    if options.column { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
+    if options.byte_offset { try colored_number(a, var out, offset, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
     return;
 }
 fn format_line(a: Allocator, options: Options, filename: bool, var worker: Scan, path: []u8, raw: []u8, line: i64, offset: i64, selected: bool) -> Failure!void {
@@ -99,7 +111,10 @@ fn format_line(a: Allocator, options: Options, filename: bool, var worker: Scan,
         for 0..worker.spans.len() |i| {
             let span = worker.spans.get_or_panic(i);
             try format_prefix(a, var worker.output, options, filename, path, line, span.start + 1, offset + span.start, true);
-            try worker.output.append_bytes_alloc(a, raw[span.start..span.end]); try worker.output.append_byte_alloc(a, '\n');
+            if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+            try worker.output.append_bytes_alloc(a, raw[span.start..span.end]);
+            if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+            try worker.output.append_byte_alloc(a, '\n');
         }
     } else if options.vimgrep and selected {
         for 0..worker.spans.len() |i| {

@@ -89,6 +89,21 @@ case("stream-list", "-l", "needle", "huge")
 case("stream-quiet", "-q", "needle", "huge")
 case("multiple-roots", "-n", "foo", "no-final", "crlf")
 
+for name, flags in [
+    ("color", []), ("color-prefixes", ["-n", "-H", "--column", "-b"]),
+    ("color-heading", ["--heading", "-n", "-H"]), ("color-only", ["-o", "-n", "-H"]),
+    ("color-list", ["-l"]), ("color-count", ["-c", "-H"]),
+]: case(name, "--color", "always", *flags, "foo", "tree")
+case("json-invalid-utf8", "--json", "foo", "invalid-utf8")
+case("json-no-final", "--json", "foo", "no-final")
+case("word-alternatives", "-wo", "foo|foobar", "tree")
+case("word-fold-alternatives", "-iwo", "foo|foobar", "tree")
+case("regex-count", "-c", "(?:foo|bar)+", "tree")
+case("regex-quiet", "-q", "(?:foo|bar)+", "tree")
+case("unknown-type", "-t", "unknown-type-name", "foo", "tree")
+case("pattern-stdin", "-f", "-", "tree", stdin="foo\nstruct\n")
+case("empty-pattern-file", "-f", "empty", "tree")
+
 
 def fixture(root):
     def write(name, data):
@@ -104,6 +119,7 @@ def fixture(root):
     write("tree/empty", "")
     write("tree/none", "a.b\nabc\n987!\n")
     write("patterns.txt", "foo\nbar\nstruct\nenum\nfn \n")
+    write("invalid-utf8", b"\xff foo\n")
     write("empty", "")
     write("no-final", "first\nfoo")
     write("crlf", b"foo\r\nbar\r\nfoo foo\r\n")
@@ -111,10 +127,10 @@ def fixture(root):
     write("binary-tree/nul", b"\0foo\n")
     write("binary-tree/plain", b"foo\n")
     (root / "ignored/.git").mkdir(parents=True)
-    write("ignored/.gitignore", "*.log\n!keep.log\ndeep/**/skip.txt\nonlydir/\n/anchored\nspace\\ \n")
+    write("ignored/.gitignore", "*.log\n!keep.log\ndeep/**/skip.txt\nonlydir/\n/anchored\nspace\\ name\n")
     write("ignored/.ignore", "*.tmp\n!allowed.tmp\nkeep.log\n")
     write("ignored/.rgignore", "!keep.log\n")
-    for name in ["drop.log", "keep.log", "drop.tmp", "allowed.tmp", "plain", "anchored", "space ", "onlydir/x", "deep/skip.txt", "deep/more/skip.txt", "deep/more/keep", "deep/anchored"]:
+    for name in ["drop.log", "keep.log", "drop.tmp", "allowed.tmp", "plain", "anchored", "space name", "onlydir/x", "deep/skip.txt", "deep/more/skip.txt", "deep/more/keep", "deep/anchored"]:
         write("ignored/" + name, "foo\n")
     write("compressed.gz", gzip.compress(b"foo\nbar\nfoo foo\n", mtime=0))
     write("huge", "x" * 131070 + "needle" + "x" * 131070 + "\n")

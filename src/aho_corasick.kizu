@@ -209,6 +209,10 @@ fn matcher_find(a: Allocator, matcher: Matcher, var vm: Vm, bytes: []u8, from: i
         if candidate > mem::len(bytes) { return null; }
         let span = Span { start: candidate, end: candidate + length };
         if allowed_span(matcher, bytes, span) { return span; }
+        for 0..matcher.literals.len() |i| { if matcher.literals.at(i) |literal| {
+            let alternative = Span { start: candidate, end: candidate + literal.text.len() };
+            if literal_equal(bytes, candidate, literal.text.as_bytes(), matcher.fold) and allowed_span(matcher, bytes, alternative) { return alternative; }
+        } }
         at = candidate + 1;
     }
     return null;

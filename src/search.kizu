@@ -118,7 +118,7 @@ fn finish_file(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var sta
     if shared.options.mode == Mode::FilesWith and state.selected > 0 { try path_output(a, var scan.output, path, shared.options); }
     if shared.options.mode == Mode::FilesWithout and state.selected == 0 and !state.binary { try path_output(a, var scan.output, path, shared.options); record_match(shared); }
     if (shared.options.mode == Mode::Count or shared.options.mode == Mode::CountMatches) and state.selected > 0 {
-        if shared.show_filename { try scan.output.append_bytes_alloc(a, path); if shared.options.null_output { try scan.output.append_byte_alloc(a, 0); } else { try scan.output.append_byte_alloc(a, ':'); } }
+        if shared.show_filename { try colored_path(a, var scan.output, path, shared.options.color == 1); if shared.options.null_output { try scan.output.append_byte_alloc(a, 0); } else { try scan.output.append_byte_alloc(a, ':'); } }
         var count = state.selected; if shared.options.mode == Mode::CountMatches { count = state.matches; }
         try append_number(a, var scan.output, count); try scan.output.append_byte_alloc(a, '\n');
     }
@@ -201,6 +201,7 @@ fn display_path(options: Options, path: []u8) -> []u8 {
     return path;
 }
 fn search_file(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, explicit: bool) -> Failure!void {
+    defer output_release(shared, var worker.scan);
     if shared.options.mode == Mode::Files {
         worker.scan.first_batch = true; try path_output(a, var worker.scan.output, display_path(shared.options, path), shared.options);
         record_match(shared); try output_flush(handle, a, shared, var worker.scan, true); return;

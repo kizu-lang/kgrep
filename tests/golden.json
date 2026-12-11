@@ -225,7 +225,7 @@
   },
   "ignore-none": {
     "code": 0,
-    "stdout": "aWdub3JlZC9hbGxvd2VkLnRtcAppZ25vcmVkL2FuY2hvcmVkCmlnbm9yZWQvZGVlcC9hbmNob3JlZAppZ25vcmVkL2RlZXAvbW9yZS9rZWVwCmlnbm9yZWQvZGVlcC9tb3JlL3NraXAudHh0Cmlnbm9yZWQvZGVlcC9za2lwLnR4dAppZ25vcmVkL2Ryb3AubG9nCmlnbm9yZWQvZHJvcC50bXAKaWdub3JlZC9rZWVwLmxvZwppZ25vcmVkL29ubHlkaXIveAppZ25vcmVkL3BsYWluCmlnbm9yZWQvc3BhY2UgCg=="
+    "stdout": "aWdub3JlZC9hbGxvd2VkLnRtcAppZ25vcmVkL2FuY2hvcmVkCmlnbm9yZWQvZGVlcC9hbmNob3JlZAppZ25vcmVkL2RlZXAvbW9yZS9rZWVwCmlnbm9yZWQvZGVlcC9tb3JlL3NraXAudHh0Cmlnbm9yZWQvZGVlcC9za2lwLnR4dAppZ25vcmVkL2Ryb3AubG9nCmlnbm9yZWQvZHJvcC50bXAKaWdub3JlZC9rZWVwLmxvZwppZ25vcmVkL29ubHlkaXIveAppZ25vcmVkL3BsYWluCmlnbm9yZWQvc3BhY2UgbmFtZQo="
   },
   "ignore-dot": {
     "code": 0,
@@ -233,7 +233,7 @@
   },
   "ignore-vcs": {
     "code": 0,
-    "stdout": "aWdub3JlZC9hbGxvd2VkLnRtcAppZ25vcmVkL2FuY2hvcmVkCmlnbm9yZWQvZGVlcC9hbmNob3JlZAppZ25vcmVkL2RlZXAvbW9yZS9rZWVwCmlnbm9yZWQvZGVlcC9tb3JlL3NraXAudHh0Cmlnbm9yZWQvZGVlcC9za2lwLnR4dAppZ25vcmVkL2Ryb3AubG9nCmlnbm9yZWQva2VlcC5sb2cKaWdub3JlZC9vbmx5ZGlyL3gKaWdub3JlZC9wbGFpbgppZ25vcmVkL3NwYWNlIAo="
+    "stdout": "aWdub3JlZC9hbGxvd2VkLnRtcAppZ25vcmVkL2FuY2hvcmVkCmlnbm9yZWQvZGVlcC9hbmNob3JlZAppZ25vcmVkL2RlZXAvbW9yZS9rZWVwCmlnbm9yZWQvZGVlcC9tb3JlL3NraXAudHh0Cmlnbm9yZWQvZGVlcC9za2lwLnR4dAppZ25vcmVkL2Ryb3AubG9nCmlnbm9yZWQva2VlcC5sb2cKaWdub3JlZC9vbmx5ZGlyL3gKaWdub3JlZC9wbGFpbgppZ25vcmVkL3NwYWNlIG5hbWUK"
   },
   "glob": {
     "code": 0,
@@ -346,5 +346,65 @@
   "multiple-roots": {
     "code": 0,
     "stdout": "bm8tZmluYWw6Mjpmb28KY3JsZjoxOmZvbw0KY3JsZjozOmZvbyBmb28NCg=="
+  },
+  "color": {
+    "code": 0,
+    "stdout": "G1swbRtbMzVtdHJlZS9hL2IbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYS9iG1swbTpGb28gG1swbRtbMW0bWzMxbWZvbxtbMG1kIBtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYS9iG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2ErG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbSArChtbMG0bWzM1bXRyZWUvYS5ycxtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzVtdHJlZS9hLnJzG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbWJhciAbWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2IudHh0G1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2IudHh0G1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2MuUlMbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtCg=="
+  },
+  "color-prefixes": {
+    "code": 0,
+    "stdout": "G1swbRtbMzVtdHJlZS9hL2IbWzBtOhtbMG0bWzMybTEbWzBtOhtbMG0xG1swbTobWzBtMBtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzVtdHJlZS9hL2IbWzBtOhtbMG0bWzMybTMbWzBtOhtbMG01G1swbTobWzBtOBtbMG06Rm9vIBtbMG0bWzFtG1szMW1mb28bWzBtZCAbWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2EvYhtbMG06G1swbRtbMzJtOBtbMG06G1swbTEbWzBtOhtbMG01OBtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzVtdHJlZS9hKxtbMG06G1swbRtbMzJtMRtbMG06G1swbTEbWzBtOhtbMG0wG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbSArChtbMG0bWzM1bXRyZWUvYS5ycxtbMG06G1swbRtbMzJtMRtbMG06G1swbTEbWzBtOhtbMG0wG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2EucnMbWzBtOhtbMG0bWzMybTIbWzBtOhtbMG0xG1swbTobWzBtNBtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG1iYXIgG1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzVtdHJlZS9iLnR4dBtbMG06G1swbRtbMzJtMhtbMG06G1swbTEbWzBtOhtbMG01G1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2IudHh0G1swbTobWzBtG1szMm03G1swbTobWzBtMRtbMG06G1swbTIzG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2MuUlMbWzBtOhtbMG0bWzMybTMbWzBtOhtbMG0xG1swbTobWzBtOBtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0K"
+  },
+  "color-heading": {
+    "code": 0,
+    "stdout": "G1swbRtbMzVtdHJlZS9hL2IbWzBtChtbMG0bWzMybTEbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzMybTMbWzBtOkZvbyAbWzBtG1sxbRtbMzFtZm9vG1swbWQgG1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzJtOBtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KChtbMG0bWzM1bXRyZWUvYSsbWzBtChtbMG0bWzMybTEbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtICsKChtbMG0bWzM1bXRyZWUvYS5ycxtbMG0KG1swbRtbMzJtMRtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzJtMhtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG1iYXIgG1swbRtbMW0bWzMxbWZvbxtbMG0KChtbMG0bWzM1bXRyZWUvYi50eHQbWzBtChtbMG0bWzMybTIbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzMybTcbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtCgobWzBtG1szNW10cmVlL2MuUlMbWzBtChtbMG0bWzMybTMbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtCg=="
+  },
+  "color-only": {
+    "code": 0,
+    "stdout": "G1swbRtbMzVtdHJlZS9hL2IbWzBtOhtbMG0bWzMybTEbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYS9iG1swbTobWzBtG1szMm0zG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2EvYhtbMG06G1swbRtbMzJtMxtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzVtdHJlZS9hL2IbWzBtOhtbMG0bWzMybTgbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYSsbWzBtOhtbMG0bWzMybTEbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYS5ycxtbMG06G1swbRtbMzJtMRtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0KG1swbRtbMzVtdHJlZS9hLnJzG1swbTobWzBtG1szMm0yG1swbTobWzBtG1sxbRtbMzFtZm9vG1swbQobWzBtG1szNW10cmVlL2EucnMbWzBtOhtbMG0bWzMybTIbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYi50eHQbWzBtOhtbMG0bWzMybTIbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYi50eHQbWzBtOhtbMG0bWzMybTcbWzBtOhtbMG0bWzFtG1szMW1mb28bWzBtChtbMG0bWzM1bXRyZWUvYy5SUxtbMG06G1swbRtbMzJtMxtbMG06G1swbRtbMW0bWzMxbWZvbxtbMG0K"
+  },
+  "color-list": {
+    "code": 0,
+    "stdout": "G1swbRtbMzVtdHJlZS9hL2IbWzBtChtbMG0bWzM1bXRyZWUvYSsbWzBtChtbMG0bWzM1bXRyZWUvYS5ycxtbMG0KG1swbRtbMzVtdHJlZS9iLnR4dBtbMG0KG1swbRtbMzVtdHJlZS9jLlJTG1swbQo="
+  },
+  "color-count": {
+    "code": 0,
+    "stdout": "G1swbRtbMzVtdHJlZS9hL2IbWzBtOjMKG1swbRtbMzVtdHJlZS9hKxtbMG06MQobWzBtG1szNW10cmVlL2EucnMbWzBtOjIKG1swbRtbMzVtdHJlZS9iLnR4dBtbMG06MgobWzBtG1szNW10cmVlL2MuUlMbWzBtOjEK"
+  },
+  "json-invalid-utf8": {
+    "code": 0,
+    "stdout": "W3siZGF0YSI6eyJwYXRoIjp7InRleHQiOiJpbnZhbGlkLXV0ZjgifX0sInR5cGUiOiJiZWdpbiJ9LHsiZGF0YSI6eyJhYnNvbHV0ZV9vZmZzZXQiOjAsImxpbmVfbnVtYmVyIjoxLCJsaW5lcyI6eyJieXRlcyI6Ii95Qm1iMjhLIn0sInBhdGgiOnsidGV4dCI6ImludmFsaWQtdXRmOCJ9LCJzdWJtYXRjaGVzIjpbeyJlbmQiOjUsIm1hdGNoIjp7InRleHQiOiJmb28ifSwic3RhcnQiOjJ9XX0sInR5cGUiOiJtYXRjaCJ9LHsiZGF0YSI6eyJiaW5hcnlfb2Zmc2V0IjpudWxsLCJwYXRoIjp7InRleHQiOiJpbnZhbGlkLXV0ZjgifSwic3RhdHMiOnsiYnl0ZXNfcHJpbnRlZCI6MjM3LCJieXRlc19zZWFyY2hlZCI6NiwibWF0Y2hlZF9saW5lcyI6MSwibWF0Y2hlcyI6MSwic2VhcmNoZXMiOjEsInNlYXJjaGVzX3dpdGhfbWF0Y2giOjF9fSwidHlwZSI6ImVuZCJ9LHsiZGF0YSI6eyJzdGF0cyI6eyJieXRlc19wcmludGVkIjoyMzcsImJ5dGVzX3NlYXJjaGVkIjo2LCJtYXRjaGVkX2xpbmVzIjoxLCJtYXRjaGVzIjoxLCJzZWFyY2hlcyI6MSwic2VhcmNoZXNfd2l0aF9tYXRjaCI6MX19LCJ0eXBlIjoic3VtbWFyeSJ9XQ=="
+  },
+  "json-no-final": {
+    "code": 0,
+    "stdout": "W3siZGF0YSI6eyJwYXRoIjp7InRleHQiOiJuby1maW5hbCJ9fSwidHlwZSI6ImJlZ2luIn0seyJkYXRhIjp7ImFic29sdXRlX29mZnNldCI6NiwibGluZV9udW1iZXIiOjIsImxpbmVzIjp7InRleHQiOiJmb28ifSwicGF0aCI6eyJ0ZXh0Ijoibm8tZmluYWwifSwic3VibWF0Y2hlcyI6W3siZW5kIjozLCJtYXRjaCI6eyJ0ZXh0IjoiZm9vIn0sInN0YXJ0IjowfV19LCJ0eXBlIjoibWF0Y2gifSx7ImRhdGEiOnsiYmluYXJ5X29mZnNldCI6bnVsbCwicGF0aCI6eyJ0ZXh0Ijoibm8tZmluYWwifSwic3RhdHMiOnsiYnl0ZXNfcHJpbnRlZCI6MjIzLCJieXRlc19zZWFyY2hlZCI6OSwibWF0Y2hlZF9saW5lcyI6MSwibWF0Y2hlcyI6MSwic2VhcmNoZXMiOjEsInNlYXJjaGVzX3dpdGhfbWF0Y2giOjF9fSwidHlwZSI6ImVuZCJ9LHsiZGF0YSI6eyJzdGF0cyI6eyJieXRlc19wcmludGVkIjoyMjMsImJ5dGVzX3NlYXJjaGVkIjo5LCJtYXRjaGVkX2xpbmVzIjoxLCJtYXRjaGVzIjoxLCJzZWFyY2hlcyI6MSwic2VhcmNoZXNfd2l0aF9tYXRjaCI6MX19LCJ0eXBlIjoic3VtbWFyeSJ9XQ=="
+  },
+  "word-alternatives": {
+    "code": 0,
+    "stdout": "dHJlZS9hL2I6Zm9vCnRyZWUvYS9iOmZvbwp0cmVlL2EvYjpmb28KdHJlZS9hKzpmb28KdHJlZS9hLnJzOmZvbwp0cmVlL2EucnM6Zm9vYmFyCnRyZWUvYS5yczpmb28KdHJlZS9iLnR4dDpmb28KdHJlZS9iLnR4dDpmb28KdHJlZS9jLlJTOmZvbwo="
+  },
+  "word-fold-alternatives": {
+    "code": 0,
+    "stdout": "dHJlZS9hL2I6Zm9vCnRyZWUvYS9iOkZvbwp0cmVlL2EvYjpmb28KdHJlZS9hL2I6Zm9vCnRyZWUvYSs6Zm9vCnRyZWUvYS5yczpmb28KdHJlZS9hLnJzOmZvb2Jhcgp0cmVlL2EucnM6Zm9vCnRyZWUvYi50eHQ6Zm9vCnRyZWUvYi50eHQ6Zm9vCnRyZWUvYy5SUzpGT08KdHJlZS9jLlJTOkZvbwp0cmVlL2MuUlM6Zm9vCg=="
+  },
+  "regex-count": {
+    "code": 0,
+    "stdout": "dHJlZS9hL2I6NAp0cmVlL2ErOjEKdHJlZS9hLnJzOjMKdHJlZS9iLnR4dDoyCnRyZWUvYy5SUzoxCg=="
+  },
+  "regex-quiet": {
+    "code": 0,
+    "stdout": ""
+  },
+  "unknown-type": {
+    "code": 2,
+    "stdout": ""
+  },
+  "pattern-stdin": {
+    "code": 0,
+    "stdout": "dHJlZS9hL2I6Zm9vCnRyZWUvYS9iOkZvbyBmb29kIGZvbwp0cmVlL2EvYjpzdHJ1Y3QgWCB7CnRyZWUvYS9iOmZvbwp0cmVlL2ErOmZvbyArCnRyZWUvYS5yczpmb28KdHJlZS9hLnJzOmZvb2JhciBmb28KdHJlZS9iLnR4dDpmb28KdHJlZS9iLnR4dDpmb28KdHJlZS9jLlJTOmZvbwo="
+  },
+  "empty-pattern-file": {
+    "code": 1,
+    "stdout": ""
   }
 }

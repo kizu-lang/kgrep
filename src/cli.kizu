@@ -195,6 +195,8 @@ fn parse_arguments(handle: Io, a: Allocator, var out: Options) -> Failure!void {
         index = index + 1;
     }
     if out.help or out.version { return; }
+    for 0..out.types.len() |i| { if out.types.at(i) |name| { let bytes = name.as_bytes(); let _ = try type_extensions(bytes); } }
+    for 0..out.not_types.len() |i| { if out.not_types.at(i) |name| { let bytes = name.as_bytes(); let _ = try type_extensions(bytes); } }
     var first_path = 0;
     if !out.explicit_patterns and out.mode != Mode::Files {
         if positionals.at(0) |pattern| { try add_patterns(a, var out, pattern.as_bytes(), false); first_path = 1; }
