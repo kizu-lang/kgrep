@@ -1,0 +1,298 @@
+import std::array;
+import std::mem;
+import std::string;
+
+struct Literal { text: string::String, first: i64, second: i64 }
+struct AcNode { edge: i64, failure: i64, terminal: i64, best: i64 }
+struct AcEdge { byte: u8, target: i64, next: i64 }
+struct Aho { nodes: array::Array<AcNode>, edges: array::Array<AcEdge>, max_length: i64 }
+struct Matcher {
+    literals: array::Array<Literal>, regex: Regex, aho: Aho, multi: MultiPair,
+    literal: bool, fold: bool, words: bool, whole: bool, has_newline: bool,
+}
+
+pub fn (move self: Literal) deinit(a: Allocator) -> void { self.text.deinit(a); return; }
+pub fn (move self: Aho) deinit(a: Allocator) -> void { self.nodes.deinit(a); self.edges.deinit(a); return; }
+pub fn (move self: Matcher) deinit(a: Allocator) -> void { self.literals.deinit(a); self.regex.deinit(a); self.aho.deinit(a); return; }
+fn literal_add(a: Allocator, var out: array::Array<Literal>, bytes: []u8) -> Failure!void {
+    let text = try string::from_bytes_alloc(a, bytes);
+    errdefer text.deinit(a);
+    var first = 0;
+    var second = 0;
+    for 0..mem::len(bytes) |i| { if byte_frequency(bytes[i]) < byte_frequency(bytes[first]) { first = i; } }
+    if mem::len(bytes) >= 2 {
+        if first == 0 { second = 1; }
+        for 0..mem::len(bytes) |i| { if i != first and byte_frequency(bytes[i]) < byte_frequency(bytes[second]) { second = i; } }
+    }
+    try out.push_alloc(a, Literal { text: move text, first: first, second: second });
+    return;
+}
+fn literal_pattern(a: Allocator, var out: array::Array<Literal>, bytes: []u8, fixed: bool) -> Failure!bool {
+    if fixed { try literal_add(a, var out, bytes); return true; }
+    var literal = string::new_alloc(a); defer literal.deinit(a);
+    var at = 0;
+    while at < mem::len(bytes) {
+        var b = bytes[at]; at = at + 1;
+        if b == '\\' {
+            if at == mem::len(bytes) { return false; }
+            b = bytes[at]; at = at + 1;
+            if b == 'n' { b = '\n'; } else if b == 'r' { b = '\r'; } else if b == 't' { b = '\t'; }
+            else if b == 'x' {
+                if mem::len(bytes) - at < 2 { return false; }
+                b = (try hex_digit(bytes[at])) * 16 + (try hex_digit(bytes[at + 1])); at = at + 2;
+            } else if word(b) { return false; }
+        } else if b == '|' {
+            try literal_add(a, var out, literal.as_bytes()); literal.clear(); continue;
+        } else if b == '.' or b == '[' or b == '(' or b == ')' or b == '^' or b == '$' or b == '*' or b == '+' or b == '?' or b == '{' { return false; }
+        try literal.append_byte_alloc(a, b);
+    }
+    try literal_add(a, var out, literal.as_bytes());
+    return true;
+}
+fn ac_next(aho: Aho, state: i64, byte: u8) -> i64 {
+    var edge = aho.nodes.get_or_panic(state).edge;
+    while edge >= 0 { let e = aho.edges.get_or_panic(edge); if e.byte == byte { return e.target; } edge = e.next; }
+    return -1;
+}
+fn literal_length(literals: array::Array<Literal>, index: i64) -> i64 {
+    if literals.at(index) |literal| { return literal.text.len(); } return 0;
+}
+fn ac_build(a: Allocator, var aho: Aho, literals: array::Array<Literal>, fold: bool) -> Failure!void {
+    try aho.nodes.push_alloc(a, AcNode { edge: -1, failure: 0, terminal: -1, best: -1 });
+    for 0..literals.len() |id| {
+        if literals.at(id) |literal| {
+            let bytes = literal.text.as_bytes(); aho.max_length = maximum(aho.max_length, mem::len(bytes));
+            var state = 0;
+            for 0..mem::len(bytes) |i| {
+                var b = bytes[i]; if fold { b = lower(b); }
+                var next = ac_next(aho, state, b);
+                if next < 0 {
+                    next = aho.nodes.len();
+                    try aho.nodes.push_alloc(a, AcNode { edge: -1, failure: 0, terminal: -1, best: -1 });
+                    var node = aho.nodes.get_or_panic(state);
+                    try aho.edges.push_alloc(a, AcEdge { byte: b, target: next, next: node.edge });
+                    node.edge = aho.edges.len() - 1; try aho.nodes.set(state, node);
+                }
+                state = next;
+            }
+            var node = aho.nodes.get_or_panic(state);
+            if node.terminal < 0 { node.terminal = id; node.best = id; try aho.nodes.set(state, node); }
+        }
+    }
+    var queue = array::new_alloc<i64>(a); defer queue.deinit(a);
+    var edge = aho.nodes.get_or_panic(0).edge;
+    while edge >= 0 { let e = aho.edges.get_or_panic(edge); try queue.push_alloc(a, e.target); edge = e.next; }
+    var at = 0;
+    while at < queue.len() {
+        let state = queue.get_or_panic(at); at = at + 1;
+        var node = aho.nodes.get_or_panic(state);
+        let fallback = aho.nodes.get_or_panic(node.failure).best;
+        if fallback >= 0 and (node.best < 0 or literal_length(literals, fallback) > literal_length(literals, node.best)) { node.best = fallback; try aho.nodes.set(state, node); }
+        edge = node.edge;
+        while edge >= 0 {
+            let e = aho.edges.get_or_panic(edge);
+            var failure = node.failure;
+            var next = ac_next(aho, failure, e.byte);
+            while failure != 0 and next < 0 { failure = aho.nodes.get_or_panic(failure).failure; next = ac_next(aho, failure, e.byte); }
+            var child = aho.nodes.get_or_panic(e.target); child.failure = maximum(0, next); try aho.nodes.set(e.target, child);
+            try queue.push_alloc(a, e.target); edge = e.next;
+        }
+    }
+    return;
+}
+fn build_multi_pair_literals(literals: array::Array<Literal>, fold: bool) -> MultiPair {
+    let count = literals.len();
+    if count < 2 or count > 4 { return multi_pair_empty(); }
+    var min_len: i64 = 9223372036854775807;
+    for 0..count |i| {
+        if literals.at(i) |lit| {
+            let n = lit.text.len();
+            if n < min_len { min_len = n; }
+        }
+    }
+    if min_len <= 0 { return multi_pair_empty(); }
+    var mp = MultiPair { count: count, d0: 0, d1: 0, d2: -1, min_len: min_len, f: [4]u8{}, g: [4]u8{}, h: [4]u8{}, fold: fold };
+    if min_len >= 2 {
+        let window = minimum(min_len, 8);
+        var best_score: i64 = 9223372036854775807;
+        var best_d0: i64 = 0;
+        var best_d1: i64 = 1;
+        for 0..window |i| {
+            for i + 1..window |j| {
+                var score: i64 = 0;
+                for 0..count |k| {
+                    if literals.at(k) |lit| {
+                        let b = lit.text.as_bytes();
+                        score = score + byte_frequency(b[i]) * byte_frequency(b[j]);
+                    }
+                }
+                if score < best_score { best_score = score; best_d0 = i; best_d1 = j; }
+            }
+        }
+        mp.d0 = best_d0;
+        mp.d1 = best_d1;
+        if min_len >= 3 {
+            best_score = 9223372036854775807;
+            for 0..window |i| {
+                if i != best_d0 and i != best_d1 {
+                    var score: i64 = 0;
+                    for 0..count |k| {
+                        if literals.at(k) |lit| { let b = lit.text.as_bytes(); score = score + byte_frequency(b[i]); }
+                    }
+                    if score < best_score { best_score = score; mp.d2 = i; }
+                }
+            }
+        }
+    }
+    for 0..count |k| {
+        if literals.at(k) |lit| {
+            let b = lit.text.as_bytes();
+            mp.f[k] = b[mp.d0];
+            mp.g[k] = b[mp.d1];
+            if mp.d2 >= 0 { mp.h[k] = b[mp.d2]; }
+        }
+    }
+    for count..4 |k| {
+        mp.f[k] = mp.f[0];
+        mp.g[k] = mp.g[0];
+        mp.h[k] = mp.h[0];
+    }
+    return mp;
+}
+fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
+    var out = Matcher {
+        literals: array::new_alloc<Literal>(a), regex: regex_new(a),
+        aho: Aho { nodes: array::new_alloc<AcNode>(a), edges: array::new_alloc<AcEdge>(a), max_length: 0 },
+        multi: multi_pair_empty(),
+        literal: true, fold: options.case_mode != 0, words: options.word, whole: options.whole, has_newline: false,
+    };
+    errdefer out.deinit(a);
+    if options.case_mode == 2 {
+        for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
+            let bytes = pattern.as_bytes(); for 0..mem::len(bytes) |j| { if bytes[j] >= 'A' and bytes[j] <= 'Z' { out.fold = false; } }
+        } }
+    }
+    for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
+        if !(try literal_pattern(a, var out.literals, pattern.as_bytes(), options.fixed)) { out.literal = false; break; }
+    } }
+    if !out.literal {
+        out.literals.clear(a);
+        for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| { try regex_add(a, var out.regex, pattern.as_bytes(), out.fold, options.whole, options.word); } }
+        try extract_first(a, var out.regex);
+    } else {
+        for 0..out.literals.len() |i| {
+            if out.literals.at(i) |lit| {
+                let bytes = lit.text.as_bytes();
+                if scan1(bytes, 0, '\n') < mem::len(bytes) { out.has_newline = true; }
+            }
+        }
+        if out.literals.len() > 4 { try ac_build(a, var out.aho, out.literals, out.fold); }
+        else if out.literals.len() >= 2 { out.multi = build_multi_pair_literals(out.literals, out.fold); }
+    }
+    return move out;
+}
+fn allowed_span(matcher: Matcher, bytes: []u8, span: Span) -> bool {
+    if matcher.whole and (span.start != 0 or span.end != mem::len(bytes)) { return false; }
+    if matcher.words {
+        if span.start > 0 and word(bytes[span.start - 1]) { return false; }
+        if span.end < mem::len(bytes) and word(bytes[span.end]) { return false; }
+    }
+    return true;
+}
+fn ac_find(matcher: Matcher, bytes: []u8, from: i64) -> ?Span {
+    var state = 0;
+    var best_id = 9223372036854775807;
+    var found: ?Span = null;
+    let empty = matcher.aho.nodes.get_or_panic(0).terminal;
+    if empty >= 0 { let span = Span { start: from, end: from }; if allowed_span(matcher, bytes, span) { found = span; best_id = empty; } }
+    var at = from;
+    while at < mem::len(bytes) {
+        var b = bytes[at]; if matcher.fold { b = lower(b); }
+        var next = ac_next(matcher.aho, state, b);
+        while state != 0 and next < 0 { state = matcher.aho.nodes.get_or_panic(state).failure; next = ac_next(matcher.aho, state, b); }
+        state = maximum(0, next);
+        var output_state = state;
+        while true {
+            let node = matcher.aho.nodes.get_or_panic(output_state);
+            let id = node.terminal;
+            if id >= 0 {
+                let span = Span { start: at + 1 - literal_length(matcher.literals, id), end: at + 1 };
+                if allowed_span(matcher, bytes, span) {
+                    var better = true;
+                    if found |previous| { better = span.start < previous.start or (span.start == previous.start and id < best_id); }
+                    if better { found = span; best_id = id; }
+                }
+            }
+            if output_state == 0 { break; }
+            output_state = node.failure;
+        }
+        if found |span| { if at + 1 >= span.start + matcher.aho.max_length { return found; } }
+        at = at + 1;
+    }
+    return found;
+}
+fn verify_multi_at(matcher: Matcher, bytes: []u8, candidate: i64) -> ?Span {
+    for 0..matcher.literals.len() |i| {
+        if matcher.literals.at(i) |literal| {
+            let needle = literal.text.as_bytes();
+            if literal_equal(bytes, candidate, needle, matcher.fold) {
+                let span = Span { start: candidate, end: candidate + mem::len(needle) };
+                if allowed_span(matcher, bytes, span) { return span; }
+            }
+        }
+    }
+    return null;
+}
+fn small_literal_find(matcher: Matcher, bytes: []u8, from: i64) -> ?Span {
+    let mp = matcher.multi;
+    let length = mem::len(bytes);
+    if from < 0 or from >= length or mp.count < 2 or mp.min_len <= 0 { return null; }
+    var at = from;
+    while at < length {
+        at = multi_pair_next(mp, bytes, at);
+        if at >= length { return null; }
+        if verify_multi_at(matcher, bytes, at) |span| { return span; }
+        at = at + 1;
+    }
+    return null;
+}
+fn matcher_find(a: Allocator, matcher: Matcher, var vm: Vm, bytes: []u8, from: i64) -> Failure!?Span {
+    if from > mem::len(bytes) { return null; }
+    if !matcher.literal { return regex_find(a, matcher.regex, var vm, bytes, from); }
+    if matcher.literals.len() > 4 { return ac_find(matcher, bytes, from); }
+    if matcher.literals.len() == 0 { return null; }
+    if matcher.multi.count >= 2 { return small_literal_find(matcher, bytes, from); }
+    var at = from;
+    while at <= mem::len(bytes) {
+        var candidate = mem::len(bytes) + 1;
+        var length = 0;
+        for 0..matcher.literals.len() |i| { if matcher.literals.at(i) |literal| {
+            let needle = literal.text.as_bytes();
+            var hit = at;
+            if mem::len(needle) > 0 {
+                if mem::len(needle) >= 2 {
+                    if matcher.fold { hit = packed_pair_fold(bytes, at, needle, literal.first, literal.second); }
+                    else { hit = packed_pair(bytes, at, needle, literal.first, literal.second); }
+                } else {
+                    while hit < mem::len(bytes) {
+                        if matcher.fold { hit = scan2(bytes, hit, lower(needle[0]), upper(needle[0])); }
+                        else { hit = scan1(bytes, hit, needle[0]); }
+                        if literal_equal(bytes, hit, needle, matcher.fold) { break; }
+                        hit = hit + 1;
+                    }
+                }
+                if !literal_equal(bytes, hit, needle, matcher.fold) { hit = mem::len(bytes) + 1; }
+            }
+            if hit < candidate { candidate = hit; length = mem::len(needle); }
+        } }
+        if candidate > mem::len(bytes) { return null; }
+        let span = Span { start: candidate, end: candidate + length };
+        if allowed_span(matcher, bytes, span) { return span; }
+        for 0..matcher.literals.len() |i| { if matcher.literals.at(i) |literal| {
+            let alternative = Span { start: candidate, end: candidate + literal.text.len() };
+            if literal_equal(bytes, candidate, literal.text.as_bytes(), matcher.fold) and allowed_span(matcher, bytes, alternative) { return alternative; }
+        } }
+        at = candidate + 1;
+    }
+    return null;
+}

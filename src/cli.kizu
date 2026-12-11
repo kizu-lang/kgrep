@@ -1,0 +1,227 @@
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+
+enum Mode { Lines, FilesWith, FilesWithout, Count, CountMatches, Files, Quiet }
+
+struct Options {
+    patterns: array::Array<string::String>,
+    paths: array::Array<string::String>,
+    globs: array::Array<string::String>,
+    iglobs: array::Array<string::String>,
+    types: array::Array<string::String>,
+    not_types: array::Array<string::String>,
+    mode: Mode, quiet: bool,
+    fixed: bool, case_mode: i64, word: bool, whole: bool, invert: bool,
+    line_number: bool, column: bool, byte_offset: bool, filename: i64,
+    only: bool, before: i64, after: i64, max_count: i64,
+    heading: bool, color: i64, json: bool, vimgrep: bool, null_output: bool,
+    hidden: bool, no_ignore: bool, no_vcs: bool, no_dot: bool, no_global: bool, no_parent: bool,
+    follow: bool, depth: i64, one_fs: bool, text: bool, zip: bool,
+    jobs: i64, sort: i64, line_buffered: bool, unrestricted: i64,
+    help: bool, version: bool, explicit_patterns: bool, implicit_path: bool,
+}
+
+fn options_new(a: Allocator) -> Options {
+    return Options {
+        patterns: array::new_alloc<string::String>(a), paths: array::new_alloc<string::String>(a),
+        globs: array::new_alloc<string::String>(a), iglobs: array::new_alloc<string::String>(a),
+        types: array::new_alloc<string::String>(a), not_types: array::new_alloc<string::String>(a),
+        mode: Mode::Lines, quiet: false, fixed: false, case_mode: 0, word: false, whole: false, invert: false,
+        line_number: false, column: false, byte_offset: false, filename: 0,
+        only: false, before: 0, after: 0, max_count: 9223372036854775807,
+        heading: false, color: 0, json: false, vimgrep: false, null_output: false,
+        hidden: false, no_ignore: false, no_vcs: false, no_dot: false, no_global: false, no_parent: false,
+        follow: false, depth: 9223372036854775807, one_fs: false, text: false, zip: false,
+        jobs: 0, sort: 0, line_buffered: false, unrestricted: 0,
+        help: false, version: false, explicit_patterns: false, implicit_path: false,
+    };
+}
+
+pub fn (move self: Options) deinit(a: Allocator) -> void {
+    self.patterns.deinit(a); self.paths.deinit(a); self.globs.deinit(a); self.iglobs.deinit(a);
+    self.types.deinit(a); self.not_types.deinit(a);
+    return;
+}
+
+fn needs_value(name: []u8) -> bool {
+    return equal(name, "regexp") or equal(name, "file") or equal(name, "after-context") or equal(name, "before-context") or
+        equal(name, "context") or equal(name, "max-count") or equal(name, "color") or equal(name, "glob") or equal(name, "iglob") or
+        equal(name, "type") or equal(name, "type-not") or equal(name, "max-depth") or equal(name, "threads") or equal(name, "sort") or equal(name, "sortr");
+}
+
+fn short_name(b: u8) -> AppError![]u8 {
+    match b {
+        'e' => return "regexp", 'f' => return "file", 'F' => return "fixed-strings", 'i' => return "ignore-case",
+        's' => return "case-sensitive", 'S' => return "smart-case", 'w' => return "word-regexp", 'x' => return "line-regexp", 'v' => return "invert-match",
+        'n' => return "line-number", 'N' => return "no-line-number", 'b' => return "byte-offset", 'H' => return "with-filename", 'I' => return "no-filename",
+        'l' => return "files-with-matches", 'c' => return "count", 'q' => return "quiet", 'o' => return "only-matching",
+        'A' => return "after-context", 'B' => return "before-context", 'C' => return "context", 'm' => return "max-count", '0' => return "null",
+        'g' => return "glob", 't' => return "type", 'T' => return "type-not", '.' => return "hidden", 'u' => return "unrestricted",
+        'L' => return "follow", 'a' => return "text", 'z' => return "search-zip", 'j' => return "threads", 'V' => return "version", 'h' => return "help",
+        _ => return AppError::InvalidOption,
+    }
+}
+
+fn add_patterns(a: Allocator, var out: Options, bytes: []u8, file: bool) -> mem::Error!void {
+    var at = 0;
+    let size = mem::len(bytes);
+    while at < size {
+        var end = scan1(bytes, at, '\n');
+        let next = end + 1;
+        if file and end > at and bytes[end - 1] == '\r' { end = end - 1; }
+        try add_text(a, var out.patterns, bytes[at..end]);
+        at = next;
+    }
+    if !file and (size == 0 or bytes[size - 1] == '\n') { try add_text(a, var out.patterns, ""); }
+    return;
+}
+
+fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: []u8) -> Failure!void {
+    if equal(name, "regexp") { out.explicit_patterns = true; try add_patterns(a, var out, value, false); }
+    else if equal(name, "file") {
+        out.explicit_patterns = true;
+        if equal(value, "-") {
+            let text = try io::read_stdin_alloc(handle, a, mem::Limit::Bytes(16777216));
+            defer text.deinit(a);
+            try add_patterns(a, var out, text.as_bytes(), true);
+        } else {
+            let text = try fs::read_file_alloc(handle, a, value, mem::Limit::Bytes(16777216));
+            defer text.deinit(a);
+            try add_patterns(a, var out, text.as_bytes(), true);
+        }
+    }
+    else if equal(name, "fixed-strings") { out.fixed = true; }
+    else if equal(name, "ignore-case") { out.case_mode = 1; }
+    else if equal(name, "case-sensitive") { out.case_mode = 0; }
+    else if equal(name, "smart-case") { out.case_mode = 2; }
+    else if equal(name, "word-regexp") { out.word = true; }
+    else if equal(name, "line-regexp") { out.whole = true; }
+    else if equal(name, "invert-match") { out.invert = true; }
+    else if equal(name, "line-number") { out.line_number = true; }
+    else if equal(name, "no-line-number") { out.line_number = false; }
+    else if equal(name, "column") { out.column = true; out.line_number = true; }
+    else if equal(name, "byte-offset") { out.byte_offset = true; }
+    else if equal(name, "with-filename") { out.filename = 1; }
+    else if equal(name, "no-filename") { out.filename = -1; }
+    else if equal(name, "files-with-matches") { out.mode = Mode::FilesWith; out.json = false; }
+    else if equal(name, "files-without-match") { out.mode = Mode::FilesWithout; out.json = false; }
+    else if equal(name, "count") { out.mode = Mode::Count; out.json = false; }
+    else if equal(name, "count-matches") { out.mode = Mode::CountMatches; out.json = false; }
+    else if equal(name, "files") { out.mode = Mode::Files; out.json = false; }
+    else if equal(name, "quiet") { out.mode = Mode::Quiet; out.quiet = true; }
+    else if equal(name, "only-matching") { out.only = true; }
+    else if equal(name, "after-context") { out.after = try number(value); }
+    else if equal(name, "before-context") { out.before = try number(value); }
+    else if equal(name, "context") { out.after = try number(value); out.before = out.after; }
+    else if equal(name, "max-count") { out.max_count = try number(value); }
+    else if equal(name, "heading") { out.heading = true; }
+    else if equal(name, "no-heading") { out.heading = false; }
+    else if equal(name, "color") {
+        if equal(value, "never") or equal(value, "auto") { out.color = 0; }
+        else if equal(value, "always") { out.color = 1; }
+        else { return AppError::InvalidOption; }
+    }
+    else if equal(name, "json") { out.json = true; out.mode = Mode::Lines; out.line_number = true; }
+    else if equal(name, "vimgrep") { out.vimgrep = true; out.line_number = true; out.column = true; out.filename = 1; }
+    else if equal(name, "null") { out.null_output = true; }
+    else if equal(name, "glob") { try add_text(a, var out.globs, value); }
+    else if equal(name, "iglob") { try add_text(a, var out.iglobs, value); }
+    else if equal(name, "type") { try add_text(a, var out.types, value); }
+    else if equal(name, "type-not") { try add_text(a, var out.not_types, value); }
+    else if equal(name, "hidden") { out.hidden = true; }
+    else if equal(name, "no-ignore") { out.no_ignore = true; }
+    else if equal(name, "no-ignore-vcs") { out.no_vcs = true; }
+    else if equal(name, "no-ignore-dot") { out.no_dot = true; }
+    else if equal(name, "no-ignore-global") { out.no_global = true; }
+    else if equal(name, "no-ignore-parent") { out.no_parent = true; }
+    else if equal(name, "unrestricted") {
+        out.unrestricted = out.unrestricted + 1;
+        out.no_ignore = true;
+        if out.unrestricted >= 2 { out.hidden = true; }
+        if out.unrestricted >= 3 { out.text = true; }
+    }
+    else if equal(name, "follow") { out.follow = true; }
+    else if equal(name, "max-depth") { out.depth = try number(value); }
+    else if equal(name, "one-file-system") { out.one_fs = true; }
+    else if equal(name, "text") { out.text = true; }
+    else if equal(name, "search-zip") { out.zip = true; }
+    else if equal(name, "threads") { out.jobs = try number(value); }
+    else if equal(name, "sort") {
+        if equal(value, "path") { out.sort = 1; }
+        else if equal(value, "none") { out.sort = 0; }
+        else { return AppError::InvalidOption; }
+    }
+    else if equal(name, "sortr") { if !equal(value, "path") { return AppError::InvalidOption; } out.sort = -1; }
+    else if equal(name, "line-buffered") { out.line_buffered = true; }
+    else if equal(name, "no-config") {}
+    else if equal(name, "help") { out.help = true; }
+    else if equal(name, "version") { out.version = true; }
+    else { return AppError::InvalidOption; }
+    return;
+}
+
+fn parse_arguments(handle: Io, a: Allocator, var out: Options) -> Failure!void {
+    var positionals = array::new_alloc<string::String>(a);
+    defer positionals.deinit(a);
+    var index = 0;
+    var terminated = false;
+    while index < process::arg_count() {
+        let text = try process::arg(index);
+        if !terminated and equal(text, "--") { terminated = true; }
+        else if !terminated and starts(text, "--") {
+            let end = scan1(text, 2, '=');
+            let name = text[2..end];
+            if needs_value(name) {
+                if end < mem::len(text) { try apply_option(handle, a, var out, name, text[end + 1..mem::len(text)]); }
+                else { index = index + 1; if index == process::arg_count() { return AppError::MissingValue; } try apply_option(handle, a, var out, name, try process::arg(index)); }
+            } else { if end < mem::len(text) { return AppError::InvalidOption; } try apply_option(handle, a, var out, name, ""); }
+        } else if !terminated and mem::len(text) > 1 and text[0] == '-' {
+            var letter = 1;
+            while letter < mem::len(text) {
+                let name = try short_name(text[letter]);
+                if needs_value(name) {
+                    if letter + 1 < mem::len(text) { try apply_option(handle, a, var out, name, text[letter + 1..mem::len(text)]); }
+                    else { index = index + 1; if index == process::arg_count() { return AppError::MissingValue; } try apply_option(handle, a, var out, name, try process::arg(index)); }
+                    break;
+                }
+                try apply_option(handle, a, var out, name, "");
+                letter = letter + 1;
+            }
+        } else { try add_text(a, var positionals, text); }
+        index = index + 1;
+    }
+    if out.help or out.version { return; }
+    for 0..out.types.len() |i| { if out.types.at(i) |name| { let bytes = name.as_bytes(); let _ = try type_extensions(bytes); } }
+    for 0..out.not_types.len() |i| { if out.not_types.at(i) |name| { let bytes = name.as_bytes(); let _ = try type_extensions(bytes); } }
+    if out.quiet { out.mode = Mode::Quiet; }
+    var first_path = 0;
+    if !out.explicit_patterns and out.mode != Mode::Files {
+        if positionals.at(0) |pattern| { try add_patterns(a, var out, pattern.as_bytes(), false); first_path = 1; }
+        else { return AppError::MissingPattern; }
+    }
+    for first_path..positionals.len() |i| { if positionals.at(i) |path| { try add_text(a, var out.paths, path.as_bytes()); } }
+    if out.paths.len() == 0 {
+        out.implicit_path = true;
+        if out.mode != Mode::Files and stdin_is_redirected(handle) { try add_text(a, var out.paths, "-"); }
+        else { try add_text(a, var out.paths, "."); }
+    }
+    return;
+}
+
+fn stdin_is_redirected(handle: Io) -> bool {
+    comptime if std::target::is_windows() { return false; }
+    else {
+        if fs::open(handle, "/dev/stdin") |file| {
+            defer file.deinit();
+            if file.metadata(handle) |info| {
+                if info.kind == fs::EntryKind::File { return true; }
+                if fs::file_metadata(handle, "/dev") |devices| { return info.kind == fs::EntryKind::Other and info.id.device != devices.id.device; } else |_| {}
+            } else |_| {}
+        } else |_| {}
+        return false;
+    }
+}

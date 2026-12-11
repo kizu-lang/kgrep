@@ -1,0 +1,389 @@
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+
+struct FileIdentity { device: u64, inode: u64 }
+struct DirItem { start: i64, end: i64, kind: fs::EntryKind }
+struct LocalTask {
+    path: string::String, names: string::String,
+    ancestors: array::Array<FileIdentity>,
+    context_id: i64, depth: i64, device: u64, kind: i64,
+}
+struct QueueEntry {
+    path_start: i64, path_end: i64,
+    names_start: i64, names_end: i64,
+    anc_start: i64, anc_end: i64,
+    context_id: i64, depth: i64, device: u64, kind: i64,
+}
+struct Scheduler {
+    entries: array::Array<QueueEntry>,
+    path_buf: string::String,
+    names_buf: string::String,
+    anc_buf: array::Array<FileIdentity>,
+    contexts: array::Array<IgContext>,
+    waiting: i64,
+    jobs: i64,
+    finished: bool,
+}
+struct Totals { elapsed: i64, searches: i64, searches_matched: i64, bytes_searched: i64, bytes_printed: i64, matched_lines: i64, matches: i64 }
+struct Writer { active: i64, waiters: i64, any_output: bool, totals: Totals }
+resource struct Shared {
+    options: Options, matcher: Matcher, globs: IgContext,
+    scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>,
+    wake: sync::Condvar, output_wake: sync::Condvar,
+    idle_workers: sync::AtomicI64,
+    stop: sync::AtomicBool, matched: sync::AtomicBool, errors: sync::AtomicBool,
+    show_filename: bool, single_thread: bool, jobs: i64, started_at: i64,
+}
+struct Scan {
+    output: string::String, vm: Vm, dfa: DfaCache, spans: array::Array<Span>,
+    id: i64, claimed: bool, batch_needs_sep: bool, single_any_written: bool,
+    totals: Totals,
+}
+struct Worker {
+    buffer: array::Array<u8>,
+    name: string::String,
+    dir_buf: string::String,
+    dir_items: array::Array<DirItem>,
+    ctx_id: i64,
+    ctx: IgContext,
+    scan: Scan,
+}
+struct FileState {
+    started_at: i64, line: i64, selected: i64, matches: i64, last_printed: i64, after_until: i64,
+    started: bool, file_sep_done: bool, stopped: bool, binary: bool, binary_offset: i64, bytes: i64, printed: i64,
+}
+
+pub fn (move self: LocalTask) deinit(a: Allocator) -> void { self.path.deinit(a); self.names.deinit(a); self.ancestors.deinit(a); return; }
+pub fn (move self: Scheduler) deinit(a: Allocator) -> void {
+    self.entries.deinit(a); self.path_buf.deinit(a); self.names_buf.deinit(a); self.anc_buf.deinit(a); self.contexts.deinit(a); return;
+}
+pub fn (move self: Shared) deinit(a: Allocator) -> void {
+    let qalloc = mem::page_allocator();
+    self.options.deinit(a); self.matcher.deinit(a); self.globs.deinit(a);
+    let scheduler = self.scheduler.into_inner(); scheduler.deinit(qalloc);
+    self.writer.deinit(); self.wake.deinit(); self.output_wake.deinit(); return;
+}
+pub fn (move self: Scan) deinit(a: Allocator) -> void { self.output.deinit(a); self.vm.deinit(a); self.dfa.deinit(a); self.spans.deinit(a); return; }
+pub fn (move self: Worker) deinit(a: Allocator) -> void {
+    self.buffer.deinit(a); self.name.deinit(a);
+    self.dir_buf.deinit(a); self.dir_items.deinit(a); self.ctx.deinit(a);
+    self.scan.deinit(a); return;
+}
+
+fn totals_new() -> Totals { return Totals { elapsed: 0, searches: 0, searches_matched: 0, bytes_searched: 0, bytes_printed: 0, matched_lines: 0, matches: 0 }; }
+fn file_state() -> FileState {
+    return FileState {
+        started_at: now_millis(), line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0,
+        started: false, file_sep_done: false, stopped: false, binary: false, binary_offset: -1, bytes: 0, printed: 0,
+    };
+}
+fn worker_new(a: Allocator, id: i64, need_read_buf: bool) -> Failure!Worker {
+    var out = Worker {
+        buffer: array::new_alloc<u8>(a),
+        name: string::new_alloc(a),
+        dir_buf: string::new_alloc(a),
+        dir_items: array::new_alloc<DirItem>(a),
+        ctx_id: -1,
+        ctx: ignore_new(a),
+        scan: Scan {
+            output: string::new_alloc(a), vm: vm_new(a), dfa: dfa_new(a), spans: array::new_alloc<Span>(a),
+            id: id, claimed: false, batch_needs_sep: false, single_any_written: false, totals: totals_new(),
+        },
+    };
+    errdefer out.deinit(a);
+    if need_read_buf {
+        try out.buffer.reserve_alloc(a, 266240);
+        for 0..266240 |_| { try out.buffer.push_alloc(a, 0); }
+    }
+    try out.scan.output.reserve_alloc(a, 65536);
+    try out.dir_buf.reserve_alloc(a, 4096);
+    try out.dir_items.reserve_alloc(a, 128);
+    return move out;
+}
+fn local_task_new(a: Allocator, path: []u8, context_id: i64, depth: i64, device: u64, kind: i64) -> Failure!LocalTask {
+    let owned = try string::from_bytes_alloc(a, path); errdefer owned.deinit(a);
+    return LocalTask {
+        path: move owned, names: string::new_alloc(a),
+        ancestors: array::new_alloc<FileIdentity>(a),
+        context_id: context_id, depth: depth, device: device, kind: kind,
+    };
+}
+fn copy_ignore_into(a: Allocator, var dst: IgContext, src: IgContext) -> Failure!void {
+    dst.rules.clear(a);
+    dst.repo = src.repo;
+    dst.global_loaded = src.global_loaded;
+    for 0..src.rules.len() |i| { if src.rules.at(i) |rule| {
+        let base = try string::from_bytes_alloc(a, rule.base.as_bytes()); errdefer base.deinit(a);
+        let prefix = try string::from_bytes_alloc(a, rule.prefix.as_bytes()); errdefer prefix.deinit(a);
+        let tokens = try rule.glob.tokens.clone_alloc(a); errdefer tokens.deinit(a);
+        let literal = try string::from_bytes_alloc(a, rule.glob.literal.as_bytes()); errdefer literal.deinit(a);
+        let glob = Glob { tokens: move tokens, literal: move literal, fast: rule.glob.fast, slash: rule.glob.slash, anchored: rule.glob.anchored, directory: rule.glob.directory };
+        errdefer glob.deinit(a);
+        try dst.rules.push_alloc(a, Rule { base: move base, prefix: move prefix, glob: move glob, include: rule.include, priority: rule.priority });
+    } }
+    return;
+}
+fn scheduler_new(qalloc: Allocator, jobs: i64, multi: bool) -> Failure!Scheduler {
+    var out = Scheduler {
+        entries: array::new_alloc<QueueEntry>(qalloc),
+        path_buf: string::new_alloc(qalloc),
+        names_buf: string::new_alloc(qalloc),
+        anc_buf: array::new_alloc<FileIdentity>(qalloc),
+        contexts: array::new_alloc<IgContext>(qalloc),
+        waiting: 0, jobs: jobs, finished: false,
+    };
+    errdefer out.deinit(qalloc);
+    if multi {
+        try out.entries.reserve_alloc(qalloc, 128);
+        try out.path_buf.reserve_alloc(qalloc, 8192);
+        try out.names_buf.reserve_alloc(qalloc, 8192);
+        try out.anc_buf.reserve_alloc(qalloc, 64);
+    }
+    return move out;
+}
+fn scheduler_push_entry(qalloc: Allocator, var s: Scheduler, task: LocalTask) -> Failure!void {
+    let p_start = s.path_buf.len();
+    try s.path_buf.append_bytes_alloc(qalloc, task.path.as_bytes());
+    let p_end = s.path_buf.len();
+    let n_start = s.names_buf.len();
+    if task.names.len() > 0 { try s.names_buf.append_bytes_alloc(qalloc, task.names.as_bytes()); }
+    let n_end = s.names_buf.len();
+    let a_start = s.anc_buf.len();
+    for 0..task.ancestors.len() |i| { try s.anc_buf.push_alloc(qalloc, task.ancestors.get_or_panic(i)); }
+    let a_end = s.anc_buf.len();
+    try s.entries.push_alloc(qalloc, QueueEntry {
+        path_start: p_start, path_end: p_end,
+        names_start: n_start, names_end: n_end,
+        anc_start: a_start, anc_end: a_end,
+        context_id: task.context_id, depth: task.depth, device: task.device, kind: task.kind,
+    });
+    return;
+}
+fn scheduler_pop_entry(a: Allocator, qalloc: Allocator, var s: Scheduler) -> Failure!?LocalTask {
+    if s.entries.pop() |e| {
+        var task = try local_task_new(a, "", e.context_id, e.depth, e.device, e.kind);
+        errdefer task.deinit(a);
+        {
+            let pbytes = s.path_buf.as_bytes();
+            try task.path.append_bytes_alloc(a, pbytes[e.path_start..e.path_end]);
+        }
+        if e.names_end > e.names_start {
+            let nbytes = s.names_buf.as_bytes();
+            try task.names.append_bytes_alloc(a, nbytes[e.names_start..e.names_end]);
+        }
+        if e.anc_end > e.anc_start {
+            try task.ancestors.reserve_alloc(a, e.anc_end - e.anc_start);
+            for e.anc_start..e.anc_end |i| { try task.ancestors.push_alloc(a, s.anc_buf.get_or_panic(i)); }
+        }
+        try s.path_buf.truncate(e.path_start);
+        try s.names_buf.truncate(e.names_start);
+        s.anc_buf.truncate(qalloc, e.anc_start);
+        return move task;
+    }
+    return null;
+}
+fn scheduler_register_context(shared: Shared, ctx: IgContext) -> Failure!i64 {
+    let qalloc = mem::page_allocator();
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let s = guard.borrow_mut();
+    let cloned = try clone_ignore(qalloc, ctx); errdefer cloned.deinit(qalloc);
+    let id = s.contexts.len();
+    try s.contexts.push_alloc(qalloc, move cloned);
+    return id;
+}
+fn worker_ensure_context(a: Allocator, shared: Shared, var worker: Worker, ctx_id: i64) -> Failure!void {
+    if worker.ctx_id == ctx_id { return; }
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let s = guard.borrow();
+    if s.contexts.at(ctx_id) |ctx| { try copy_ignore_into(a, var worker.ctx, ctx); }
+    worker.ctx_id = ctx_id;
+    return;
+}
+fn scheduler_enqueue_root(shared: Shared, task: LocalTask) -> Failure!void {
+    let qalloc = mem::page_allocator();
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let s = guard.borrow_mut();
+    try scheduler_push_entry(qalloc, var s, task);
+    return;
+}
+fn scheduler_donate(a: Allocator, shared: Shared, var local: array::Array<LocalTask>) -> Failure!void {
+    if local.len() < 2 or shared.idle_workers.load(sync::Ordering::Relaxed) <= 0 { return; }
+    let qalloc = mem::page_allocator();
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let s = guard.borrow_mut();
+    if s.waiting <= 0 { return; }
+    let count = minimum(8, local.len() / 2);
+    for 0..count |_| {
+        try local.swap(0, local.len() - 1);
+        let item = local.pop_or_panic(); defer item.deinit(a);
+        try scheduler_push_entry(qalloc, var s, item);
+    }
+    if count == 1 or s.waiting == 1 { shared.wake.notify_one(); }
+    else { shared.wake.notify_all(); }
+    return;
+}
+fn scheduler_donate_files(a: Allocator, shared: Shared, var batches: array::Array<LocalTask>) -> Failure!void {
+    if batches.len() == 0 { return; }
+    let qalloc = mem::page_allocator();
+    let count = batches.len();
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let s = guard.borrow_mut();
+    while batches.pop() |item| {
+        defer item.deinit(a);
+        try scheduler_push_entry(qalloc, var s, item);
+    }
+    if s.waiting > 0 {
+        if count == 1 or s.waiting == 1 { shared.wake.notify_one(); }
+        else { shared.wake.notify_all(); }
+    }
+    return;
+}
+fn scheduler_take_batch(a: Allocator, shared: Shared, var local: array::Array<LocalTask>) -> Failure!bool {
+    let qalloc = mem::page_allocator();
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    while true {
+        if shared.stop.load(sync::Ordering::Acquire) { return false; }
+        {
+            let s = guard.borrow_mut();
+            if s.entries.len() > 0 {
+                let want = maximum(1, minimum(4, s.entries.len() / maximum(1, s.jobs)));
+                for 0..want |_| {
+                    if try scheduler_pop_entry(a, qalloc, var s) |task| {
+                        errdefer task.deinit(a);
+                        try local.push_alloc(a, move task);
+                    } else { break; }
+                }
+                return local.len() > 0;
+            }
+            if s.finished { return false; }
+            s.waiting = s.waiting + 1;
+            let _ = shared.idle_workers.fetch_add(1, sync::Ordering::Relaxed);
+            if s.waiting >= s.jobs {
+                s.finished = true;
+                s.waiting = s.waiting - 1;
+                let _ = shared.idle_workers.fetch_sub(1, sync::Ordering::Relaxed);
+                shared.wake.notify_all();
+                return false;
+            }
+        }
+        shared.wake.wait<Scheduler>(var guard);
+        {
+            let s = guard.borrow_mut();
+            s.waiting = s.waiting - 1;
+            let _ = shared.idle_workers.fetch_sub(1, sync::Ordering::Relaxed);
+        }
+    }
+    return false;
+}
+fn ensure_file_sep(a: Allocator, shared: Shared, var scan: Scan, var state: FileState) -> Failure!void {
+    if state.file_sep_done { return; }
+    state.file_sep_done = true;
+    let sep_needed = shared.options.mode == Mode::Lines and !shared.options.json and (shared.options.heading or shared.options.before > 0 or shared.options.after > 0);
+    if !sep_needed { return; }
+    if scan.output.len() > 0 {
+        if shared.options.heading { try scan.output.append_byte_alloc(a, '\n'); }
+        else { try scan.output.append_bytes_alloc(a, "--\n"); }
+    } else if !scan.claimed {
+        scan.batch_needs_sep = true;
+    }
+    return;
+}
+fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, last: bool) -> Failure!void {
+    if worker.output.len() == 0 and !worker.claimed { return; }
+    if shared.single_thread {
+        if worker.batch_needs_sep and worker.single_any_written {
+            if shared.options.heading { try io::write_stdout(handle, "\n"); }
+            else { try io::write_stdout(handle, "--\n"); }
+        }
+        worker.batch_needs_sep = false;
+        if worker.output.len() > 0 {
+            try io::write_stdout(handle, worker.output.as_bytes());
+            worker.single_any_written = true;
+            worker.output.clear();
+        }
+        return;
+    }
+    errdefer stop_all(shared);
+    var guard = shared.writer.lock(); defer guard.unlock();
+    while true {
+        if shared.stop.load(sync::Ordering::Acquire) { return io::Error::WriteFailed; }
+        {
+            let writer = guard.borrow_mut();
+            if writer.active < 0 or writer.active == worker.id { break; }
+            writer.waiters = writer.waiters + 1;
+        }
+        shared.output_wake.wait<Writer>(var guard);
+        {
+            let writer = guard.borrow_mut();
+            writer.waiters = writer.waiters - 1;
+        }
+    }
+    {
+        let writer = guard.borrow_mut();
+        if !last { writer.active = worker.id; worker.claimed = true; }
+        if worker.batch_needs_sep and writer.any_output {
+            if shared.options.heading { try io::write_stdout(handle, "\n"); }
+            else { try io::write_stdout(handle, "--\n"); }
+        }
+        worker.batch_needs_sep = false;
+        if worker.output.len() > 0 {
+            try io::write_stdout(handle, worker.output.as_bytes());
+            writer.any_output = true;
+            worker.output.clear();
+        }
+        if last and worker.claimed {
+            writer.active = -1;
+            worker.claimed = false;
+            if writer.waiters > 0 { shared.output_wake.notify_all(); }
+        }
+    }
+    return;
+}
+fn output_finish_file(handle: Io, a: Allocator, shared: Shared, var worker: Scan) -> Failure!void {
+    if worker.claimed or worker.output.len() >= 65536 or shared.options.line_buffered {
+        try output_flush(handle, a, shared, var worker, true);
+    }
+    return;
+}
+fn output_release(shared: Shared, var worker: Scan) -> void {
+    if worker.claimed {
+        var guard = shared.writer.lock(); defer guard.unlock();
+        let writer = guard.borrow_mut();
+        writer.active = -1;
+        worker.claimed = false;
+        if writer.waiters > 0 { shared.output_wake.notify_all(); }
+    }
+    return;
+}
+fn merge_totals(shared: Shared, totals: Totals) -> void {
+    if !shared.options.json { return; }
+    var guard = shared.writer.lock(); defer guard.unlock();
+    let writer = guard.borrow_mut();
+    writer.totals.searches = writer.totals.searches + totals.searches;
+    writer.totals.elapsed = writer.totals.elapsed + totals.elapsed;
+    writer.totals.searches_matched = writer.totals.searches_matched + totals.searches_matched;
+    writer.totals.bytes_searched = writer.totals.bytes_searched + totals.bytes_searched;
+    writer.totals.bytes_printed = writer.totals.bytes_printed + totals.bytes_printed;
+    writer.totals.matched_lines = writer.totals.matched_lines + totals.matched_lines;
+    writer.totals.matches = writer.totals.matches + totals.matches;
+    return;
+}
+fn report_error(handle: Io, shared: Shared, path: []u8, failure: Failure) -> void {
+    shared.errors.store(true, sync::Ordering::Release);
+    io::write_stderr(handle, "kgrep: ") catch return;
+    if mem::len(path) > 0 { io::write_stderr(handle, path) catch return; io::write_stderr(handle, ": ") catch return; }
+    io::write_stderr_line(handle, failure_message(failure)) catch return;
+    return;
+}
+fn stop_all(shared: Shared) -> void {
+    shared.stop.store(true, sync::Ordering::Release);
+    if !shared.single_thread {
+        { var guard = shared.scheduler.lock(); defer guard.unlock(); shared.wake.notify_all(); }
+        { var guard = shared.writer.lock(); defer guard.unlock(); shared.output_wake.notify_all(); }
+    }
+    return;
+}

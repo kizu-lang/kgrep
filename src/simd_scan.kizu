@@ -1,0 +1,737 @@
+import std::array;
+import std::math;
+import std::mem;
+import std::simd;
+import std::string;
+
+fn is_ascii_letter(b: u8) -> bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z');
+}
+
+fn scan1(bytes: []u8, start: i64, b0: u8) -> i64 {
+    let length = mem::len(bytes);
+    var at = start;
+    let v0 = simd::splat_u8x16(b0);
+    while at >= 0 and length - at >= 64 {
+        let m0 = simd::eq_u8x16(simd::load_u8x16(bytes, at + 0), v0);
+        let m1 = simd::eq_u8x16(simd::load_u8x16(bytes, at + 16), v0);
+        let m2 = simd::eq_u8x16(simd::load_u8x16(bytes, at + 32), v0);
+        let m3 = simd::eq_u8x16(simd::load_u8x16(bytes, at + 48), v0);
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and length - at >= 16 {
+        let x = simd::load_u8x16(bytes, at);
+        let mask = simd::bitmask_u8x16(simd::eq_u8x16(x, v0));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < length {
+        if bytes[at] == b0 { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn rfind1(bytes: []u8, floor: i64, pos: i64, b0: u8) -> i64 {
+    if floor < 0 or pos > mem::len(bytes) or pos <= floor { return floor; }
+    let v0 = simd::splat_u8x16(b0);
+    var at = pos;
+    while at - floor >= 16 {
+        let base = at - 16;
+        let mask = simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, base), v0));
+        if mask != 0 {
+            return base + (32 - cast<i64>(math::leading_zeros<u32>(mask)));
+        }
+        at = base;
+    }
+    while at > floor {
+        if bytes[at - 1] == b0 { return at; }
+        at = at - 1;
+    }
+    return floor;
+}
+
+fn scan2(bytes: []u8, start: i64, b0: u8, b1: u8) -> i64 {
+    let length = mem::len(bytes);
+    var at = start;
+    let v0 = simd::splat_u8x16(b0);
+    let v1 = simd::splat_u8x16(b1);
+    while at >= 0 and length - at >= 64 {
+        let x0 = simd::load_u8x16(bytes, at + 0);
+        let m0 = simd::eq_u8x16(x0, v0) | simd::eq_u8x16(x0, v1);
+        let x1 = simd::load_u8x16(bytes, at + 16);
+        let m1 = simd::eq_u8x16(x1, v0) | simd::eq_u8x16(x1, v1);
+        let x2 = simd::load_u8x16(bytes, at + 32);
+        let m2 = simd::eq_u8x16(x2, v0) | simd::eq_u8x16(x2, v1);
+        let x3 = simd::load_u8x16(bytes, at + 48);
+        let m3 = simd::eq_u8x16(x3, v0) | simd::eq_u8x16(x3, v1);
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and length - at >= 16 {
+        let x = simd::load_u8x16(bytes, at);
+        let mask = simd::bitmask_u8x16(simd::eq_u8x16(x, v0) | simd::eq_u8x16(x, v1));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < length {
+        if bytes[at] == b0 or bytes[at] == b1 { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan3(bytes: []u8, start: i64, b0: u8, b1: u8, b2: u8) -> i64 {
+    let length = mem::len(bytes);
+    var at = start;
+    let v0 = simd::splat_u8x16(b0);
+    let v1 = simd::splat_u8x16(b1);
+    let v2 = simd::splat_u8x16(b2);
+    while at >= 0 and length - at >= 64 {
+        let x0 = simd::load_u8x16(bytes, at + 0);
+        let m0 = simd::eq_u8x16(x0, v0) | simd::eq_u8x16(x0, v1) | simd::eq_u8x16(x0, v2);
+        let x1 = simd::load_u8x16(bytes, at + 16);
+        let m1 = simd::eq_u8x16(x1, v0) | simd::eq_u8x16(x1, v1) | simd::eq_u8x16(x1, v2);
+        let x2 = simd::load_u8x16(bytes, at + 32);
+        let m2 = simd::eq_u8x16(x2, v0) | simd::eq_u8x16(x2, v1) | simd::eq_u8x16(x2, v2);
+        let x3 = simd::load_u8x16(bytes, at + 48);
+        let m3 = simd::eq_u8x16(x3, v0) | simd::eq_u8x16(x3, v1) | simd::eq_u8x16(x3, v2);
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and length - at >= 16 {
+        let x = simd::load_u8x16(bytes, at);
+        let mask = simd::bitmask_u8x16(simd::eq_u8x16(x, v0) | simd::eq_u8x16(x, v1) | simd::eq_u8x16(x, v2));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < length {
+        if bytes[at] == b0 or bytes[at] == b1 or bytes[at] == b2 { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan4(bytes: []u8, start: i64, b0: u8, b1: u8, b2: u8, b3: u8) -> i64 {
+    let length = mem::len(bytes);
+    var at = start;
+    let v0 = simd::splat_u8x16(b0);
+    let v1 = simd::splat_u8x16(b1);
+    let v2 = simd::splat_u8x16(b2);
+    let v3 = simd::splat_u8x16(b3);
+    while at >= 0 and length - at >= 64 {
+        let x0 = simd::load_u8x16(bytes, at + 0);
+        let m0 = (simd::eq_u8x16(x0, v0) | simd::eq_u8x16(x0, v1)) | (simd::eq_u8x16(x0, v2) | simd::eq_u8x16(x0, v3));
+        let x1 = simd::load_u8x16(bytes, at + 16);
+        let m1 = (simd::eq_u8x16(x1, v0) | simd::eq_u8x16(x1, v1)) | (simd::eq_u8x16(x1, v2) | simd::eq_u8x16(x1, v3));
+        let x2 = simd::load_u8x16(bytes, at + 32);
+        let m2 = (simd::eq_u8x16(x2, v0) | simd::eq_u8x16(x2, v1)) | (simd::eq_u8x16(x2, v2) | simd::eq_u8x16(x2, v3));
+        let x3 = simd::load_u8x16(bytes, at + 48);
+        let m3 = (simd::eq_u8x16(x3, v0) | simd::eq_u8x16(x3, v1)) | (simd::eq_u8x16(x3, v2) | simd::eq_u8x16(x3, v3));
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and length - at >= 16 {
+        let x = simd::load_u8x16(bytes, at);
+        let mask = simd::bitmask_u8x16((simd::eq_u8x16(x, v0) | simd::eq_u8x16(x, v1)) | (simd::eq_u8x16(x, v2) | simd::eq_u8x16(x, v3)));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < length {
+        let c = bytes[at];
+        if c == b0 or c == b1 or c == b2 or c == b3 { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan4_fold(bytes: []u8, start: i64, b0: u8, b1: u8, b2: u8, b3: u8) -> i64 {
+    let length = mem::len(bytes);
+    var at = start;
+    let v32 = simd::splat_u8x16(32);
+    let f0 = lower(b0) | 32;
+    let f1 = lower(b1) | 32;
+    let f2 = lower(b2) | 32;
+    let f3 = lower(b3) | 32;
+    let v0 = simd::splat_u8x16(f0);
+    let v1 = simd::splat_u8x16(f1);
+    let v2 = simd::splat_u8x16(f2);
+    let v3 = simd::splat_u8x16(f3);
+    while at >= 0 and length - at >= 64 {
+        let x0 = simd::load_u8x16(bytes, at + 0) | v32;
+        var any = (simd::eq_u8x16(x0, v0) | simd::eq_u8x16(x0, v1)) | (simd::eq_u8x16(x0, v2) | simd::eq_u8x16(x0, v3));
+        let x1 = simd::load_u8x16(bytes, at + 16) | v32;
+        any = any | ((simd::eq_u8x16(x1, v0) | simd::eq_u8x16(x1, v1)) | (simd::eq_u8x16(x1, v2) | simd::eq_u8x16(x1, v3)));
+        let x2 = simd::load_u8x16(bytes, at + 32) | v32;
+        any = any | ((simd::eq_u8x16(x2, v0) | simd::eq_u8x16(x2, v1)) | (simd::eq_u8x16(x2, v2) | simd::eq_u8x16(x2, v3)));
+        let x3 = simd::load_u8x16(bytes, at + 48) | v32;
+        any = any | ((simd::eq_u8x16(x3, v0) | simd::eq_u8x16(x3, v1)) | (simd::eq_u8x16(x3, v2) | simd::eq_u8x16(x3, v3)));
+        if simd::bitmask_u8x16(any) != 0 {
+            for 0..4 |lane| {
+                let off = at + lane * 16;
+                let x = simd::load_u8x16(bytes, off) | v32;
+                let mask = simd::bitmask_u8x16((simd::eq_u8x16(x, v0) | simd::eq_u8x16(x, v1)) | (simd::eq_u8x16(x, v2) | simd::eq_u8x16(x, v3)));
+                if mask != 0 { return off + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+            }
+        }
+        at = at + 64;
+    }
+    while at >= 0 and length - at >= 16 {
+        let x = simd::load_u8x16(bytes, at) | v32;
+        let mask = simd::bitmask_u8x16((simd::eq_u8x16(x, v0) | simd::eq_u8x16(x, v1)) | (simd::eq_u8x16(x, v2) | simd::eq_u8x16(x, v3)));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < length {
+        let c = bytes[at] | 32;
+        if c == f0 or c == f1 or c == f2 or c == f3 { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn count_newlines(bytes: []u8) -> i64 {
+    let length = mem::len(bytes);
+    let v = simd::splat_u8x16('\n');
+    var at = 0;
+    var count = 0;
+    while at >= 0 and length - at >= 64 {
+        let m0 = cast<u64>(simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at), v)));
+        let m1 = cast<u64>(simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at + 16), v)));
+        let m2 = cast<u64>(simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at + 32), v)));
+        let m3 = cast<u64>(simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at + 48), v)));
+        count = count + cast<i64>(math::count_ones<u64>(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)));
+        at = at + 64;
+    }
+    while at >= 0 and length - at >= 16 {
+        count = count + cast<i64>(math::count_ones<u64>(cast<u64>(simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at), v)))));
+        at = at + 16;
+    }
+    while at < length { if bytes[at] == '\n' { count = count + 1; } at = at + 1; }
+    return count;
+}
+
+fn byte_frequency(b: u8) -> i64 {
+    if b >= 128 { return 0; }
+    if b < 32 { if b == '\n' or b == '\t' or b == '\r' { return 90; } return 1; }
+    let common = " etaoinshrdlucmfwypvbgkqjxzETAOINSHRDLUCMFWYPVBGKQJXZ0123456789_(){}[];.,";
+    let position = scan1(common, 0, b);
+    if position == mem::len(common) { return 2; }
+    return 100 - position;
+}
+
+fn literal_equal(bytes: []u8, at: i64, needle: []u8, fold: bool) -> bool {
+    let length = mem::len(needle);
+    if at < 0 or at > mem::len(bytes) or length > mem::len(bytes) - at { return false; }
+    if !fold { return equal(bytes[at..at + length], needle); }
+    for 0..length |i| { if lower(bytes[at + i]) != lower(needle[i]) { return false; } }
+    return true;
+}
+
+fn scan_pair1(s1: []u8, s2: []u8, limit: i64, start: i64, b1: u8, b2: u8) -> i64 {
+    let v1 = simd::splat_u8x16(b1);
+    let v2 = simd::splat_u8x16(b2);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let m0 = simd::eq_u8x16(simd::load_u8x16(s1, at + 0), v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 0), v2);
+        let m1 = simd::eq_u8x16(simd::load_u8x16(s1, at + 16), v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 16), v2);
+        let m2 = simd::eq_u8x16(simd::load_u8x16(s1, at + 32), v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 32), v2);
+        let m3 = simd::eq_u8x16(simd::load_u8x16(s1, at + 48), v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 48), v2);
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let mask = simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(s1, at), v1) & simd::eq_u8x16(simd::load_u8x16(s2, at), v2));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        if s1[at] == b1 and s2[at] == b2 { return at; }
+        at = at + 1;
+    }
+    return limit;
+}
+
+fn packed_pair(bytes: []u8, start: i64, needle: []u8, first: i64, second: i64) -> i64 {
+    let length = mem::len(bytes);
+    let size = mem::len(needle);
+    if start < 0 or size == 0 or size > length { return length; }
+    let s1 = bytes[first..length];
+    let s2 = bytes[second..length];
+    let limit = minimum(mem::len(s1), mem::len(s2));
+    let b1 = needle[first];
+    let b2 = needle[second];
+    var at = start;
+    while at >= 0 and size <= length - at {
+        let candidate = scan_pair1(s1, s2, limit, at, b1, b2);
+        if candidate >= limit or size > length - candidate { return length; }
+        if equal(bytes[candidate..candidate + size], needle) { return candidate; }
+        at = candidate + 1;
+    }
+    return length;
+}
+
+fn scan_pair1_fold(s1: []u8, s2: []u8, limit: i64, start: i64, c1: u8, mask1: u8, c2: u8, mask2: u8) -> i64 {
+    let v1 = simd::splat_u8x16(c1);
+    let v2 = simd::splat_u8x16(c2);
+    let km1 = simd::splat_u8x16(mask1);
+    let km2 = simd::splat_u8x16(mask2);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let m0 = simd::eq_u8x16(simd::load_u8x16(s1, at + 0) | km1, v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 0) | km2, v2);
+        let m1 = simd::eq_u8x16(simd::load_u8x16(s1, at + 16) | km1, v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 16) | km2, v2);
+        let m2 = simd::eq_u8x16(simd::load_u8x16(s1, at + 32) | km1, v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 32) | km2, v2);
+        let m3 = simd::eq_u8x16(simd::load_u8x16(s1, at + 48) | km1, v1) & simd::eq_u8x16(simd::load_u8x16(s2, at + 48) | km2, v2);
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let mask = simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(s1, at) | km1, v1) & simd::eq_u8x16(simd::load_u8x16(s2, at) | km2, v2));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        if (s1[at] | mask1) == c1 and (s2[at] | mask2) == c2 { return at; }
+        at = at + 1;
+    }
+    return limit;
+}
+
+fn packed_pair_fold(bytes: []u8, start: i64, needle: []u8, first: i64, second: i64) -> i64 {
+    let length = mem::len(bytes);
+    let size = mem::len(needle);
+    if start < 0 or size == 0 or size > length { return length; }
+    let s1 = bytes[first..length];
+    let s2 = bytes[second..length];
+    let limit = minimum(mem::len(s1), mem::len(s2));
+    let c1 = lower(needle[first]);
+    let c2 = lower(needle[second]);
+    var mask1: u8 = 0; if is_ascii_letter(c1) { mask1 = 32; }
+    var mask2: u8 = 0; if is_ascii_letter(c2) { mask2 = 32; }
+    var at = start;
+    while at >= 0 and size <= length - at {
+        let candidate = scan_pair1_fold(s1, s2, limit, at, c1, mask1, c2, mask2);
+        if candidate >= limit or size > length - candidate { return length; }
+        if literal_equal(bytes, candidate, needle, true) { return candidate; }
+        at = candidate + 1;
+    }
+    return length;
+}
+
+struct MultiPair {
+    count: i64, d0: i64, d1: i64, d2: i64, min_len: i64,
+    f: [4]u8, g: [4]u8, h: [4]u8, fold: bool,
+}
+
+fn multi_pair_empty() -> MultiPair {
+    return MultiPair { count: 0, d0: 0, d1: 0, d2: -1, min_len: 0, f: [4]u8{}, g: [4]u8{}, h: [4]u8{}, fold: false };
+}
+
+fn build_multi_pair_strings(items: array::Array<string::String>, fold: bool) -> MultiPair {
+    let count = items.len();
+    if count < 2 or count > 4 { return multi_pair_empty(); }
+    var min_len: i64 = 9223372036854775807;
+    for 0..count |i| {
+        if items.at(i) |item| {
+            let n = item.len();
+            if n < min_len { min_len = n; }
+        }
+    }
+    if min_len <= 0 { return multi_pair_empty(); }
+    var mp = MultiPair { count: count, d0: 0, d1: 0, d2: -1, min_len: min_len, f: [4]u8{}, g: [4]u8{}, h: [4]u8{}, fold: fold };
+    if min_len >= 2 {
+        let window = minimum(min_len, 8);
+        var best_score: i64 = 9223372036854775807;
+        var best_d0: i64 = 0;
+        var best_d1: i64 = 1;
+        for 0..window |i| {
+            for i + 1..window |j| {
+                var score: i64 = 0;
+                for 0..count |k| {
+                    if items.at(k) |item| {
+                        let b = item.as_bytes();
+                        score = score + byte_frequency(b[i]) * byte_frequency(b[j]);
+                    }
+                }
+                if score < best_score { best_score = score; best_d0 = i; best_d1 = j; }
+            }
+        }
+        mp.d0 = best_d0;
+        mp.d1 = best_d1;
+        if min_len >= 3 {
+            best_score = 9223372036854775807;
+            for 0..window |i| {
+                if i != best_d0 and i != best_d1 {
+                    var score: i64 = 0;
+                    for 0..count |k| {
+                        if items.at(k) |item| { let b = item.as_bytes(); score = score + byte_frequency(b[i]); }
+                    }
+                    if score < best_score { best_score = score; mp.d2 = i; }
+                }
+            }
+        }
+    }
+    for 0..count |k| {
+        if items.at(k) |item| {
+            let b = item.as_bytes();
+            mp.f[k] = b[mp.d0];
+            mp.g[k] = b[mp.d1];
+            if mp.d2 >= 0 { mp.h[k] = b[mp.d2]; }
+        }
+    }
+    for count..4 |k| {
+        mp.f[k] = mp.f[0];
+        mp.g[k] = mp.g[0];
+        mp.h[k] = mp.h[0];
+    }
+    return mp;
+}
+
+fn scan_pair2(bytes: []u8, start: i64, d0: i64, d1: i64, f0: u8, g0: u8, f1: u8, g1: u8) -> i64 {
+    let length = mem::len(bytes);
+    if start < 0 or d0 >= length or d1 >= length { return length; }
+    let s0 = bytes[d0..length];
+    let s1 = bytes[d1..length];
+    let limit = minimum(mem::len(s0), mem::len(s1));
+    let vf0 = simd::splat_u8x16(f0); let vg0 = simd::splat_u8x16(g0);
+    let vf1 = simd::splat_u8x16(f1); let vg1 = simd::splat_u8x16(g1);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let p0 = simd::load_u8x16(s0, at + 0); let q0 = simd::load_u8x16(s1, at + 0);
+        let m0 = (simd::eq_u8x16(p0, vf0) & simd::eq_u8x16(q0, vg0)) | (simd::eq_u8x16(p0, vf1) & simd::eq_u8x16(q0, vg1));
+        let p1 = simd::load_u8x16(s0, at + 16); let q1 = simd::load_u8x16(s1, at + 16);
+        let m1 = (simd::eq_u8x16(p1, vf0) & simd::eq_u8x16(q1, vg0)) | (simd::eq_u8x16(p1, vf1) & simd::eq_u8x16(q1, vg1));
+        let p2 = simd::load_u8x16(s0, at + 32); let q2 = simd::load_u8x16(s1, at + 32);
+        let m2 = (simd::eq_u8x16(p2, vf0) & simd::eq_u8x16(q2, vg0)) | (simd::eq_u8x16(p2, vf1) & simd::eq_u8x16(q2, vg1));
+        let p3 = simd::load_u8x16(s0, at + 48); let q3 = simd::load_u8x16(s1, at + 48);
+        let m3 = (simd::eq_u8x16(p3, vf0) & simd::eq_u8x16(q3, vg0)) | (simd::eq_u8x16(p3, vf1) & simd::eq_u8x16(q3, vg1));
+        if simd::bitmask_u8x16((m0 | m1) | (m2 | m3)) != 0 {
+            let k0 = cast<u64>(simd::bitmask_u8x16(m0));
+            let k1 = cast<u64>(simd::bitmask_u8x16(m1));
+            let k2 = cast<u64>(simd::bitmask_u8x16(m2));
+            let k3 = cast<u64>(simd::bitmask_u8x16(m3));
+            let mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+            return at + cast<i64>(math::trailing_zeros<u64>(mask));
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let p = simd::load_u8x16(s0, at); let q = simd::load_u8x16(s1, at);
+        let mask = simd::bitmask_u8x16((simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1)));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        let p = s0[at]; let q = s1[at];
+        if (p == f0 and q == g0) or (p == f1 and q == g1) { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan_triple3(bytes: []u8, start: i64, d0: i64, d1: i64, d2: i64, f0: u8, g0: u8, h0: u8, f1: u8, g1: u8, h1: u8, f2: u8, g2: u8, h2: u8) -> i64 {
+    let length = mem::len(bytes);
+    if start < 0 or d0 >= length or d1 >= length or d2 >= length { return length; }
+    let s0 = bytes[d0..length];
+    let s1 = bytes[d1..length];
+    let s2 = bytes[d2..length];
+    let limit = minimum(minimum(mem::len(s0), mem::len(s1)), mem::len(s2));
+    let vf0 = simd::splat_u8x16(f0); let vg0 = simd::splat_u8x16(g0);
+    let vf1 = simd::splat_u8x16(f1); let vg1 = simd::splat_u8x16(g1);
+    let vf2 = simd::splat_u8x16(f2); let vg2 = simd::splat_u8x16(g2);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let p0 = simd::load_u8x16(s0, at + 0); let q0 = simd::load_u8x16(s1, at + 0); let r0 = simd::load_u8x16(s2, at + 0);
+        var any = (simd::eq_u8x16(p0, vf0) & simd::eq_u8x16(q0, vg0) & simd::eq_u8x16(r0, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p0, vf1) & simd::eq_u8x16(q0, vg1) & simd::eq_u8x16(r0, simd::splat_u8x16(h1))) | (simd::eq_u8x16(p0, vf2) & simd::eq_u8x16(q0, vg2) & simd::eq_u8x16(r0, simd::splat_u8x16(h2)));
+        let p1 = simd::load_u8x16(s0, at + 16); let q1 = simd::load_u8x16(s1, at + 16); let r1 = simd::load_u8x16(s2, at + 16);
+        any = any | ((simd::eq_u8x16(p1, vf0) & simd::eq_u8x16(q1, vg0) & simd::eq_u8x16(r1, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p1, vf1) & simd::eq_u8x16(q1, vg1) & simd::eq_u8x16(r1, simd::splat_u8x16(h1))) | (simd::eq_u8x16(p1, vf2) & simd::eq_u8x16(q1, vg2) & simd::eq_u8x16(r1, simd::splat_u8x16(h2))));
+        let p2 = simd::load_u8x16(s0, at + 32); let q2 = simd::load_u8x16(s1, at + 32); let r2 = simd::load_u8x16(s2, at + 32);
+        any = any | ((simd::eq_u8x16(p2, vf0) & simd::eq_u8x16(q2, vg0) & simd::eq_u8x16(r2, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p2, vf1) & simd::eq_u8x16(q2, vg1) & simd::eq_u8x16(r2, simd::splat_u8x16(h1))) | (simd::eq_u8x16(p2, vf2) & simd::eq_u8x16(q2, vg2) & simd::eq_u8x16(r2, simd::splat_u8x16(h2))));
+        let p3 = simd::load_u8x16(s0, at + 48); let q3 = simd::load_u8x16(s1, at + 48); let r3 = simd::load_u8x16(s2, at + 48);
+        any = any | ((simd::eq_u8x16(p3, vf0) & simd::eq_u8x16(q3, vg0) & simd::eq_u8x16(r3, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p3, vf1) & simd::eq_u8x16(q3, vg1) & simd::eq_u8x16(r3, simd::splat_u8x16(h1))) | (simd::eq_u8x16(p3, vf2) & simd::eq_u8x16(q3, vg2) & simd::eq_u8x16(r3, simd::splat_u8x16(h2))));
+        if simd::bitmask_u8x16(any) != 0 {
+            for 0..4 |lane| {
+                let off = at + lane * 16;
+                let p = simd::load_u8x16(s0, off); let q = simd::load_u8x16(s1, off); let r = simd::load_u8x16(s2, off);
+                let mask = simd::bitmask_u8x16((simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0) & simd::eq_u8x16(r, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1) & simd::eq_u8x16(r, simd::splat_u8x16(h1))) | (simd::eq_u8x16(p, vf2) & simd::eq_u8x16(q, vg2) & simd::eq_u8x16(r, simd::splat_u8x16(h2))));
+                if mask != 0 { return off + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+            }
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let p = simd::load_u8x16(s0, at); let q = simd::load_u8x16(s1, at); let r = simd::load_u8x16(s2, at);
+        let mask = simd::bitmask_u8x16((simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0) & simd::eq_u8x16(r, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1) & simd::eq_u8x16(r, simd::splat_u8x16(h1))) | (simd::eq_u8x16(p, vf2) & simd::eq_u8x16(q, vg2) & simd::eq_u8x16(r, simd::splat_u8x16(h2))));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        let p = s0[at]; let q = s1[at]; let r = s2[at];
+        if (p == f0 and q == g0 and r == h0) or (p == f1 and q == g1 and r == h1) or (p == f2 and q == g2 and r == h2) { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan_pair3(bytes: []u8, start: i64, d0: i64, d1: i64, d2: i64, f0: u8, g0: u8, h0: u8, f1: u8, g1: u8, h1: u8, f2: u8, g2: u8, h2: u8) -> i64 {
+    if d2 >= 0 { return scan_triple3(bytes, start, d0, d1, d2, f0, g0, h0, f1, g1, h1, f2, g2, h2); }
+    let length = mem::len(bytes);
+    if start < 0 or d0 >= length or d1 >= length { return length; }
+    let s0 = bytes[d0..length];
+    let s1 = bytes[d1..length];
+    let limit = minimum(mem::len(s0), mem::len(s1));
+    let vf0 = simd::splat_u8x16(f0); let vg0 = simd::splat_u8x16(g0);
+    let vf1 = simd::splat_u8x16(f1); let vg1 = simd::splat_u8x16(g1);
+    let vf2 = simd::splat_u8x16(f2); let vg2 = simd::splat_u8x16(g2);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let p0 = simd::load_u8x16(s0, at + 0); let q0 = simd::load_u8x16(s1, at + 0);
+        var any = (simd::eq_u8x16(p0, vf0) & simd::eq_u8x16(q0, vg0)) | (simd::eq_u8x16(p0, vf1) & simd::eq_u8x16(q0, vg1)) | (simd::eq_u8x16(p0, vf2) & simd::eq_u8x16(q0, vg2));
+        let p1 = simd::load_u8x16(s0, at + 16); let q1 = simd::load_u8x16(s1, at + 16);
+        any = any | ((simd::eq_u8x16(p1, vf0) & simd::eq_u8x16(q1, vg0)) | (simd::eq_u8x16(p1, vf1) & simd::eq_u8x16(q1, vg1)) | (simd::eq_u8x16(p1, vf2) & simd::eq_u8x16(q1, vg2)));
+        let p2 = simd::load_u8x16(s0, at + 32); let q2 = simd::load_u8x16(s1, at + 32);
+        any = any | ((simd::eq_u8x16(p2, vf0) & simd::eq_u8x16(q2, vg0)) | (simd::eq_u8x16(p2, vf1) & simd::eq_u8x16(q2, vg1)) | (simd::eq_u8x16(p2, vf2) & simd::eq_u8x16(q2, vg2)));
+        let p3 = simd::load_u8x16(s0, at + 48); let q3 = simd::load_u8x16(s1, at + 48);
+        any = any | ((simd::eq_u8x16(p3, vf0) & simd::eq_u8x16(q3, vg0)) | (simd::eq_u8x16(p3, vf1) & simd::eq_u8x16(q3, vg1)) | (simd::eq_u8x16(p3, vf2) & simd::eq_u8x16(q3, vg2)));
+        if simd::bitmask_u8x16(any) != 0 {
+            for 0..4 |lane| {
+                let off = at + lane * 16;
+                let p = simd::load_u8x16(s0, off); let q = simd::load_u8x16(s1, off);
+                let mask = simd::bitmask_u8x16((simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1)) | (simd::eq_u8x16(p, vf2) & simd::eq_u8x16(q, vg2)));
+                if mask != 0 { return off + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+            }
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let p = simd::load_u8x16(s0, at); let q = simd::load_u8x16(s1, at);
+        let mask = simd::bitmask_u8x16((simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1)) | (simd::eq_u8x16(p, vf2) & simd::eq_u8x16(q, vg2)));
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        let p = s0[at]; let q = s1[at];
+        if (p == f0 and q == g0) or (p == f1 and q == g1) or (p == f2 and q == g2) { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan_pair4(bytes: []u8, start: i64, d0: i64, d1: i64, d2: i64, f0: u8, g0: u8, h0: u8, f1: u8, g1: u8, h1: u8, f2: u8, g2: u8, h2: u8, f3: u8, g3: u8, h3: u8) -> i64 {
+    let length = mem::len(bytes);
+    if start < 0 or d0 >= length or d1 >= length { return length; }
+    let s0 = bytes[d0..length];
+    let s1 = bytes[d1..length];
+    var limit = minimum(mem::len(s0), mem::len(s1));
+    var d2_safe: i64 = 0;
+    if d2 >= 0 {
+        if d2 >= length { return length; }
+        d2_safe = d2;
+        if length - d2 < limit { limit = length - d2; }
+    }
+    let s2 = bytes[d2_safe..length];
+    let vf0 = simd::splat_u8x16(f0); let vg0 = simd::splat_u8x16(g0);
+    let vf1 = simd::splat_u8x16(f1); let vg1 = simd::splat_u8x16(g1);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let p0 = simd::load_u8x16(s0, at + 0); let q0 = simd::load_u8x16(s1, at + 0);
+        var any = (simd::eq_u8x16(p0, vf0) & simd::eq_u8x16(q0, vg0)) | (simd::eq_u8x16(p0, vf1) & simd::eq_u8x16(q0, vg1));
+        any = any | (simd::eq_u8x16(p0, simd::splat_u8x16(f2)) & simd::eq_u8x16(q0, simd::splat_u8x16(g2)));
+        any = any | (simd::eq_u8x16(p0, simd::splat_u8x16(f3)) & simd::eq_u8x16(q0, simd::splat_u8x16(g3)));
+        let p1 = simd::load_u8x16(s0, at + 16); let q1 = simd::load_u8x16(s1, at + 16);
+        any = any | (simd::eq_u8x16(p1, vf0) & simd::eq_u8x16(q1, vg0)) | (simd::eq_u8x16(p1, vf1) & simd::eq_u8x16(q1, vg1));
+        any = any | (simd::eq_u8x16(p1, simd::splat_u8x16(f2)) & simd::eq_u8x16(q1, simd::splat_u8x16(g2)));
+        any = any | (simd::eq_u8x16(p1, simd::splat_u8x16(f3)) & simd::eq_u8x16(q1, simd::splat_u8x16(g3)));
+        let p2 = simd::load_u8x16(s0, at + 32); let q2 = simd::load_u8x16(s1, at + 32);
+        any = any | (simd::eq_u8x16(p2, vf0) & simd::eq_u8x16(q2, vg0)) | (simd::eq_u8x16(p2, vf1) & simd::eq_u8x16(q2, vg1));
+        any = any | (simd::eq_u8x16(p2, simd::splat_u8x16(f2)) & simd::eq_u8x16(q2, simd::splat_u8x16(g2)));
+        any = any | (simd::eq_u8x16(p2, simd::splat_u8x16(f3)) & simd::eq_u8x16(q2, simd::splat_u8x16(g3)));
+        let p3 = simd::load_u8x16(s0, at + 48); let q3 = simd::load_u8x16(s1, at + 48);
+        any = any | (simd::eq_u8x16(p3, vf0) & simd::eq_u8x16(q3, vg0)) | (simd::eq_u8x16(p3, vf1) & simd::eq_u8x16(q3, vg1));
+        any = any | (simd::eq_u8x16(p3, simd::splat_u8x16(f2)) & simd::eq_u8x16(q3, simd::splat_u8x16(g2)));
+        any = any | (simd::eq_u8x16(p3, simd::splat_u8x16(f3)) & simd::eq_u8x16(q3, simd::splat_u8x16(g3)));
+        if simd::bitmask_u8x16(any) != 0 {
+            for 0..4 |lane| {
+                let off = at + lane * 16;
+                let p = simd::load_u8x16(s0, off); let q = simd::load_u8x16(s1, off);
+                var hit = (simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1));
+                hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f2)) & simd::eq_u8x16(q, simd::splat_u8x16(g2)));
+                hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f3)) & simd::eq_u8x16(q, simd::splat_u8x16(g3)));
+                if d2 >= 0 and simd::bitmask_u8x16(hit) != 0 {
+                    let r = simd::load_u8x16(s2, off);
+                    hit = (simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0) & simd::eq_u8x16(r, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1) & simd::eq_u8x16(r, simd::splat_u8x16(h1)));
+                    hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f2)) & simd::eq_u8x16(q, simd::splat_u8x16(g2)) & simd::eq_u8x16(r, simd::splat_u8x16(h2)));
+                    hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f3)) & simd::eq_u8x16(q, simd::splat_u8x16(g3)) & simd::eq_u8x16(r, simd::splat_u8x16(h3)));
+                }
+                let mask = simd::bitmask_u8x16(hit);
+                if mask != 0 { return off + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+            }
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let p = simd::load_u8x16(s0, at); let q = simd::load_u8x16(s1, at);
+        var hit = (simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1));
+        hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f2)) & simd::eq_u8x16(q, simd::splat_u8x16(g2)));
+        hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f3)) & simd::eq_u8x16(q, simd::splat_u8x16(g3)));
+        if d2 >= 0 and simd::bitmask_u8x16(hit) != 0 {
+            let r = simd::load_u8x16(s2, at);
+            hit = (simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0) & simd::eq_u8x16(r, simd::splat_u8x16(h0))) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1) & simd::eq_u8x16(r, simd::splat_u8x16(h1)));
+            hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f2)) & simd::eq_u8x16(q, simd::splat_u8x16(g2)) & simd::eq_u8x16(r, simd::splat_u8x16(h2)));
+            hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(f3)) & simd::eq_u8x16(q, simd::splat_u8x16(g3)) & simd::eq_u8x16(r, simd::splat_u8x16(h3)));
+        }
+        let mask = simd::bitmask_u8x16(hit);
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        let p = s0[at]; let q = s1[at];
+        if d2 >= 0 {
+            let r = s2[at];
+            if (p == f0 and q == g0 and r == h0) or (p == f1 and q == g1 and r == h1) or (p == f2 and q == g2 and r == h2) or (p == f3 and q == g3 and r == h3) { return at; }
+        } else {
+            if (p == f0 and q == g0) or (p == f1 and q == g1) or (p == f2 and q == g2) or (p == f3 and q == g3) { return at; }
+        }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn scan_pair4_fold(bytes: []u8, start: i64, d0: i64, d1: i64, f0: u8, g0: u8, f1: u8, g1: u8, f2: u8, g2: u8, f3: u8, g3: u8) -> i64 {
+    let length = mem::len(bytes);
+    if start < 0 or d0 >= length or d1 >= length { return length; }
+    let s0 = bytes[d0..length];
+    let s1 = bytes[d1..length];
+    let limit = minimum(mem::len(s0), mem::len(s1));
+    let v32 = simd::splat_u8x16(32);
+    let cf0 = lower(f0) | 32; let cg0 = lower(g0) | 32;
+    let cf1 = lower(f1) | 32; let cg1 = lower(g1) | 32;
+    let cf2 = lower(f2) | 32; let cg2 = lower(g2) | 32;
+    let cf3 = lower(f3) | 32; let cg3 = lower(g3) | 32;
+    let vf0 = simd::splat_u8x16(cf0); let vg0 = simd::splat_u8x16(cg0);
+    let vf1 = simd::splat_u8x16(cf1); let vg1 = simd::splat_u8x16(cg1);
+    var at = start;
+    while at >= 0 and limit - at >= 64 {
+        let p0 = simd::load_u8x16(s0, at + 0) | v32; let q0 = simd::load_u8x16(s1, at + 0) | v32;
+        var any = (simd::eq_u8x16(p0, vf0) & simd::eq_u8x16(q0, vg0)) | (simd::eq_u8x16(p0, vf1) & simd::eq_u8x16(q0, vg1));
+        any = any | (simd::eq_u8x16(p0, simd::splat_u8x16(cf2)) & simd::eq_u8x16(q0, simd::splat_u8x16(cg2)));
+        any = any | (simd::eq_u8x16(p0, simd::splat_u8x16(cf3)) & simd::eq_u8x16(q0, simd::splat_u8x16(cg3)));
+        let p1 = simd::load_u8x16(s0, at + 16) | v32; let q1 = simd::load_u8x16(s1, at + 16) | v32;
+        any = any | (simd::eq_u8x16(p1, vf0) & simd::eq_u8x16(q1, vg0)) | (simd::eq_u8x16(p1, vf1) & simd::eq_u8x16(q1, vg1));
+        any = any | (simd::eq_u8x16(p1, simd::splat_u8x16(cf2)) & simd::eq_u8x16(q1, simd::splat_u8x16(cg2)));
+        any = any | (simd::eq_u8x16(p1, simd::splat_u8x16(cf3)) & simd::eq_u8x16(q1, simd::splat_u8x16(cg3)));
+        let p2 = simd::load_u8x16(s0, at + 32) | v32; let q2 = simd::load_u8x16(s1, at + 32) | v32;
+        any = any | (simd::eq_u8x16(p2, vf0) & simd::eq_u8x16(q2, vg0)) | (simd::eq_u8x16(p2, vf1) & simd::eq_u8x16(q2, vg1));
+        any = any | (simd::eq_u8x16(p2, simd::splat_u8x16(cf2)) & simd::eq_u8x16(q2, simd::splat_u8x16(cg2)));
+        any = any | (simd::eq_u8x16(p2, simd::splat_u8x16(cf3)) & simd::eq_u8x16(q2, simd::splat_u8x16(cg3)));
+        let p3 = simd::load_u8x16(s0, at + 48) | v32; let q3 = simd::load_u8x16(s1, at + 48) | v32;
+        any = any | (simd::eq_u8x16(p3, vf0) & simd::eq_u8x16(q3, vg0)) | (simd::eq_u8x16(p3, vf1) & simd::eq_u8x16(q3, vg1));
+        any = any | (simd::eq_u8x16(p3, simd::splat_u8x16(cf2)) & simd::eq_u8x16(q3, simd::splat_u8x16(cg2)));
+        any = any | (simd::eq_u8x16(p3, simd::splat_u8x16(cf3)) & simd::eq_u8x16(q3, simd::splat_u8x16(cg3)));
+        if simd::bitmask_u8x16(any) != 0 {
+            for 0..4 |lane| {
+                let off = at + lane * 16;
+                let p = simd::load_u8x16(s0, off) | v32; let q = simd::load_u8x16(s1, off) | v32;
+                var hit = (simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1));
+                hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(cf2)) & simd::eq_u8x16(q, simd::splat_u8x16(cg2)));
+                hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(cf3)) & simd::eq_u8x16(q, simd::splat_u8x16(cg3)));
+                let mask = simd::bitmask_u8x16(hit);
+                if mask != 0 { return off + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+            }
+        }
+        at = at + 64;
+    }
+    while at >= 0 and limit - at >= 16 {
+        let p = simd::load_u8x16(s0, at) | v32; let q = simd::load_u8x16(s1, at) | v32;
+        var hit = (simd::eq_u8x16(p, vf0) & simd::eq_u8x16(q, vg0)) | (simd::eq_u8x16(p, vf1) & simd::eq_u8x16(q, vg1));
+        hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(cf2)) & simd::eq_u8x16(q, simd::splat_u8x16(cg2)));
+        hit = hit | (simd::eq_u8x16(p, simd::splat_u8x16(cf3)) & simd::eq_u8x16(q, simd::splat_u8x16(cg3)));
+        let mask = simd::bitmask_u8x16(hit);
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(cast<u64>(mask))); }
+        at = at + 16;
+    }
+    while at >= 0 and at < limit {
+        let p = s0[at] | 32; let q = s1[at] | 32;
+        if (p == cf0 and q == cg0) or (p == cf1 and q == cg1) or (p == cf2 and q == cg2) or (p == cf3 and q == cg3) { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn multi_pair_next(mp: MultiPair, bytes: []u8, start: i64) -> i64 {
+    if mp.min_len == 1 {
+        if mp.fold { return scan4_fold(bytes, start, mp.f[0], mp.f[1], mp.f[2], mp.f[3]); }
+        if mp.count == 2 { return scan2(bytes, start, mp.f[0], mp.f[1]); }
+        if mp.count == 3 { return scan3(bytes, start, mp.f[0], mp.f[1], mp.f[2]); }
+        return scan4(bytes, start, mp.f[0], mp.f[1], mp.f[2], mp.f[3]);
+    }
+    if mp.fold { return scan_pair4_fold(bytes, start, mp.d0, mp.d1, mp.f[0], mp.g[0], mp.f[1], mp.g[1], mp.f[2], mp.g[2], mp.f[3], mp.g[3]); }
+    if mp.count == 2 { return scan_pair2(bytes, start, mp.d0, mp.d1, mp.f[0], mp.g[0], mp.f[1], mp.g[1]); }
+    if mp.count == 3 { return scan_pair3(bytes, start, mp.d0, mp.d1, mp.d2, mp.f[0], mp.g[0], mp.h[0], mp.f[1], mp.g[1], mp.h[1], mp.f[2], mp.g[2], mp.h[2]); }
+    return scan_pair4(bytes, start, mp.d0, mp.d1, mp.d2, mp.f[0], mp.g[0], mp.h[0], mp.f[1], mp.g[1], mp.h[1], mp.f[2], mp.g[2], mp.h[2], mp.f[3], mp.g[3], mp.h[3]);
+}
+
+fn verify_strings_at(items: array::Array<string::String>, bytes: []u8, at: i64, fold: bool) -> bool {
+    for 0..items.len() |i| {
+        if items.at(i) |item| {
+            if literal_equal(bytes, at, item.as_bytes(), fold) { return true; }
+        }
+    }
+    return false;
+}
+
+fn multi_pair_scan_strings(mp: MultiPair, items: array::Array<string::String>, bytes: []u8, start: i64) -> i64 {
+    let length = mem::len(bytes);
+    if start < 0 or start >= length or mp.count < 2 or mp.min_len <= 0 { return length; }
+    var at = start;
+    while at < length {
+        at = multi_pair_next(mp, bytes, at);
+        if at >= length { return length; }
+        if verify_strings_at(items, bytes, at, mp.fold) { return at; }
+        at = at + 1;
+    }
+    return length;
+}

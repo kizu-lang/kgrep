@@ -1,0 +1,87 @@
+import std::array;
+import std::mem;
+
+struct DfaState { offset: i64, count: i64, accept: bool, hash: u64 }
+struct DfaCache { states: array::Array<DfaState>, members: array::Array<i64>, edges: array::Array<i64>, slots: array::Array<i64>, disabled: bool }
+fn dfa_new(a: Allocator) -> DfaCache { return DfaCache { states: array::new_alloc<DfaState>(a), members: array::new_alloc<i64>(a), edges: array::new_alloc<i64>(a), slots: array::new_alloc<i64>(a), disabled: false }; }
+pub fn (move self: DfaCache) deinit(a: Allocator) -> void { self.states.deinit(a); self.members.deinit(a); self.edges.deinit(a); self.slots.deinit(a); return; }
+fn dfa_eligible(regex: Regex) -> bool {
+    if regex.assertions { return false; }
+    for 0..regex.code.len() |i| { let op = regex.code.get_or_panic(i).op; if op == Op::Begin or op == Op::End { return false; } }
+    return true;
+}
+fn intern_dfa(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache) -> Failure!i64 {
+    vm.active.clear(a);
+    var hash: u64 = 0;
+    var accept = false;
+    for 0..regex.code.len() |i| {
+        let op = regex.code.get_or_panic(i).op;
+        if vm.seen.get_or_panic(i) == vm.generation and (op == Op::Class or op == Op::Accept) {
+            try vm.active.push_alloc(a, ThreadState { pc: i, start: 0 });
+            hash = ((hash << 5) ^ (hash >> 59)) ^ cast<u64>(i + 1);
+            if op == Op::Accept { accept = true; }
+        }
+    }
+    if cache.slots.len() == 0 { for 0..1024 |_| { try cache.slots.push_alloc(a, -1); } }
+    var slot = cast<i64>(hash & 1023);
+    while cache.slots.get_or_panic(slot) >= 0 {
+        let id = cache.slots.get_or_panic(slot); let state = cache.states.get_or_panic(id);
+        if state.hash == hash and state.count == vm.active.len() {
+            var equal_set = true;
+            for 0..state.count |i| { if cache.members.get_or_panic(state.offset + i) != vm.active.get_or_panic(i).pc { equal_set = false; break; } }
+            if equal_set { return id; }
+        }
+        slot = (slot + 1) % 1024;
+    }
+    if cache.states.len() >= 256 or cache.members.len() + vm.active.len() > 131072 { cache.disabled = true; return -1; }
+    let id = cache.states.len(); let offset = cache.members.len();
+    for 0..vm.active.len() |i| { try cache.members.push_alloc(a, vm.active.get_or_panic(i).pc); }
+    try cache.states.push_alloc(a, DfaState { offset: offset, count: vm.active.len(), accept: accept, hash: hash });
+    for 0..256 |_| { try cache.edges.push_alloc(a, -1); }
+    try cache.slots.set(slot, id); return id;
+}
+fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes: []u8) -> Failure!bool {
+    return regex_has_from(a, regex, var vm, var cache, bytes, 0, false);
+}
+fn regex_has_from(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes: []u8, start_at: i64, skip_req: bool) -> Failure!bool {
+    if regex.start < 0 { return false; }
+    if !skip_req and !required_present(regex, bytes, start_at) { return false; }
+    if cache.disabled or !regex.dfa_ok { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
+    while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
+    if cache.states.len() == 0 {
+        vm.generation = vm.generation + 1; vm.next.clear(a);
+        try closure(a, regex, var vm, ThreadState { pc: regex.start, start: 0 }, bytes, 0, true);
+        let _ = try intern_dfa(a, regex, var vm, var cache);
+    }
+    var state = 0;
+    if cache.states.get_or_panic(state).accept { return true; }
+    let length = mem::len(bytes);
+    var at = start_at;
+    var prefiltered = start_at > 0;
+    while at < length {
+        if state == 0 {
+            if prefiltered { prefiltered = false; }
+            else { at = regex_candidate(regex, bytes, at); if at >= length { return false; } }
+        }
+        let edge = state * 256 + cast<i64>(bytes[at]);
+        var next = cache.edges.get_or_panic(edge);
+        if next < 0 {
+            vm.generation = vm.generation + 1; vm.next.clear(a);
+            let set = cache.states.get_or_panic(state);
+            for 0..set.count |i| {
+                let instruction = regex.code.get_or_panic(cache.members.get_or_panic(set.offset + i));
+                if instruction.op == Op::Class and has_bit(instruction.bits, bytes[at]) {
+                    try closure(a, regex, var vm, ThreadState { pc: instruction.x, start: 0 }, bytes, at + 1, true);
+                }
+            }
+            try closure(a, regex, var vm, ThreadState { pc: regex.start, start: 0 }, bytes, at + 1, true);
+            next = try intern_dfa(a, regex, var vm, var cache);
+            if next < 0 { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
+            try cache.edges.set(edge, next);
+        }
+        state = next;
+        if cache.states.get_or_panic(state).accept { return true; }
+        at = at + 1;
+    }
+    return false;
+}

@@ -1,0 +1,46 @@
+import std::io;
+import std::mem;
+import std::process;
+
+fn main() -> io::Error!process::ExitStatus {
+    let handle = io::blocking();
+    if run_cli(handle) |code| { return process::ExitStatus::Specific(code); }
+    else |failure| {
+        try io::write_stderr(handle, "kgrep: "); try io::write_stderr_line(handle, failure_message(failure));
+        return process::ExitStatus::Specific(2);
+    }
+}
+fn run_cli(handle: Io) -> Failure!u8 {
+    let a = mem::page_allocator();
+    var options = options_new(a); errdefer options.deinit(a);
+    try parse_arguments(handle, a, var options);
+    if options.version {
+        try io::write_stdout_line(handle, "kgrep 0.1.0 (Kizu v0.34.0) — 0 unsafe, 0 C, 0 PCRE2 | safe 128-bit SIMD + parallel d_type walker");
+        options.deinit(a); return 0;
+    }
+    if options.help { try print_help(handle); options.deinit(a); return 0; }
+    return execute(handle, a, move options);
+}
+fn print_help(handle: Io) -> io::Error!void {
+    try io::write_stdout_line(handle, "Usage: kgrep [OPTIONS] PATTERN [PATH ...]");
+    try io::write_stdout_line(handle, "       kgrep [OPTIONS] -e PATTERN ... [PATH ...]");
+    try io::write_stdout_line(handle, "  -e, --regexp PATTERN       -f, --file FILE          -F, --fixed-strings");
+    try io::write_stdout_line(handle, "  -i, --ignore-case          -s, --case-sensitive     -S, --smart-case");
+    try io::write_stdout_line(handle, "  -w, --word-regexp          -x, --line-regexp        -v, --invert-match");
+    try io::write_stdout_line(handle, "  -n, --line-number          -N, --no-line-number     --column");
+    try io::write_stdout_line(handle, "  -b, --byte-offset          -H, --with-filename      -I, --no-filename");
+    try io::write_stdout_line(handle, "  -l, --files-with-matches   --files-without-match    --files");
+    try io::write_stdout_line(handle, "  -c, --count               --count-matches          -q, --quiet");
+    try io::write_stdout_line(handle, "  -o, --only-matching        -m, --max-count NUM      --json --vimgrep");
+    try io::write_stdout_line(handle, "  -A, --after-context NUM    -B, --before-context NUM -C, --context NUM");
+    try io::write_stdout_line(handle, "      --heading --no-heading --color never|auto|always -0, --null");
+    try io::write_stdout_line(handle, "  -g, --glob GLOB            --iglob GLOB             -t TYPE -T TYPE");
+    try io::write_stdout_line(handle, "  -., --hidden              -u / -uu / -uuu          --no-ignore");
+    try io::write_stdout_line(handle, "      --no-ignore-vcs --no-ignore-dot --no-ignore-global --no-ignore-parent");
+    try io::write_stdout_line(handle, "  -L, --follow               --max-depth NUM          --one-file-system");
+    try io::write_stdout_line(handle, "  -a, --text                 -z, --search-zip (gzip)   -j, --threads NUM");
+    try io::write_stdout_line(handle, "      --sort path|none       --sortr path             --line-buffered");
+    try io::write_stdout_line(handle, "      --no-config            -V, --version            -h, --help");
+    try io::write_stdout_line(handle, "Use - as a path to search stdin. Exit status: 0 match, 1 no match, 2 error.");
+    return;
+}

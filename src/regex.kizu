@@ -1,0 +1,322 @@
+import std::array;
+import std::mem;
+import std::string;
+
+enum RKind { Empty, Class, Concat, Alt, Repeat, Begin, End, Boundary, NotBoundary }
+struct RNode { kind: RKind, left: i64, right: i64, lo: i64, hi: i64, lazy: bool, bits: [4]u64 }
+struct Parser { source: []u8, at: i64, fold: bool, nodes: array::Array<RNode>, depth: i64 }
+enum Op { Class, Split, Begin, End, Boundary, NotBoundary, WordStart, WordEnd, Accept }
+struct Inst { op: Op, x: i64, y: i64, bits: [4]u64 }
+struct Regex {
+    code: array::Array<Inst>, start: i64, first: [3]u8, first_count: i64, assertions: bool, dfa_ok: bool,
+    prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span,
+    prefix_fold: bool, required_fold: bool,
+    prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, chunk_prefilter: i64,
+}
+struct Span { start: i64, end: i64 }
+struct ThreadState { pc: i64, start: i64 }
+struct Vm {
+    active: array::Array<ThreadState>, next: array::Array<ThreadState>, stack: array::Array<ThreadState>,
+    seen: array::Array<i64>, generation: i64,
+}
+
+pub fn (move self: Parser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
+pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); self.prefix.deinit(a); self.required.deinit(a); self.prefix_alts.deinit(a); return; }
+pub fn (move self: Vm) deinit(a: Allocator) -> void { self.active.deinit(a); self.next.deinit(a); self.stack.deinit(a); self.seen.deinit(a); return; }
+fn vm_new(a: Allocator) -> Vm {
+    return Vm { active: array::new_alloc<ThreadState>(a), next: array::new_alloc<ThreadState>(a), stack: array::new_alloc<ThreadState>(a), seen: array::new_alloc<i64>(a), generation: 0 };
+}
+fn empty_node(kind: RKind) -> RNode { return RNode { kind: kind, left: -1, right: -1, lo: 0, hi: 0, lazy: false, bits: [4]u64{} }; }
+fn set_bit(var bits: [4]u64, b: u8) -> void { let i = cast<i64>(b) / 64; bits[i] = bits[i] | (cast<u64>(1) << cast<u64>(b % 64)); return; }
+fn has_bit(bits: [4]u64, b: u8) -> bool { return (bits[cast<i64>(b) / 64] & (cast<u64>(1) << cast<u64>(b % 64))) != 0; }
+fn add_class_byte(var bits: [4]u64, b: u8, fold: bool) -> void { set_bit(var bits, b); if fold { set_bit(var bits, lower(b)); set_bit(var bits, upper(b)); } return; }
+fn node_push(a: Allocator, var p: Parser, node: RNode) -> Failure!i64 {
+    if p.nodes.len() >= 4096 { return AppError::RegexLimit; }
+    let index = p.nodes.len(); try p.nodes.push_alloc(a, node); return index;
+}
+fn combined(a: Allocator, var p: Parser, kind: RKind, left: i64, right: i64) -> Failure!i64 {
+    var node = empty_node(kind); node.left = left; node.right = right; return node_push(a, var p, node);
+}
+fn peek(p: Parser, b: u8) -> bool { return p.at < mem::len(p.source) and p.source[p.at] == b; }
+fn hex_digit(b: u8) -> AppError!u8 {
+    if b >= '0' and b <= '9' { return b - '0'; }
+    let c = lower(b); if c >= 'a' and c <= 'f' { return c - 'a' + 10; }
+    return AppError::InvalidRegex;
+}
+fn escaped(var p: Parser, in_class: bool) -> Failure!RNode {
+    if p.at == mem::len(p.source) { return AppError::InvalidRegex; }
+    let b = p.source[p.at]; p.at = p.at + 1;
+    if !in_class and (b == 'b' or b == 'B') { if b == 'b' { return empty_node(RKind::Boundary); } return empty_node(RKind::NotBoundary); }
+    var node = empty_node(RKind::Class);
+    if b == 'd' or b == 'D' or b == 'w' or b == 'W' or b == 's' or b == 'S' {
+        for 0..256 |i| {
+            let c = cast<u8>(i);
+            var found = false;
+            if lower(b) == 'd' { found = c >= '0' and c <= '9'; }
+            if lower(b) == 'w' { found = word(c); }
+            if lower(b) == 's' { found = c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 11 or c == 12; }
+            if b >= 'A' and b <= 'Z' { found = !found; }
+            if found { set_bit(var node.bits, c); }
+        }
+    } else {
+        var value = b;
+        if b == 'n' { value = '\n'; }
+        else if b == 'r' { value = '\r'; }
+        else if b == 't' { value = '\t'; }
+        else if b == 'b' and in_class { value = 8; }
+        else if b == 'x' {
+            if mem::len(p.source) - p.at < 2 { return AppError::InvalidRegex; }
+            value = (try hex_digit(p.source[p.at])) * 16 + (try hex_digit(p.source[p.at + 1])); p.at = p.at + 2;
+        } else if word(b) { return AppError::InvalidRegex; }
+        add_class_byte(var node.bits, value, p.fold);
+    }
+    return node;
+}
+fn single_class_byte(node: RNode) -> ?u8 {
+    var value: ?u8 = null;
+    for 0..256 |i| { if has_bit(node.bits, cast<u8>(i)) { if value != null { return null; } value = cast<u8>(i); } }
+    return value;
+}
+fn class_element(var p: Parser) -> Failure!RNode {
+    if p.at == mem::len(p.source) { return AppError::InvalidRegex; }
+    let b = p.source[p.at]; p.at = p.at + 1;
+    if b == '\\' { return escaped(var p, true); }
+    var node = empty_node(RKind::Class); set_bit(var node.bits, b); return node;
+}
+fn parse_class(var p: Parser) -> Failure!RNode {
+    var node = empty_node(RKind::Class);
+    var negate = false;
+    if peek(p, '^') { negate = true; p.at = p.at + 1; }
+    var first = true;
+    while p.at < mem::len(p.source) and (first or !peek(p, ']')) {
+        first = false;
+        let left = try class_element(var p);
+        if peek(p, '-') and p.at + 1 < mem::len(p.source) and p.source[p.at + 1] != ']' {
+            p.at = p.at + 1;
+            let right = try class_element(var p);
+            let lo = single_class_byte(left) orelse return AppError::InvalidRegex;
+            let hi = single_class_byte(right) orelse return AppError::InvalidRegex;
+            if hi < lo { return AppError::InvalidRegex; }
+            for cast<i64>(lo)..cast<i64>(hi) + 1 |i| { add_class_byte(var node.bits, cast<u8>(i), p.fold); }
+        } else {
+            for 0..256 |i| { if has_bit(left.bits, cast<u8>(i)) { add_class_byte(var node.bits, cast<u8>(i), p.fold); } }
+        }
+    }
+    if !peek(p, ']') { return AppError::InvalidRegex; }
+    p.at = p.at + 1;
+    if negate { for 0..4 |i| { node.bits[i] = ~node.bits[i]; } }
+    return node;
+}
+fn parse_atom(a: Allocator, var p: Parser) -> Failure!i64 {
+    if p.at == mem::len(p.source) { return AppError::InvalidRegex; }
+    let b = p.source[p.at]; p.at = p.at + 1;
+    if b == '(' {
+        p.depth = p.depth + 1;
+        if p.depth > 64 { return AppError::RegexLimit; }
+        if peek(p, '?') {
+            p.at = p.at + 1;
+            if peek(p, ':') { p.at = p.at + 1; }
+            else if peek(p, 'i') {
+                p.at = p.at + 1;
+                if !peek(p, ')') { return AppError::InvalidRegex; }
+                p.at = p.at + 1; p.fold = true; p.depth = p.depth - 1;
+                return node_push(a, var p, empty_node(RKind::Empty));
+            } else { return AppError::InvalidRegex; }
+        }
+        let result = try parse_alt(a, var p);
+        if !peek(p, ')') { return AppError::InvalidRegex; }
+        p.at = p.at + 1; p.depth = p.depth - 1;
+        return result;
+    }
+    if b == '[' { let node = try parse_class(var p); return node_push(a, var p, node); }
+    if b == '\\' { let node = try escaped(var p, false); return node_push(a, var p, node); }
+    if b == '^' { return node_push(a, var p, empty_node(RKind::Begin)); }
+    if b == '$' { return node_push(a, var p, empty_node(RKind::End)); }
+    if b == '*' or b == '+' or b == '?' or b == '{' or b == ')' { return AppError::InvalidRegex; }
+    var node = empty_node(RKind::Class);
+    if b == '.' { for 0..256 |i| { if i != 10 { set_bit(var node.bits, cast<u8>(i)); } } }
+    else { add_class_byte(var node.bits, b, p.fold); }
+    return node_push(a, var p, node);
+}
+fn parse_repeat(a: Allocator, var p: Parser) -> Failure!i64 {
+    let atom = try parse_atom(a, var p);
+    if p.at == mem::len(p.source) { return atom; }
+    let b = p.source[p.at];
+    var node = empty_node(RKind::Repeat); node.left = atom;
+    if b == '*' { node.lo = 0; node.hi = -1; p.at = p.at + 1; }
+    else if b == '+' { node.lo = 1; node.hi = -1; p.at = p.at + 1; }
+    else if b == '?' { node.lo = 0; node.hi = 1; p.at = p.at + 1; }
+    else if b == '{' {
+        p.at = p.at + 1; let start = p.at;
+        while p.at < mem::len(p.source) and p.source[p.at] >= '0' and p.source[p.at] <= '9' { p.at = p.at + 1; }
+        node.lo = try number(p.source[start..p.at]); node.hi = node.lo;
+        if peek(p, ',') {
+            p.at = p.at + 1; let second = p.at;
+            while p.at < mem::len(p.source) and p.source[p.at] >= '0' and p.source[p.at] <= '9' { p.at = p.at + 1; }
+            if second == p.at { node.hi = -1; } else { node.hi = try number(p.source[second..p.at]); }
+        }
+        if !peek(p, '}') or (node.hi >= 0 and node.hi < node.lo) { return AppError::InvalidRegex; }
+        if node.lo > 1000 or node.hi > 1000 { return AppError::RegexLimit; }
+        p.at = p.at + 1;
+    } else { return atom; }
+    if peek(p, '?') { node.lazy = true; p.at = p.at + 1; }
+    return node_push(a, var p, node);
+}
+fn parse_concat(a: Allocator, var p: Parser) -> Failure!i64 {
+    var result = try node_push(a, var p, empty_node(RKind::Empty));
+    while p.at < mem::len(p.source) and !peek(p, ')') and !peek(p, '|') {
+        let child = try parse_repeat(a, var p);
+        result = try combined(a, var p, RKind::Concat, result, child);
+    }
+    return result;
+}
+fn parse_alt(a: Allocator, var p: Parser) -> Failure!i64 {
+    var result = try parse_concat(a, var p);
+    while peek(p, '|') { p.at = p.at + 1; let right = try parse_concat(a, var p); result = try combined(a, var p, RKind::Alt, result, right); }
+    return result;
+}
+fn emit(a: Allocator, var regex: Regex, op: Op, x: i64, y: i64, bits: [4]u64) -> Failure!i64 {
+    if regex.code.len() >= 8192 { return AppError::RegexLimit; }
+    let index = regex.code.len(); try regex.code.push_alloc(a, Inst { op: op, x: x, y: y, bits: bits }); return index;
+}
+fn compile_node(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, at: i64, next: i64, depth: i64) -> Failure!i64 {
+    if depth > 4096 { return AppError::RegexLimit; }
+    let n = nodes.get_or_panic(at);
+    if n.kind == RKind::Empty { return next; }
+    if n.kind == RKind::Concat { let right = try compile_node(a, var regex, nodes, n.right, next, depth + 1); return compile_node(a, var regex, nodes, n.left, right, depth + 1); }
+    if n.kind == RKind::Alt {
+        let left = try compile_node(a, var regex, nodes, n.left, next, depth + 1);
+        let right = try compile_node(a, var regex, nodes, n.right, next, depth + 1);
+        return emit(a, var regex, Op::Split, left, right, n.bits);
+    }
+    if n.kind == RKind::Repeat {
+        var result = next;
+        if n.hi < 0 {
+            let split = try emit(a, var regex, Op::Split, 0, 0, n.bits);
+            let child = try compile_node(a, var regex, nodes, n.left, split, depth + 1);
+            var instruction = Inst { op: Op::Split, x: child, y: next, bits: n.bits };
+            if n.lazy { instruction.x = next; instruction.y = child; }
+            try regex.code.set(split, instruction); result = split;
+        } else {
+            for n.lo..n.hi |_| {
+                let child = try compile_node(a, var regex, nodes, n.left, result, depth + 1);
+                if n.lazy { result = try emit(a, var regex, Op::Split, result, child, n.bits); }
+                else { result = try emit(a, var regex, Op::Split, child, result, n.bits); }
+            }
+        }
+        for 0..n.lo |_| { result = try compile_node(a, var regex, nodes, n.left, result, depth + 1); }
+        return result;
+    }
+    var op = Op::Class;
+    if n.kind == RKind::Begin { op = Op::Begin; }
+    if n.kind == RKind::End { op = Op::End; }
+    if n.kind == RKind::Boundary { op = Op::Boundary; regex.assertions = true; }
+    if n.kind == RKind::NotBoundary { op = Op::NotBoundary; regex.assertions = true; }
+    return emit(a, var regex, op, next, 0, n.bits);
+}
+fn regex_new(a: Allocator) -> Regex {
+    return Regex {
+        code: array::new_alloc<Inst>(a), start: -1, first: [3]u8{}, first_count: 0, assertions: false, dfa_ok: false,
+        prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 },
+        prefix_fold: false, required_fold: false,
+        prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), chunk_prefilter: 0,
+    };
+}
+fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: bool, words: bool) -> Failure!void {
+    var p = Parser { source: pattern, at: 0, fold: fold, nodes: array::new_alloc<RNode>(a), depth: 0 };
+    defer p.deinit(a);
+    let root = try parse_alt(a, var p);
+    if p.at != mem::len(pattern) { return AppError::InvalidRegex; }
+    try extract_literals(a, var regex, p.nodes, root);
+    var next = try emit(a, var regex, Op::Accept, 0, 0, [4]u64{});
+    if whole { next = try emit(a, var regex, Op::End, next, 0, [4]u64{}); }
+    if words { next = try emit(a, var regex, Op::WordEnd, next, 0, [4]u64{}); regex.assertions = true; }
+    var start = try compile_node(a, var regex, p.nodes, root, next, 0);
+    if words { start = try emit(a, var regex, Op::WordStart, start, 0, [4]u64{}); }
+    if whole { start = try emit(a, var regex, Op::Begin, start, 0, [4]u64{}); }
+    if regex.start < 0 { regex.start = start; }
+    else { let previous = regex.start; regex.start = try emit(a, var regex, Op::Split, previous, start, [4]u64{}); }
+    regex.dfa_ok = dfa_eligible(regex);
+    return;
+}
+fn extract_first(a: Allocator, var regex: Regex) -> Failure!void {
+    if regex.start < 0 { return; }
+    finalize_regex_prefilter(var regex);
+    var pending = array::new_alloc<i64>(a); defer pending.deinit(a);
+    var visited = array::new_alloc<bool>(a); defer visited.deinit(a);
+    for 0..regex.code.len() |_| { try visited.push_alloc(a, false); }
+    try pending.push_alloc(a, regex.start);
+    var bits = [4]u64{};
+    while pending.pop() |pc| {
+        if visited.get_or_panic(pc) { continue; }
+        try visited.set(pc, true);
+        let instruction = regex.code.get_or_panic(pc);
+        if instruction.op == Op::Accept { regex.first_count = 0; return; }
+        if instruction.op == Op::Class { for 0..4 |i| { bits[i] = bits[i] | instruction.bits[i]; } }
+        else { try pending.push_alloc(a, instruction.x); if instruction.op == Op::Split { try pending.push_alloc(a, instruction.y); } }
+    }
+    for 0..256 |i| {
+        if has_bit(bits, cast<u8>(i)) {
+            if regex.first_count == 3 { regex.first_count = 0; return; }
+            regex.first[regex.first_count] = cast<u8>(i); regex.first_count = regex.first_count + 1;
+        }
+    }
+    return;
+}
+fn closure(a: Allocator, regex: Regex, var vm: Vm, state: ThreadState, bytes: []u8, at: i64, to_next: bool) -> Failure!void {
+    vm.stack.clear(a); try vm.stack.push_alloc(a, state);
+    while vm.stack.pop() |item| {
+        if vm.seen.get_or_panic(item.pc) == vm.generation { continue; }
+        try vm.seen.set(item.pc, vm.generation);
+        let instruction = regex.code.get_or_panic(item.pc);
+        if instruction.op == Op::Class or instruction.op == Op::Accept {
+            if to_next { try vm.next.push_alloc(a, item); } else { try vm.active.push_alloc(a, item); }
+        } else if instruction.op == Op::Split {
+            try vm.stack.push_alloc(a, ThreadState { pc: instruction.y, start: item.start });
+            try vm.stack.push_alloc(a, ThreadState { pc: instruction.x, start: item.start });
+        } else {
+            var allowed = false;
+            if instruction.op == Op::Begin { allowed = at == 0; }
+            if instruction.op == Op::End { allowed = at == mem::len(bytes); }
+            if instruction.op == Op::WordStart { allowed = at == 0 or !word(bytes[at - 1]); }
+            if instruction.op == Op::WordEnd { allowed = at == mem::len(bytes) or !word(bytes[at]); }
+            if instruction.op == Op::Boundary or instruction.op == Op::NotBoundary {
+                let left = at > 0 and word(bytes[at - 1]);
+                let right = at < mem::len(bytes) and word(bytes[at]);
+                allowed = left != right;
+                if instruction.op == Op::NotBoundary { allowed = !allowed; }
+            }
+            if allowed { try vm.stack.push_alloc(a, ThreadState { pc: instruction.x, start: item.start }); }
+        }
+    }
+    return;
+}
+fn regex_find(a: Allocator, regex: Regex, var vm: Vm, bytes: []u8, from: i64) -> Failure!?Span {
+    if regex.start < 0 or from > mem::len(bytes) or !required_present(regex, bytes, from) { return null; }
+    while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
+    vm.active.clear(a); vm.next.clear(a); vm.generation = vm.generation + 1;
+    var at = from;
+    var found: ?Span = null;
+    while at <= mem::len(bytes) {
+        if found == null {
+            if vm.active.len() == 0 { at = regex_candidate(regex, bytes, at); }
+            try closure(a, regex, var vm, ThreadState { pc: regex.start, start: at }, bytes, at, false);
+        }
+        vm.next.clear(a); vm.generation = vm.generation + 1;
+        var i = 0;
+        while i < vm.active.len() {
+            let item = vm.active.get_or_panic(i);
+            let instruction = regex.code.get_or_panic(item.pc);
+            if instruction.op == Op::Accept { found = Span { start: item.start, end: at }; break; }
+            if at < mem::len(bytes) and has_bit(instruction.bits, bytes[at]) {
+                try closure(a, regex, var vm, ThreadState { pc: instruction.x, start: item.start }, bytes, at + 1, true);
+            }
+            i = i + 1;
+        }
+        if vm.next.len() == 0 and found != null { return found; }
+        vm.active.clear(a);
+        for 0..vm.next.len() |j| { try vm.active.push_alloc(a, vm.next.get_or_panic(j)); }
+        at = at + 1;
+    }
+    return found;
+}
