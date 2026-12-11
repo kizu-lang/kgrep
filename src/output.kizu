@@ -1,0 +1,128 @@
+import std::array;
+import std::mem;
+import std::string;
+import std::unicode;
+
+fn json_string(a: Allocator, var out: string::String, bytes: []u8) -> Failure!void {
+    try out.append_byte_alloc(a, '"');
+    let hex = "0123456789abcdef";
+    for 0..mem::len(bytes) |i| {
+        let b = bytes[i];
+        if b == '"' { try out.append_bytes_alloc(a, "\\\""); }
+        else if b == '\\' { try out.append_bytes_alloc(a, "\\\\"); }
+        else if b == '\n' { try out.append_bytes_alloc(a, "\\n"); }
+        else if b == '\r' { try out.append_bytes_alloc(a, "\\r"); }
+        else if b == '\t' { try out.append_bytes_alloc(a, "\\t"); }
+        else if b < 32 { try out.append_bytes_alloc(a, "\\u00"); try out.append_byte_alloc(a, hex[cast<i64>(b / 16)]); try out.append_byte_alloc(a, hex[cast<i64>(b % 16)]); }
+        else { try out.append_byte_alloc(a, b); }
+    }
+    try out.append_byte_alloc(a, '"'); return;
+}
+fn json_text(a: Allocator, var out: string::String, bytes: []u8) -> Failure!void {
+    if unicode::is_valid_utf8(bytes) { try out.append_bytes_alloc(a, "{\"text\":"); try json_string(a, var out, bytes); }
+    else {
+        try out.append_bytes_alloc(a, "{\"bytes\":\"");
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        var at = 0;
+        while at < mem::len(bytes) {
+            let x = cast<i64>(bytes[at]);
+            var y = 0; var z = 0;
+            if at + 1 < mem::len(bytes) { y = cast<i64>(bytes[at + 1]); }
+            if at + 2 < mem::len(bytes) { z = cast<i64>(bytes[at + 2]); }
+            try out.append_byte_alloc(a, alphabet[x / 4]);
+            try out.append_byte_alloc(a, alphabet[(x % 4) * 16 + y / 16]);
+            if at + 1 < mem::len(bytes) { try out.append_byte_alloc(a, alphabet[(y % 16) * 4 + z / 64]); } else { try out.append_byte_alloc(a, '='); }
+            if at + 2 < mem::len(bytes) { try out.append_byte_alloc(a, alphabet[z % 64]); } else { try out.append_byte_alloc(a, '='); }
+            at = at + 3;
+        }
+        try out.append_byte_alloc(a, '"');
+    }
+    try out.append_byte_alloc(a, '}'); return;
+}
+fn json_begin(a: Allocator, var out: string::String, path: []u8) -> Failure!void {
+    try out.append_bytes_alloc(a, "{\"type\":\"begin\",\"data\":{\"path\":"); try json_text(a, var out, path); try out.append_bytes_alloc(a, "}}\n"); return;
+}
+fn json_stats(a: Allocator, var out: string::String, totals: Totals) -> Failure!void {
+    try out.append_bytes_alloc(a, "{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":"); try append_number(a, var out, totals.searches);
+    try out.append_bytes_alloc(a, ",\"searches_with_match\":"); try append_number(a, var out, totals.searches_matched);
+    try out.append_bytes_alloc(a, ",\"bytes_searched\":"); try append_number(a, var out, totals.bytes_searched);
+    try out.append_bytes_alloc(a, ",\"bytes_printed\":"); try append_number(a, var out, totals.bytes_printed);
+    try out.append_bytes_alloc(a, ",\"matched_lines\":"); try append_number(a, var out, totals.matched_lines);
+    try out.append_bytes_alloc(a, ",\"matches\":"); try append_number(a, var out, totals.matches); try out.append_byte_alloc(a, '}'); return;
+}
+fn json_end(a: Allocator, var out: string::String, path: []u8, state: FileState) -> Failure!void {
+    try out.append_bytes_alloc(a, "{\"type\":\"end\",\"data\":{\"path\":"); try json_text(a, var out, path);
+    try out.append_bytes_alloc(a, ",\"binary_offset\":null,\"stats\":");
+    var totals = totals_new(); totals.searches = 1; if state.selected > 0 { totals.searches_matched = 1; }
+    totals.bytes_searched = state.bytes; totals.bytes_printed = state.printed; totals.matched_lines = state.selected; totals.matches = state.matches;
+    try json_stats(a, var out, totals); try out.append_bytes_alloc(a, "}}\n"); return;
+}
+fn json_line(a: Allocator, var out: string::String, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
+    if selected { try out.append_bytes_alloc(a, "{\"type\":\"match\",\"data\":{\"path\":"); }
+    else { try out.append_bytes_alloc(a, "{\"type\":\"context\",\"data\":{\"path\":"); }
+    try json_text(a, var out, path); try out.append_bytes_alloc(a, ",\"lines\":"); try json_text(a, var out, raw);
+    try out.append_bytes_alloc(a, ",\"line_number\":"); try append_number(a, var out, line);
+    try out.append_bytes_alloc(a, ",\"absolute_offset\":"); try append_number(a, var out, offset);
+    try out.append_bytes_alloc(a, ",\"submatches\":[");
+    if selected {
+        for 0..spans.len() |i| {
+            let span = spans.get_or_panic(i);
+            if i > 0 { try out.append_byte_alloc(a, ','); }
+            try out.append_bytes_alloc(a, "{\"match\":"); try json_text(a, var out, raw[span.start..span.end]);
+            try out.append_bytes_alloc(a, ",\"start\":"); try append_number(a, var out, span.start);
+            try out.append_bytes_alloc(a, ",\"end\":"); try append_number(a, var out, span.end); try out.append_byte_alloc(a, '}');
+        }
+    }
+    try out.append_bytes_alloc(a, "]}}\n"); return;
+}
+fn path_output(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
+    try out.append_bytes_alloc(a, path);
+    if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, '\n'); }
+    return;
+}
+fn format_prefix(a: Allocator, var out: string::String, options: Options, filename: bool, path: []u8, line: i64, column: i64, offset: i64, selected: bool) -> Failure!void {
+    var delimiter: u8 = ':'; if !selected { delimiter = '-'; }
+    if filename and !options.heading {
+        try out.append_bytes_alloc(a, path);
+        if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, delimiter); }
+    }
+    if options.line_number { try append_number(a, var out, line); try out.append_byte_alloc(a, delimiter); }
+    if options.column { try append_number(a, var out, column); try out.append_byte_alloc(a, delimiter); }
+    if options.byte_offset { try append_number(a, var out, offset); try out.append_byte_alloc(a, delimiter); }
+    return;
+}
+fn format_line(a: Allocator, options: Options, filename: bool, var worker: Scan, path: []u8, raw: []u8, line: i64, offset: i64, selected: bool) -> Failure!void {
+    if options.json { try json_line(a, var worker.output, path, raw, line, offset, worker.spans, selected); return; }
+    var length = mem::len(raw);
+    if length > 0 and raw[length - 1] == '\n' { length = length - 1; }
+    if options.only and selected {
+        for 0..worker.spans.len() |i| {
+            let span = worker.spans.get_or_panic(i);
+            try format_prefix(a, var worker.output, options, filename, path, line, span.start + 1, offset + span.start, true);
+            try worker.output.append_bytes_alloc(a, raw[span.start..span.end]); try worker.output.append_byte_alloc(a, '\n');
+        }
+    } else if options.vimgrep and selected {
+        for 0..worker.spans.len() |i| {
+            let span = worker.spans.get_or_panic(i);
+            try format_prefix(a, var worker.output, options, true, path, line, span.start + 1, offset, true);
+            try worker.output.append_bytes_alloc(a, raw[0..length]); try worker.output.append_byte_alloc(a, '\n');
+        }
+    } else {
+        var column = 1;
+        if selected and worker.spans.len() > 0 { column = worker.spans.get_or_panic(0).start + 1; }
+        try format_prefix(a, var worker.output, options, filename, path, line, column, offset, selected);
+        if options.color == 1 and selected {
+            var at = 0;
+            for 0..worker.spans.len() |i| {
+                let span = worker.spans.get_or_panic(i);
+                try worker.output.append_bytes_alloc(a, raw[at..span.start]);
+                try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
+                try worker.output.append_bytes_alloc(a, raw[span.start..span.end]);
+                try worker.output.append_bytes_alloc(a, "\x1b[0m"); at = span.end;
+            }
+            try worker.output.append_bytes_alloc(a, raw[at..length]);
+        } else { try worker.output.append_bytes_alloc(a, raw[0..length]); }
+        try worker.output.append_byte_alloc(a, '\n');
+    }
+    return;
+}

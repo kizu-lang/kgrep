@@ -1,0 +1,279 @@
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::thread;
+
+struct Entry { name: string::String, kind: fs::EntryKind }
+pub fn (move self: Entry) deinit(a: Allocator) -> void { self.name.deinit(a); return; }
+fn glob_decision(shared: Shared, path: []u8, is_dir: bool) -> i64 {
+    var result = 0;
+    var has_positive = false;
+    for 0..shared.globs.rules.len() |i| { if shared.globs.rules.at(i) |rule| {
+        if rule.include { has_positive = true; }
+        if rule_matches(rule, path, is_dir, rule.priority == 5) { if rule.include { result = 1; } else { result = -1; } }
+    } }
+    if result == 0 and has_positive and !is_dir { return -1; }
+    return result;
+}
+fn accept_path(shared: Shared, context: IgContext, path: []u8, name: []u8, is_dir: bool) -> Failure!bool {
+    let cli = glob_decision(shared, path, is_dir);
+    if cli < 0 { return false; }
+    if cli > 0 { return true; }
+    if !shared.options.hidden and mem::len(name) > 0 and name[0] == '.' { return false; }
+    if equal(name, ".git") and !shared.options.no_ignore { return false; }
+    if !shared.options.no_ignore and ignored(context, path, is_dir) { return false; }
+    if !is_dir and (try filtered_type(shared.options, path)) { return false; }
+    return true;
+}
+fn resolve_kind(handle: Io, shared: Shared, path: []u8, kind: fs::EntryKind) -> Failure!fs::EntryKind {
+    var result = kind;
+    if result == fs::EntryKind::Unknown { let metadata = try fs::symlink_metadata(handle, path); result = metadata.kind; }
+    if result == fs::EntryKind::Symlink and shared.options.follow { let metadata = try fs::file_metadata(handle, path); return metadata.kind; }
+    return result;
+}
+fn child_task(handle: Io, a: Allocator, shared: Shared, parent: Task, path: []u8) -> Failure!?Task {
+    var ancestors = try parent.ancestors.clone_alloc(a); errdefer ancestors.deinit(a);
+    if shared.options.follow or shared.options.one_fs {
+        let metadata = try fs::file_metadata(handle, path);
+        if shared.options.one_fs and metadata.id.device != parent.device { ancestors.deinit(a); return null; }
+        for 0..parent.ancestors.len() |i| {
+            let id = parent.ancestors.get_or_panic(i);
+            if metadata.id.device == id.device and metadata.id.inode == id.inode { ancestors.deinit(a); return AppError::SymlinkCycle; }
+        }
+        try ancestors.push_alloc(a, FileIdentity { device: metadata.id.device, inode: metadata.id.inode });
+    }
+    let context = try clone_ignore(a, parent.context); errdefer context.deinit(a);
+    let owned = try string::from_bytes_alloc(a, path); errdefer owned.deinit(a);
+    return Task { path: move owned, context: move context, ancestors: move ancestors, names: string::new_alloc(a), depth: parent.depth + 1, device: parent.device, kind: 0 };
+}
+
+fn entry_compare(entries: array::Array<Entry>, left: i64, right: i64) -> i64 {
+    if entries.at(left) |a| { if entries.at(right) |b| { return mem::compare(a.name.as_bytes(), b.name.as_bytes()); } }
+    return 0;
+}
+fn sift_entries(var entries: array::Array<Entry>, start: i64, size: i64) -> Failure!void {
+    var root = start;
+    while root * 2 + 1 < size {
+        var child = root * 2 + 1;
+        if child + 1 < size and entry_compare(entries, child, child + 1) < 0 { child = child + 1; }
+        if entry_compare(entries, root, child) >= 0 { break; }
+        try entries.swap(root, child); root = child;
+    }
+    return;
+}
+fn sort_entries(var entries: array::Array<Entry>, reverse: bool) -> Failure!void {
+    let length = entries.len();
+    var start = length / 2;
+    while start > 0 { start = start - 1; try sift_entries(var entries, start, length); }
+    var end = entries.len();
+    while end > 1 { end = end - 1; try entries.swap(0, end); try sift_entries(var entries, 0, end); }
+    if reverse { for 0..entries.len() / 2 |i| { try entries.swap(i, length - i - 1); } }
+    return;
+}
+fn walk_sorted(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var task: Task) -> Failure!void {
+    if task.depth >= shared.options.depth { return; }
+    try enter_directory(handle, a, shared.options, var task.context, task.path.as_bytes());
+    var directory = try fs::open_dir(handle, task.path.as_bytes()); defer directory.close(handle);
+    var entries = array::new_alloc<Entry>(a); defer entries.deinit(a);
+    while try directory.next(handle, a, var worker.name) |kind| {
+        let name = try string::from_bytes_alloc(a, worker.name.as_bytes()); errdefer name.deinit(a);
+        try entries.push_alloc(a, Entry { name: move name, kind: kind });
+    }
+    try sort_entries(var entries, shared.options.sort < 0);
+    var path = string::new_alloc(a); defer path.deinit(a);
+    for 0..entries.len() |i| {
+        if shared.stop.load(sync::Ordering::Relaxed) { break; }
+        if entries.at(i) |entry| {
+            try join_path(a, var path, task.path.as_bytes(), entry.name.as_bytes());
+            if resolve_kind(handle, shared, path.as_bytes(), entry.kind) |kind| {
+                let is_dir = kind == fs::EntryKind::Directory;
+                if !(try accept_path(shared, task.context, path.as_bytes(), entry.name.as_bytes(), is_dir)) { continue; }
+                if is_dir {
+                    if child_task(handle, a, shared, task, path.as_bytes()) |optional| {
+                        if move optional |child_value| {
+                            var child = move child_value; defer child.deinit(a);
+                            if walk_sorted(handle, a, shared, var worker, var child) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+                        }
+                    } else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+                } else if kind == fs::EntryKind::File { if search_file(handle, a, shared, var worker, path.as_bytes(), false) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); } }
+            } else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+        }
+    }
+    return;
+}
+fn expand_task(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var task: Task) -> Failure!void {
+    let qalloc = mem::page_allocator();
+    if task.depth >= shared.options.depth { return; }
+    try enter_directory(handle, qalloc, shared.options, var task.context, task.path.as_bytes());
+    var directory = try fs::open_dir(handle, task.path.as_bytes()); defer directory.close(handle);
+    var batches = array::new_alloc<Task>(qalloc); defer batches.deinit(qalloc);
+    let initial = try task_new(qalloc, task.path.as_bytes(), 1); errdefer initial.deinit(qalloc);
+    try batches.push_alloc(qalloc, move initial);
+    var files = 0;
+    while try directory.next(handle, a, var worker.name) |entry_kind| {
+        if shared.stop.load(sync::Ordering::Relaxed) { break; }
+        try join_path(a, var worker.path, task.path.as_bytes(), worker.name.as_bytes());
+        if resolve_kind(handle, shared, worker.path.as_bytes(), entry_kind) |kind| {
+            let is_dir = kind == fs::EntryKind::Directory;
+            if !(try accept_path(shared, task.context, worker.path.as_bytes(), worker.name.as_bytes(), is_dir)) { continue; }
+            if is_dir {
+                if child_task(handle, qalloc, shared, task, worker.path.as_bytes()) |optional| {
+                    if move optional |child| { try enqueue(qalloc, shared, worker.scan.id, move child); }
+                } else |failure| { report_error(handle, shared, worker.path.as_bytes(), failure); }
+            } else if kind == fs::EntryKind::File {
+                if batches.at_mut(0) |batch| { try batch.names.append_bytes_alloc(qalloc, worker.name.as_bytes()); try batch.names.append_byte_alloc(qalloc, 0); } files = files + 1;
+                if files == 64 {
+                    try enqueue(qalloc, shared, worker.scan.id, batches.pop_or_panic());
+                    let next = try task_new(qalloc, task.path.as_bytes(), 1); errdefer next.deinit(qalloc);
+                    try batches.push_alloc(qalloc, move next); files = 0;
+                }
+            }
+        } else |failure| { report_error(handle, shared, worker.path.as_bytes(), failure); }
+    }
+    if files > 0 { try enqueue(qalloc, shared, worker.scan.id, batches.pop_or_panic()); }
+    return;
+}
+fn run_task(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var task: Task) -> Failure!void {
+    if task.kind == 0 { try expand_task(handle, a, shared, var worker, var task); }
+    else if task.kind == 1 {
+        let names = task.names.as_bytes(); var at = 0;
+        var path = string::new_alloc(a); defer path.deinit(a);
+        while at < mem::len(names) {
+            if shared.stop.load(sync::Ordering::Relaxed) { break; }
+            let end = scan1(names, at, 0);
+            try join_path(a, var path, task.path.as_bytes(), names[at..end]);
+            if search_file(handle, a, shared, var worker, path.as_bytes(), false) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+            at = end + 1;
+        }
+    } else { try search_file(handle, a, shared, var worker, task.path.as_bytes(), true); }
+    return;
+}
+fn worker_loop(handle: Io, a: Allocator, shared: Shared, id: i64) -> Failure!void {
+    let task_allocator = mem::page_allocator();
+    var worker = try worker_new(a, id); defer worker.deinit(a);
+    while try take_task(shared, id) |value_task| {
+        var task = move value_task; defer task.deinit(task_allocator); defer task_done(shared);
+        if run_task(handle, a, shared, var worker, var task) {} else |failure| { report_error(handle, shared, task.path.as_bytes(), failure); }
+    }
+    return;
+}
+fn worker_entry(shared: Shared, move id: i64) -> void {
+    let handle = io::blocking();
+    region scratch(mem::page_backing()) {
+        let a = mem::region_allocator(var scratch);
+        if worker_loop(handle, a, shared, id) {} else |failure| {
+            report_error(handle, shared, "", failure); shared.stop.store(true, sync::Ordering::Release); shared.wake.notify_all();
+        }
+    }
+    return;
+}
+
+fn build_globs(a: Allocator, options: Options) -> Failure!IgContext {
+    var result = ignore_new(a); errdefer result.deinit(a);
+    for 0..2 |kind| {
+        var length = options.globs.len(); if kind == 1 { length = options.iglobs.len(); }
+        for 0..length |i| {
+            if kind == 0 { if options.globs.at(i) |text| { try add_cli_glob(a, var result, text.as_bytes(), 4); } }
+            else { if options.iglobs.at(i) |text| { try add_cli_glob(a, var result, text.as_bytes(), 5); } }
+        }
+    }
+    return move result;
+}
+fn add_cli_glob(a: Allocator, var result: IgContext, bytes: []u8, priority: i64) -> Failure!void {
+    var at = 0; var include = true;
+    if mem::len(bytes) > 0 and bytes[0] == '!' { at = 1; include = false; }
+    let glob = try glob_compile(a, bytes[at..mem::len(bytes)]); errdefer glob.deinit(a);
+    try result.rules.push_alloc(a, Rule { glob: move glob, base: string::new_alloc(a), include: include, priority: priority }); return;
+}
+fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
+    errdefer options.deinit(a);
+    let matcher = try make_matcher(a, options); errdefer matcher.deinit(a);
+    let globs = try build_globs(a, options); errdefer globs.deinit(a);
+    var jobs = thread::cpu_count(handle); if options.jobs > 0 { jobs = minimum(jobs, options.jobs); } jobs = maximum(1, jobs);
+    if options.sort != 0 { jobs = 1; }
+    let qalloc = mem::page_allocator();
+    var queues = array::new_alloc<Deque>(qalloc); errdefer queues.deinit(a);
+    for 0..jobs |_| { let deque = Deque { tasks: array::new_alloc<Task>(qalloc) }; errdefer deque.deinit(a); try queues.push_alloc(qalloc, move deque); }
+    var filename = options.paths.len() > 1;
+    for 0..options.paths.len() |i| { if options.paths.at(i) |path| {
+        if !equal(path.as_bytes(), "-") { if fs::file_metadata(handle, path.as_bytes()) |metadata| { if metadata.kind == fs::EntryKind::Directory { filename = true; } } else |_| {} }
+    } }
+    if options.filename != 0 { filename = options.filename > 0; }
+    let shared = Shared {
+        options: move options, matcher: move matcher, globs: move globs,
+        scheduler: sync::mutex<Scheduler>(Scheduler { deques: move queues, outstanding: 0 }),
+        writer: sync::mutex<Writer>(Writer { active: -1, any_output: false, totals: totals_new() }), wake: sync::condvar(),
+        stop: sync::atomic_bool(false), matched: sync::atomic_bool(false), errors: sync::atomic_bool(false), show_filename: filename,
+    };
+    defer shared.deinit(a);
+    try execute_roots(handle, a, shared, jobs);
+    if shared.options.json {
+        var output = string::new_alloc(a); defer output.deinit(a);
+        var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
+        try output.append_bytes_alloc(a, "{\"data\":{\"elapsed_total\":{\"human\":\"0.000000s\",\"nanos\":0,\"secs\":0},\"stats\":");
+        try json_stats(a, var output, writer.totals); try output.append_bytes_alloc(a, "},\"type\":\"summary\"}\n");
+        try io::write_stdout(handle, output.as_bytes());
+    }
+    if shared.options.mode == Mode::Quiet and shared.matched.load(sync::Ordering::Acquire) { return 0; }
+    if shared.errors.load(sync::Ordering::Acquire) { return 2; }
+    if shared.matched.load(sync::Ordering::Acquire) { return 0; }
+    return 1;
+}
+fn root_task(handle: Io, a: Allocator, shared: Shared, path: []u8) -> Failure!Task {
+    var task = try task_new(a, path, 2); errdefer task.deinit(a);
+    if equal(path, "-") { return move task; }
+    let metadata = try fs::file_metadata(handle, path);
+    if metadata.kind == fs::EntryKind::Directory {
+        task.kind = 0; task.device = metadata.id.device;
+        if shared.options.follow { try task.ancestors.push_alloc(a, FileIdentity { device: metadata.id.device, inode: metadata.id.inode }); }
+        if !shared.options.no_parent and !shared.options.no_ignore {
+            var parent = try fs::real_path_alloc(handle, a, path); defer parent.deinit(a);
+            var end = parent.len();
+            { let bytes = parent.as_bytes(); while end > 1 and bytes[end - 1] != '/' { end = end - 1; } }
+            if end > 1 {
+                try parent.truncate(end - 1);
+                var ancestors = array::new_alloc<string::String>(a); defer ancestors.deinit(a);
+                while parent.len() > 0 {
+                    try add_text(a, var ancestors, parent.as_bytes());
+                    var last = parent.len(); { let bytes = parent.as_bytes(); while last > 0 and bytes[last - 1] != '/' { last = last - 1; } }
+                    if last <= 1 { break; } try parent.truncate(last - 1);
+                }
+                var index = ancestors.len();
+                while index > 0 {
+                    index = index - 1;
+                    if ancestors.at(index) |ancestor| { try enter_directory(handle, a, shared.options, var task.context, ancestor.as_bytes()); }
+                }
+                for 0..task.context.rules.len() |i| { if task.context.rules.at_mut(i) |rule| { rule.base.clear(); } }
+            }
+        }
+    } else if metadata.kind != fs::EntryKind::File { return AppError::InvalidOption; }
+    return move task;
+}
+fn execute_roots(handle: Io, a: Allocator, shared: Shared, jobs: i64) -> Failure!void {
+    if shared.options.sort != 0 {
+        var worker = try worker_new(a, 0); defer worker.deinit(a);
+        for 0..shared.options.paths.len() |i| { if shared.options.paths.at(i) |path| {
+            if shared.stop.load(sync::Ordering::Relaxed) { break; }
+            if root_task(handle, a, shared, path.as_bytes()) |value| {
+                var task = move value; defer task.deinit(a);
+                if task.kind == 0 { if walk_sorted(handle, a, shared, var worker, var task) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); } }
+                else { if search_file(handle, a, shared, var worker, path.as_bytes(), true) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); } }
+            } else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+        } }
+    } else {
+        for 0..shared.options.paths.len() |i| { if shared.options.paths.at(i) |path| {
+            if root_task(handle, a, shared, path.as_bytes()) |task| { try enqueue(a, shared, i % jobs, move task); }
+            else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+        } }
+        var scope = try thread::scope<Shared>(handle, a, shared); defer scope.deinit(a);
+        for 0..jobs |i| {
+            match scope.spawn<i64>(worker_entry, i) {
+                Started => {}, Failed(failure) => { let state = failure.take_state(); worker_entry(shared, state); },
+            }
+        }
+    }
+    return;
+}

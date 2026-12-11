@@ -1,0 +1,143 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+
+struct Task {
+    path: string::String, names: string::String, context: IgContext,
+    ancestors: array::Array<FileIdentity>, depth: i64, device: u64, kind: i64,
+}
+struct FileIdentity { device: u64, inode: u64 }
+struct Deque { tasks: array::Array<Task> }
+struct Scheduler { deques: array::Array<Deque>, outstanding: i64 }
+struct Totals { searches: i64, searches_matched: i64, bytes_searched: i64, bytes_printed: i64, matched_lines: i64, matches: i64 }
+struct Writer { active: i64, any_output: bool, totals: Totals }
+resource struct Shared {
+    options: Options, matcher: Matcher, globs: IgContext,
+    scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>, wake: sync::Condvar,
+    stop: sync::AtomicBool, matched: sync::AtomicBool, errors: sync::AtomicBool,
+    show_filename: bool,
+}
+struct Worker { buffer: array::Array<u8>, path: string::String, name: string::String, scan: Scan }
+struct Scan {
+    output: string::String, vm: Vm, dfa: DfaCache, spans: array::Array<Span>, id: i64, claimed: bool, first_batch: bool,
+}
+struct FileState { line: i64, selected: i64, matches: i64, last_printed: i64, after_until: i64, started: bool, stopped: bool, binary: bool, binary_offset: i64, bytes: i64, printed: i64 }
+
+pub fn (move self: Task) deinit(a: Allocator) -> void { self.path.deinit(a); self.names.deinit(a); self.context.deinit(a); self.ancestors.deinit(a); return; }
+pub fn (move self: Deque) deinit(a: Allocator) -> void { self.tasks.deinit(a); return; }
+pub fn (move self: Scheduler) deinit(a: Allocator) -> void { self.deques.deinit(a); return; }
+pub fn (move self: Shared) deinit(a: Allocator) -> void {
+    self.options.deinit(a); self.matcher.deinit(a); self.globs.deinit(a);
+    let scheduler = self.scheduler.into_inner(); scheduler.deinit(a);
+    self.writer.deinit(); self.wake.deinit(); return;
+}
+pub fn (move self: Worker) deinit(a: Allocator) -> void {
+    self.buffer.deinit(a); self.path.deinit(a); self.name.deinit(a); self.scan.deinit(a); return;
+}
+pub fn (move self: Scan) deinit(a: Allocator) -> void { self.output.deinit(a); self.vm.deinit(a); self.dfa.deinit(a); self.spans.deinit(a); return; }
+fn worker_new(a: Allocator, id: i64) -> Failure!Worker {
+    var out = Worker { buffer: array::new_alloc<u8>(a), path: string::new_alloc(a), name: string::new_alloc(a), scan: Scan { output: string::new_alloc(a), vm: vm_new(a), dfa: dfa_new(a), spans: array::new_alloc<Span>(a), id: id, claimed: false, first_batch: true } };
+    errdefer out.deinit(a);
+    try out.buffer.reserve_alloc(a, 131072);
+    for 0..131072 |_| { try out.buffer.push_alloc(a, 0); }
+    try out.scan.output.reserve_alloc(a, 65536);
+    return move out;
+}
+fn task_new(a: Allocator, path: []u8, kind: i64) -> Failure!Task {
+    let owned = try string::from_bytes_alloc(a, path); errdefer owned.deinit(a);
+    return Task { path: move owned, names: string::new_alloc(a), context: ignore_new(a), ancestors: array::new_alloc<FileIdentity>(a), depth: 0, device: 0, kind: kind };
+}
+fn file_state() -> FileState { return FileState { line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0, started: false, stopped: false, binary: false, binary_offset: -1, bytes: 0, printed: 0 }; }
+fn totals_new() -> Totals { return Totals { searches: 0, searches_matched: 0, bytes_searched: 0, bytes_printed: 0, matched_lines: 0, matches: 0 }; }
+fn enqueue(a: Allocator, shared: Shared, id: i64, move task: Task) -> Failure!void {
+    errdefer task.deinit(a);
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let scheduler = guard.borrow_mut();
+    if scheduler.deques.at_mut(id) |queue| { try queue.tasks.push_alloc(a, move task); scheduler.outstanding = scheduler.outstanding + 1; }
+    else { task.deinit(a); return AppError::InvalidOption; }
+    shared.wake.notify_all();
+    return;
+}
+fn take_task(shared: Shared, id: i64) -> Failure!?Task {
+    let a = mem::page_allocator();
+    var stolen = array::new_alloc<Task>(a); defer stolen.deinit(a);
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    while true {
+        if shared.stop.load(sync::Ordering::Acquire) { return null; }
+        {
+            let scheduler = guard.borrow_mut();
+            if scheduler.deques.at_mut(id) |queue| { if queue.tasks.pop() |task| { return move task; } }
+            for 1..scheduler.deques.len() |offset| {
+                let victim = (id + offset) % scheduler.deques.len();
+                {
+                    if scheduler.deques.at_mut(victim) |queue| {
+                        let count = minimum(32, (queue.tasks.len() + 1) / 2);
+                        try stolen.reserve_alloc(a, count);
+                        for 0..count |_| {
+                            let task = try queue.tasks.remove(0); errdefer task.deinit(a);
+                            try stolen.push_alloc(a, move task);
+                        }
+                    }
+                }
+                if stolen.len() > 0 {
+                    let result = stolen.pop_or_panic(); errdefer result.deinit(a);
+                    if scheduler.deques.at_mut(id) |queue| {
+                        try queue.tasks.reserve_alloc(a, stolen.len());
+                        while stolen.pop() |task| { errdefer task.deinit(a); try queue.tasks.push_alloc(a, move task); }
+                    }
+                    return move result;
+                }
+            }
+            if scheduler.outstanding == 0 { return null; }
+        }
+        shared.wake.wait<Scheduler>(var guard);
+    }
+    return null;
+}
+
+fn task_done(shared: Shared) -> void {
+    var guard = shared.scheduler.lock(); defer guard.unlock();
+    let scheduler = guard.borrow_mut(); scheduler.outstanding = scheduler.outstanding - 1;
+    shared.wake.notify_all(); return;
+}
+fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, last: bool) -> Failure!void {
+    if worker.output.len() == 0 and !worker.claimed { return; }
+    var guard = shared.writer.lock(); defer guard.unlock();
+    while true {
+        { let writer = guard.borrow(); if writer.active < 0 or writer.active == worker.id { break; } }
+        shared.wake.wait<Writer>(var guard);
+    }
+    {
+        let writer = guard.borrow_mut(); writer.active = worker.id; worker.claimed = true;
+        if worker.first_batch {
+            if writer.any_output and shared.options.heading { try io::write_stdout(handle, "\n"); }
+            else if writer.any_output and (shared.options.before > 0 or shared.options.after > 0) and !shared.options.json { try io::write_stdout(handle, "--\n"); }
+            worker.first_batch = false;
+        }
+        if worker.output.len() > 0 {
+            try io::write_stdout(handle, worker.output.as_bytes());
+            writer.any_output = true;
+            worker.output.clear();
+        }
+        if last { writer.active = -1; worker.claimed = false; }
+    }
+    if last { shared.wake.notify_all(); }
+    return;
+}
+fn output_release(shared: Shared, var worker: Scan) -> void {
+    if worker.claimed {
+        var guard = shared.writer.lock(); defer guard.unlock();
+        let writer = guard.borrow_mut(); writer.active = -1; worker.claimed = false;
+        shared.wake.notify_all();
+    }
+    return;
+}
+fn report_error(handle: Io, shared: Shared, path: []u8, failure: Failure) -> void {
+    shared.errors.store(true, sync::Ordering::Release);
+    io::write_stderr(handle, "kgrep: ") catch return;
+    if mem::len(path) > 0 { io::write_stderr(handle, path) catch return; io::write_stderr(handle, ": ") catch return; }
+    io::write_stderr_line(handle, failure_message(failure)) catch return;
+    return;
+}

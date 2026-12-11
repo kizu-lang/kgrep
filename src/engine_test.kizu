@@ -1,0 +1,78 @@
+import std::mem;
+import std::testing;
+
+test "SIMD masks and tails find every byte position" {
+    var data = [193]u8{};
+    for 0..193 |position| {
+        data[position] = 'x';
+        {
+        let bytes = data.as_bytes();
+        testing::expect(scan1(bytes, 0, 'x') == position);
+        testing::expect(scan2(bytes, 0, 'a', 'x') == position);
+        testing::expect(scan3(bytes, 0, 'a', 'b', 'x') == position);
+        }
+        data[position] = 0;
+    }
+}
+
+test "packed pair verifies candidates and final valid position" {
+    var data = [193]u8{};
+    for 0..190 |position| {
+        data[position] = 'a'; data[position + 1] = 'b'; data[position + 2] = 'c';
+        {
+        let bytes = data.as_bytes();
+        testing::expect(packed_pair(bytes, 0, "abc", 0, 2) == position);
+        }
+        data[position] = 0; data[position + 1] = 0; data[position + 2] = 0;
+    }
+}
+
+test "newline popcount crosses SIMD blocks" {
+    var data = [193]u8{};
+    for 0..193 |i| { data[i] = '\n'; }
+    testing::expect(count_newlines(data.as_bytes()) == 193);
+}
+
+fn expect_regex(pattern: []u8, input: []u8, start: i64, end: i64) -> Failure!void {
+    let a = mem::page_allocator();
+    var regex = regex_new(a); defer regex.deinit(a);
+    var vm = vm_new(a); defer vm.deinit(a);
+    try regex_add(a, var regex, pattern, false, false, false);
+    try extract_first(a, var regex);
+    let found = try regex_find(a, regex, var vm, input, 0);
+    if found |span| { testing::expect(span.start == start and span.end == end); }
+    else { testing::expect(start < 0); }
+    return;
+}
+
+test "regex greediness lazy priority and alternation" {
+    try expect_regex("a+", "xxaaaay", 2, 6);
+    try expect_regex("a+?", "xxaaaay", 2, 3);
+    try expect_regex("ab|a", "ab", 0, 2);
+    try expect_regex("a|ab", "ab", 0, 1);
+    try expect_regex("(?:ab){2,3}", "xababababy", 1, 7);
+}
+
+test "regex assertions classes escapes and case flag" {
+    try expect_regex("^fn [a-z_]+\\(", "fn hello_world(x)", 0, 15);
+    try expect_regex("\\bcat\\b", "scat cat!", 5, 8);
+    try expect_regex("\\Bcat", "scat cat!", 1, 4);
+    try expect_regex("(?i)abc$", "xAbC", 1, 4);
+    try expect_regex("[^a-c]\\d{2}", "aQ32", 1, 4);
+    try expect_regex("a*", "bbb", 0, 0);
+}
+
+test "NFA nested repeats terminate without backtracking explosion" {
+    try expect_regex("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1, -1);
+}
+
+test "Aho Corasick preserves leftmost pattern priority" {
+    let a = mem::page_allocator();
+    var options = options_new(a); defer options.deinit(a);
+    options.fixed = true;
+    try add_patterns(a, var options, "he\nshe\nhers\nhis\nfoobar", true);
+    let matcher = try make_matcher(a, options); defer matcher.deinit(a);
+    var vm = vm_new(a); defer vm.deinit(a);
+    if try matcher_find(a, matcher, var vm, "ushers", 0) |span| { testing::expect(span.start == 1 and span.end == 4); }
+    else { testing::fail("missing Aho match"); }
+}

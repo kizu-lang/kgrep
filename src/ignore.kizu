@@ -1,0 +1,205 @@
+import std::array;
+import std::fs;
+import std::mem;
+import std::string;
+
+enum GKind { Byte, Any, Star, Globstar, Globdir, Class }
+struct GToken { kind: GKind, byte: u8, bits: [4]u64 }
+struct Glob { tokens: array::Array<GToken>, slash: bool, anchored: bool, directory: bool }
+struct Rule { glob: Glob, base: string::String, include: bool, priority: i64 }
+struct IgContext { rules: array::Array<Rule>, repo: bool, global_loaded: bool }
+
+pub fn (move self: Glob) deinit(a: Allocator) -> void { self.tokens.deinit(a); return; }
+pub fn (move self: Rule) deinit(a: Allocator) -> void { self.glob.deinit(a); self.base.deinit(a); return; }
+pub fn (move self: IgContext) deinit(a: Allocator) -> void { self.rules.deinit(a); return; }
+fn ignore_new(a: Allocator) -> IgContext { return IgContext { rules: array::new_alloc<Rule>(a), repo: false, global_loaded: false }; }
+fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
+    var out = Glob { tokens: array::new_alloc<GToken>(a), slash: false, anchored: false, directory: false };
+    errdefer out.deinit(a);
+    var at = 0;
+    var end = mem::len(bytes);
+    if at < end and bytes[at] == '/' { out.anchored = true; at = at + 1; }
+    if at < end and bytes[end - 1] == '/' { out.directory = true; end = end - 1; }
+    while at < end {
+        if out.tokens.len() >= 1023 { return AppError::InvalidOption; }
+        var token = GToken { kind: GKind::Byte, byte: bytes[at], bits: [4]u64{} };
+        let start = at;
+        at = at + 1;
+        if token.byte == '*' {
+            token.kind = GKind::Star;
+            if at < end and bytes[at] == '*' and (start == 0 or bytes[start - 1] == '/') {
+                while at < end and bytes[at] == '*' { at = at + 1; }
+                if at == end { token.kind = GKind::Globstar; }
+                else if bytes[at] == '/' { token.kind = GKind::Globdir; out.slash = true; at = at + 1; }
+            }
+        } else if token.byte == '?' { token.kind = GKind::Any; }
+        else if token.byte == '\\' { if at < end { token.byte = bytes[at]; at = at + 1; } }
+        else if token.byte == '[' {
+            var negate = false;
+            if at < end and (bytes[at] == '!' or bytes[at] == '^') { negate = true; at = at + 1; }
+            var closed = false;
+            while at < end {
+                if bytes[at] == ']' and at > start + 1 { at = at + 1; closed = true; break; }
+                let lo = bytes[at]; at = at + 1;
+                if at + 1 < end and bytes[at] == '-' and bytes[at + 1] != ']' {
+                    let hi = bytes[at + 1]; at = at + 2;
+                    if hi >= lo { for cast<i64>(lo)..cast<i64>(hi) + 1 |i| { set_bit(var token.bits, cast<u8>(i)); } }
+                } else { set_bit(var token.bits, lo); }
+            }
+            if closed { token.kind = GKind::Class; if negate { for 0..4 |i| { token.bits[i] = ~token.bits[i]; } } }
+            else { at = start + 1; }
+        }
+        if token.kind == GKind::Byte and token.byte == '/' { out.slash = true; }
+        try out.tokens.push_alloc(a, token);
+    }
+    return move out;
+}
+fn glob_match(glob: Glob, bytes: []u8, fold: bool) -> bool {
+    var current = [1025]bool{};
+    var next = [1025]bool{};
+    current[0] = true;
+    let length = glob.tokens.len();
+    for 0..mem::len(bytes) + 1 |at| {
+        for 0..length |i| {
+            let token = glob.tokens.get_or_panic(i);
+            if current[i] and (token.kind == GKind::Star or token.kind == GKind::Globstar or (token.kind == GKind::Globdir and (at == 0 or bytes[at - 1] == '/'))) { current[i + 1] = true; }
+        }
+        if at == mem::len(bytes) { return current[length]; }
+        for 0..length + 1 |i| { next[i] = false; }
+        let b = bytes[at];
+        for 0..length |i| {
+            if !current[i] { continue; }
+            let token = glob.tokens.get_or_panic(i);
+            if token.kind == GKind::Star { if b != '/' { next[i] = true; } }
+            else if token.kind == GKind::Globstar or token.kind == GKind::Globdir { next[i] = true; }
+            else if token.kind == GKind::Any { if b != '/' { next[i + 1] = true; } }
+            else if token.kind == GKind::Class { if b != '/' and (has_bit(token.bits, b) or (fold and (has_bit(token.bits, lower(b)) or has_bit(token.bits, upper(b))))) { next[i + 1] = true; } }
+            else if (fold and lower(b) == lower(token.byte)) or (!fold and b == token.byte) { next[i + 1] = true; }
+        }
+        for 0..length + 1 |i| { current[i] = next[i]; }
+    }
+    return false;
+}
+fn basename(bytes: []u8) -> []u8 {
+    var at = mem::len(bytes);
+    while at > 0 { if bytes[at - 1] == '/' { return bytes[at..mem::len(bytes)]; } at = at - 1; }
+    return bytes;
+}
+fn rule_matches(rule: Rule, path: []u8, is_dir: bool, fold: bool) -> bool {
+    if rule.glob.directory and !is_dir { return false; }
+    let base = rule.base.as_bytes();
+    var at = 0;
+    if starts(path, "./") { at = 2; }
+    if mem::len(base) > 0 and !equal(base, ".") {
+        if !starts(path, base) or mem::len(path) <= mem::len(base) or path[mem::len(base)] != '/' { return false; }
+        at = mem::len(base) + 1;
+    }
+    let relative = path[at..mem::len(path)];
+    if rule.glob.slash or rule.glob.anchored { return glob_match(rule.glob, relative, fold); }
+    return glob_match(rule.glob, basename(relative), fold);
+}
+fn add_rule(a: Allocator, var context: IgContext, base: []u8, raw: []u8, priority: i64) -> Failure!void {
+    if mem::len(raw) == 0 or raw[0] == '#' { return; }
+    var end = mem::len(raw);
+    if end > 0 and raw[end - 1] == '\r' { end = end - 1; }
+    while end > 0 and raw[end - 1] == ' ' {
+        var back = end - 1;
+        while back > 0 and raw[back - 1] == '\\' { back = back - 1; }
+        if (end - 1 - back) % 2 == 1 { break; }
+        end = end - 1;
+    }
+    if end == 0 { return; }
+    var at = 0;
+    var include = false;
+    if raw[0] == '!' { include = true; at = 1; }
+    if at == end { return; }
+    let glob = try glob_compile(a, raw[at..end]); errdefer glob.deinit(a);
+    let directory = try string::from_bytes_alloc(a, base); errdefer directory.deinit(a);
+    try context.rules.push_alloc(a, Rule { glob: move glob, base: move directory, include: include, priority: priority });
+    return;
+}
+fn load_ignore(handle: Io, a: Allocator, var context: IgContext, base: []u8, path: []u8, priority: i64) -> Failure!void {
+    if fs::read_file_alloc(handle, a, path, mem::Limit::Bytes(4194304)) |text| {
+        defer text.deinit(a);
+        let bytes = text.as_bytes(); var at = 0;
+        while at < mem::len(bytes) { let end = scan1(bytes, at, '\n'); try add_rule(a, var context, base, bytes[at..end], priority); at = end + 1; }
+    } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory and failure != fs::Error::IsDirectory { return failure; } }
+    return;
+}
+fn enter_directory(handle: Io, a: Allocator, options: Options, var context: IgContext, path: []u8) -> Failure!void {
+    if options.no_ignore { return; }
+    var scratch = string::new_alloc(a); defer scratch.deinit(a);
+    try join_path(a, var scratch, path, ".git");
+    if try fs::exists(handle, scratch.as_bytes()) { context.repo = true; }
+    if context.repo and !context.global_loaded and !options.no_vcs and !options.no_global {
+        try load_globals(handle, a, var context); context.global_loaded = true;
+    }
+    if context.repo and !options.no_vcs {
+        try join_path(a, var scratch, path, ".git/info/exclude");
+        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 0);
+        try join_path(a, var scratch, path, ".gitignore");
+        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 1);
+    }
+    if !options.no_dot {
+        try join_path(a, var scratch, path, ".ignore");
+        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 2);
+        try join_path(a, var scratch, path, ".rgignore");
+        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 3);
+    }
+    return;
+}
+fn ignored(context: IgContext, path: []u8, is_dir: bool) -> bool {
+    var result = false;
+    var priority = -1;
+    for 0..context.rules.len() |i| {
+        if context.rules.at(i) |rule| {
+            if rule.priority >= priority and rule_matches(rule, path, is_dir, false) { result = !rule.include; priority = rule.priority; }
+        }
+    }
+    return result;
+}
+fn clone_ignore(a: Allocator, context: IgContext) -> Failure!IgContext {
+    var result = ignore_new(a); errdefer result.deinit(a); result.repo = context.repo; result.global_loaded = context.global_loaded;
+    for 0..context.rules.len() |i| { if context.rules.at(i) |rule| {
+        let base = try string::from_bytes_alloc(a, rule.base.as_bytes()); errdefer base.deinit(a);
+        let tokens = try rule.glob.tokens.clone_alloc(a); errdefer tokens.deinit(a);
+        let glob = Glob { tokens: move tokens, slash: rule.glob.slash, anchored: rule.glob.anchored, directory: rule.glob.directory };
+        errdefer glob.deinit(a);
+        try result.rules.push_alloc(a, Rule { base: move base, glob: move glob, include: rule.include, priority: rule.priority });
+    } }
+    return move result;
+}
+fn type_extensions(name: []u8) -> AppError![]u8 {
+    if equal(name, "kizu") { return "kizu"; } if equal(name, "rust") { return "rs"; }
+    if equal(name, "c") { return "c|h"; } if equal(name, "cpp") { return "cpp|hpp|cc|hh|cxx|hxx|C|H"; }
+    if equal(name, "go") { return "go"; } if equal(name, "zig") { return "zig"; }
+    if equal(name, "py") { return "py|pyi|pyw"; } if equal(name, "js") { return "js|jsx|mjs|cjs"; }
+    if equal(name, "ts") { return "ts|tsx|mts|cts"; } if equal(name, "json") { return "json|jsonl"; }
+    if equal(name, "toml") { return "toml"; } if equal(name, "yaml") { return "yaml|yml"; }
+    if equal(name, "md") { return "md|markdown|mdown|mkdn"; } if equal(name, "sh") { return "sh|bash|zsh|fish"; }
+    if equal(name, "html") { return "html|htm|xhtml"; } if equal(name, "css") { return "css|scss|sass"; }
+    if equal(name, "sql") { return "sql"; } if equal(name, "java") { return "java"; }
+    if equal(name, "rb") { return "rb|rake|gemspec"; } if equal(name, "nix") { return "nix"; }
+    if equal(name, "blood") { return "blood"; } if equal(name, "txt") { return "txt"; }
+    if equal(name, "xml") { return "xml|xsd|xsl|svg"; } if equal(name, "all") { return "*"; }
+    return AppError::InvalidOption;
+}
+fn type_matches(name: []u8, path: []u8) -> Failure!bool {
+    let extensions = try type_extensions(name);
+    if equal(extensions, "*") { return true; }
+    let file = basename(path);
+    var at = 0;
+    while at < mem::len(extensions) {
+        let end = scan1(extensions, at, '|'); let ext = extensions[at..end];
+        if mem::len(file) > mem::len(ext) and file[mem::len(file) - mem::len(ext) - 1] == '.' and ends(file, ext) { return true; }
+        at = end + 1;
+    }
+    if equal(name, "sh") and (equal(file, ".bashrc") or equal(file, ".zshrc")) { return true; }
+    return false;
+}
+fn filtered_type(options: Options, path: []u8) -> Failure!bool {
+    var selected = options.types.len() == 0;
+    for 0..options.types.len() |i| { if options.types.at(i) |name| { if try type_matches(name.as_bytes(), path) { selected = true; } } }
+    for 0..options.not_types.len() |i| { if options.not_types.at(i) |name| { if try type_matches(name.as_bytes(), path) { selected = false; } } }
+    return !selected;
+}

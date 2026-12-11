@@ -1,0 +1,71 @@
+import std::array;
+import std::compress;
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::thread;
+
+error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, SymlinkCycle }
+error Failure = AppError or mem::Error or fs::Error or io::Error or process::Error or string::Error or array::Error or thread::Error or compress::Failure;
+
+fn equal(a: []u8, b: []u8) -> bool { return mem::equal_bytes(a, b); }
+fn starts(a: []u8, b: []u8) -> bool { return mem::len(a) >= mem::len(b) and equal(a[0..mem::len(b)], b); }
+fn ends(a: []u8, b: []u8) -> bool { return mem::len(a) >= mem::len(b) and equal(a[mem::len(a) - mem::len(b)..mem::len(a)], b); }
+fn lower(b: u8) -> u8 { if b >= 'A' and b <= 'Z' { return b + 32; } return b; }
+fn upper(b: u8) -> u8 { if b >= 'a' and b <= 'z' { return b - 32; } return b; }
+fn word(b: u8) -> bool { return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'; }
+fn minimum(a: i64, b: i64) -> i64 { if a < b { return a; } return b; }
+fn maximum(a: i64, b: i64) -> i64 { if a > b { return a; } return b; }
+fn number(bytes: []u8) -> AppError!i64 {
+    if mem::len(bytes) == 0 { return AppError::InvalidNumber; }
+    var result = 0;
+    for 0..mem::len(bytes) |index| {
+        let b = bytes[index];
+        if b < '0' or b > '9' or result > 922337203685477580 { return AppError::InvalidNumber; }
+        result = result * 10 + cast<i64>(b - '0');
+        if result < 0 { return AppError::InvalidNumber; }
+    }
+    return result;
+}
+fn append_number(allocator: Allocator, var out: string::String, value: i64) -> mem::Error!void {
+    var bytes = [24]u8{};
+    var n = value;
+    var at = 24;
+    while true {
+        at = at - 1;
+        bytes[at] = cast<u8>(n % 10) + '0';
+        n = n / 10;
+        if n == 0 { break; }
+    }
+    let view = bytes.as_bytes();
+    try out.append_bytes_alloc(allocator, view[at..24]);
+    return;
+}
+fn add_text(allocator: Allocator, var values: array::Array<string::String>, value: []u8) -> mem::Error!void {
+    let text = try string::from_bytes_alloc(allocator, value);
+    errdefer text.deinit(allocator);
+    try values.push_alloc(allocator, move text);
+    return;
+}
+fn join_path(allocator: Allocator, var out: string::String, parent: []u8, name: []u8) -> mem::Error!void {
+    out.clear();
+    if mem::len(parent) > 0 {
+        try out.append_bytes_alloc(allocator, parent);
+        if !ends(parent, "/") { try out.append_byte_alloc(allocator, '/'); }
+    }
+    try out.append_bytes_alloc(allocator, name);
+    return;
+}
+fn failure_message(failure: Failure) -> []u8 {
+    return match failure {
+        AppError::InvalidOption => "invalid or unsupported option; use --help", AppError::MissingValue => "option requires a value",
+        AppError::MissingPattern => "no pattern supplied; use --help", AppError::InvalidNumber => "invalid numeric argument",
+        AppError::InvalidRegex => "invalid or unsupported regular expression", AppError::RegexLimit => "regular expression exceeds the compilation limit",
+        AppError::SymlinkCycle => "filesystem loop detected",
+        AppError::InputLimit => "input line or compressed data exceeds the 256 MiB limit", AppError::UnsupportedCompression => "unsupported compression; --search-zip supports gzip only",
+        fs::Error::NotFound => "no such file or directory", fs::Error::PermissionDenied => "permission denied",
+        _ => "input, output, or allocation failure",
+    };
+}

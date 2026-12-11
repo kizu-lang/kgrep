@@ -1,0 +1,51 @@
+import std::fs;
+import std::mem;
+import std::process;
+import std::string;
+
+fn trim_ascii(bytes: []u8) -> []u8 {
+    var start = 0; var end = mem::len(bytes);
+    while start < end and (bytes[start] == ' ' or bytes[start] == '\t' or bytes[start] == '\r') { start = start + 1; }
+    while end > start and (bytes[end - 1] == ' ' or bytes[end - 1] == '\t' or bytes[end - 1] == '\r') { end = end - 1; }
+    return bytes[start..end];
+}
+fn expand_home(a: Allocator, var out: string::String, bytes: []u8) -> Failure!void {
+    out.clear();
+    if starts(bytes, "~/") {
+        if process::env("HOME") |home| { try out.append_bytes_alloc(a, home); try out.append_bytes_alloc(a, bytes[1..mem::len(bytes)]); return; }
+    }
+    try out.append_bytes_alloc(a, bytes); return;
+}
+fn config_excludes(handle: Io, a: Allocator, path: []u8, var result: string::String) -> Failure!void {
+    if fs::read_file_alloc(handle, a, path, mem::Limit::Bytes(4194304)) |text| {
+        defer text.deinit(a);
+        let bytes = text.as_bytes(); var at = 0; var core = false;
+        while at < mem::len(bytes) {
+            let end = scan1(bytes, at, '\n'); let line = trim_ascii(bytes[at..end]); at = end + 1;
+            if mem::len(line) == 0 or line[0] == '#' or line[0] == ';' { continue; }
+            if line[0] == '[' { core = equal(line, "[core]"); continue; }
+            if !core { continue; }
+            let split = scan1(line, 0, '=');
+            if split == mem::len(line) { continue; }
+            let key = trim_ascii(line[0..split]);
+            if !literal_equal(key, 0, "excludesfile", true) or mem::len(key) != 12 { continue; }
+            let value = trim_ascii(line[split + 1..mem::len(line)]);
+            if mem::len(value) >= 2 and value[0] == '"' and value[mem::len(value) - 1] == '"' { try expand_home(a, var result, value[1..mem::len(value) - 1]); }
+            else { try expand_home(a, var result, value); }
+        }
+    } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory { return failure; } }
+    return;
+}
+fn load_globals(handle: Io, a: Allocator, var context: IgContext) -> Failure!void {
+    var config = string::new_alloc(a); defer config.deinit(a);
+    var exclude = string::new_alloc(a); defer exclude.deinit(a);
+    if process::env("XDG_CONFIG_HOME") |xdg| { try join_path(a, var config, xdg, "git/config"); try join_path(a, var exclude, xdg, "git/ignore"); }
+    else if process::env("HOME") |home| { try join_path(a, var config, home, ".config/git/config"); try join_path(a, var exclude, home, ".config/git/ignore"); }
+    if process::env("GIT_CONFIG_GLOBAL") |global| { try config_excludes(handle, a, global, var exclude); }
+    else {
+        if config.len() > 0 { try config_excludes(handle, a, config.as_bytes(), var exclude); }
+        if process::env("HOME") |home| { try join_path(a, var config, home, ".gitconfig"); try config_excludes(handle, a, config.as_bytes(), var exclude); }
+    }
+    if exclude.len() > 0 { try load_ignore(handle, a, var context, "", exclude.as_bytes(), 0); }
+    return;
+}
