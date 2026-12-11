@@ -11,7 +11,7 @@ struct Regex {
     code: array::Array<Inst>, start: i64, first: [3]u8, first_count: i64, assertions: bool, dfa_ok: bool,
     prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span,
     prefix_fold: bool, required_fold: bool,
-    prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, chunk_prefilter: i64,
+    prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, prefix_teddy: Teddy, chunk_prefilter: i64,
 }
 struct Span { start: i64, end: i64 }
 struct ThreadState { pc: i64, start: i64 }
@@ -219,7 +219,7 @@ fn regex_new(a: Allocator) -> Regex {
         code: array::new_alloc<Inst>(a), start: -1, first: [3]u8{}, first_count: 0, assertions: false, dfa_ok: false,
         prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 },
         prefix_fold: false, required_fold: false,
-        prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), chunk_prefilter: 0,
+        prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), prefix_teddy: teddy_empty(), chunk_prefilter: 0,
     };
 }
 fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: bool, words: bool) -> Failure!void {

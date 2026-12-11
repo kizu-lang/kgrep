@@ -1,4 +1,5 @@
 import std::mem;
+import std::string;
 import std::testing;
 
 test "SIMD masks and tails find every byte position" {
@@ -176,18 +177,24 @@ test "globstar matches zero or many directory components" {
 
 test "gitignore escaping negation and source precedence" {
     let a = mem::page_allocator();
-    var context = ignore_new(a); defer context.deinit(a);
-    try add_rule(a, var context, "root", "*.log", 1);
-    try add_rule(a, var context, "root", "!keep.log", 1);
-    try add_rule(a, var context, "root", "keep.log", 2);
-    try add_rule(a, var context, "root", "!keep.log", 3);
-    try add_rule(a, var context, "root", "\\#literal", 1);
-    try add_rule(a, var context, "root", "space\\ ", 1);
-    testing::expect(ignored(context, "root/drop.log", false));
-    testing::expect(!ignored(context, "root/keep.log", false));
-    testing::expect(ignored(context, "root/#literal", false));
-    testing::expect(ignored(context, "root/space ", false));
-    testing::expect(!ignored(context, "root/space", false));
+    var store = ig_store_new(a); defer store.deinit(a);
+    var l1 = try ig_layer_new(a, "root", "", 1); errdefer l1.deinit(a);
+    try ig_layer_add_rule(a, var l1, "*.log");
+    try ig_layer_add_rule(a, var l1, "!keep.log");
+    try ig_layer_add_rule(a, var l1, "\\#literal");
+    try ig_layer_add_rule(a, var l1, "space\\ ");
+    var cid = try ig_store_push_layer(a, var store, -1, move l1, true);
+    var l2 = try ig_layer_new(a, "root", "", 2); errdefer l2.deinit(a);
+    try ig_layer_add_rule(a, var l2, "keep.log");
+    cid = try ig_store_push_layer(a, var store, cid, move l2, true);
+    var l3 = try ig_layer_new(a, "root", "", 3); errdefer l3.deinit(a);
+    try ig_layer_add_rule(a, var l3, "!keep.log");
+    cid = try ig_store_push_layer(a, var store, cid, move l3, true);
+    testing::expect(ig_store_decision(store, cid, "root/drop.log", "drop.log", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "root/keep.log", "keep.log", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "root/#literal", "#literal", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "root/space ", "space ", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "root/space", "space", false) == 0);
 }
 
 fn check_prefilter_equivalence(pattern: []u8) -> Failure!void {
@@ -199,7 +206,7 @@ fn check_prefilter_equivalence(pattern: []u8) -> Failure!void {
     var cache = dfa_new(a); defer cache.deinit(a);
     try regex_add(a, var fast, pattern, false, false, false); try extract_first(a, var fast);
     try regex_add(a, var plain, pattern, false, false, false);
-    plain.prefix.clear(); plain.required.clear(); plain.prefix_alts.clear(a); plain.prefix_multi = multi_pair_empty(); plain.chunk_prefilter = 0;
+    plain.prefix.clear(); plain.required.clear(); plain.prefix_alts.clear(a); plain.prefix_multi = multi_pair_empty(); plain.prefix_teddy = teddy_empty(); plain.chunk_prefilter = 0;
     var storage = [9]u8{};
     for 0..10 |width| {
         let limit = cast<i64>(cast<u64>(1) << cast<u64>(width));
@@ -225,4 +232,153 @@ test "literal prefilters preserve VM and DFA results over exhaustive inputs" {
     try check_prefilter_equivalence("^ab.*ba$");
     try check_prefilter_equivalence("(?:ab|ba)[ab]+");
     try check_prefilter_equivalence("(?i)ab[ab]+");
+}
+
+test "Teddy 5-way and 8-way SIMD match every position and respect priority" {
+    let a = mem::page_allocator();
+    var opt5 = options_new(a); defer opt5.deinit(a);
+    try add_patterns(a, var opt5, "PyObject|PyDict|PyList|PyTuple|PyLong", false);
+    let m5 = try make_matcher(a, opt5); defer m5.deinit(a);
+    testing::expect(m5.teddy.active and (m5.teddy.kind == 1 or m5.teddy.kind == 2));
+    var vm = vm_new(a); defer vm.deinit(a);
+    var data = [193]u8{};
+    for 0..193 |i| { data[i] = 'x'; }
+    for 0..185 |pos| {
+        let needle = "PyTuple";
+        for 0..7 |k| { data[pos + k] = needle[k]; }
+        {
+            let bytes = data.as_bytes();
+            if try matcher_find(a, m5, var vm, bytes, 0) |span| { testing::expect(span.start == pos and span.end == pos + 7); }
+            else { testing::fail("missing 5-way Teddy match"); }
+        }
+        for 0..7 |k| { data[pos + k] = 'x'; }
+    }
+    var opt8 = options_new(a); defer opt8.deinit(a);
+    try add_patterns(a, var opt8, "fn |struct |enum |let |pub |const |match |return ", false);
+    let m8 = try make_matcher(a, opt8); defer m8.deinit(a);
+    testing::expect(m8.teddy.active and (m8.teddy.kind == 6 or m8.teddy.kind == 7));
+    for 0..185 |pos| {
+        let needle = "return ";
+        for 0..7 |k| { data[pos + k] = needle[k]; }
+        {
+            let bytes = data.as_bytes();
+            if try matcher_find(a, m8, var vm, bytes, 0) |span| { testing::expect(span.start == pos and span.end == pos + 7); }
+            else { testing::fail("missing 8-way Teddy match"); }
+        }
+        for 0..7 |k| { data[pos + k] = 'x'; }
+    }
+    var opt_fold = options_new(a); defer opt_fold.deinit(a);
+    opt_fold.case_mode = 1;
+    try add_patterns(a, var opt_fold, "PyObject|PyDict|PyList|PyTuple|PyLong", false);
+    let m_fold = try make_matcher(a, opt_fold); defer m_fold.deinit(a);
+    testing::expect(m_fold.teddy.active);
+    if try matcher_find(a, m_fold, var vm, "xxxx pyLONG yyyy", 0) |span| { testing::expect(span.start == 5 and span.end == 11); }
+    else { testing::fail("missing folded 5-way Teddy match"); }
+    var opt12 = options_new(a); defer opt12.deinit(a);
+    try add_patterns(a, var opt12, "alpha|beta|gamma|delta|epsilon|zeta|eta|theta|alphabeta|iota|kappa|lambda", false);
+    let m12 = try make_matcher(a, opt12); defer m12.deinit(a);
+    testing::expect(m12.teddy.active);
+    if try matcher_find(a, m12, var vm, "zz alphabeta zz", 0) |span| { testing::expect(span.start == 3 and span.end == 8); }
+    else { testing::fail("missing 12-way Teddy priority match"); }
+}
+
+test "Teddy nibble fallback and 1-byte mode match all byte ranges" {
+    let a = mem::page_allocator();
+    var opt_nib = options_new(a); defer opt_nib.deinit(a);
+    opt_nib.fixed = true;
+    try add_patterns(a, var opt_nib, "!ab\n1cd\nAef\nQgh\naij\n~kl", true);
+    let m_nib = try make_matcher(a, opt_nib); defer m_nib.deinit(a);
+    testing::expect(m_nib.teddy.active);
+    var vm = vm_new(a); defer vm.deinit(a);
+    if try matcher_find(a, m_nib, var vm, "xxxxxxxxxxxxxxxxxxxxxxxxxxxx ~kl yyy", 0) |span| { testing::expect(span.start == 29 and span.end == 32); }
+    else { testing::fail("missing nibble Teddy match"); }
+    var opt1 = options_new(a); defer opt1.deinit(a);
+    try add_patterns(a, var opt1, "a|b|c|d|e", false);
+    let m1 = try make_matcher(a, opt1); defer m1.deinit(a);
+    testing::expect(m1.teddy.active and m1.teddy.kind == 8);
+    if try matcher_find(a, m1, var vm, "zzzzzzzzzzzzzzzzzzzzzzzzdzzz", 0) |span| { testing::expect(span.start == 24 and span.end == 25); }
+    else { testing::fail("missing 1-byte Teddy match"); }
+}
+
+test "indexed ignore handles 225 rules with exact precedence and hidden dir negation" {
+    let a = mem::page_allocator();
+    var store = ig_store_new(a); defer store.deinit(a);
+    var layer = try ig_layer_new(a, "repo", "", 2); errdefer layer.deinit(a);
+    var rule = string::new_alloc(a); defer rule.deinit(a);
+    for 0..100 |i| {
+        rule.clear();
+        try rule.append_bytes_alloc(a, "gen_exact_");
+        try append_number(a, var rule, i);
+        try ig_layer_add_rule(a, var layer, rule.as_bytes());
+    }
+    for 0..90 |i| {
+        rule.clear();
+        try rule.append_bytes_alloc(a, "*.ext");
+        try append_number(a, var rule, i);
+        try ig_layer_add_rule(a, var layer, rule.as_bytes());
+    }
+    for 0..20 |i| {
+        rule.clear();
+        try rule.append_bytes_alloc(a, "/anchor_dir/file_");
+        try append_number(a, var rule, i);
+        try ig_layer_add_rule(a, var layer, rule.as_bytes());
+    }
+    try ig_layer_add_rule(a, var layer, "*.pyc");
+    try ig_layer_add_rule(a, var layer, "!keep.pyc");
+    try ig_layer_add_rule(a, var layer, "!gen_exact_42");
+    try ig_layer_add_rule(a, var layer, "gen_exact_42/");
+    try ig_layer_add_rule(a, var layer, "libpython*.a");
+    try ig_layer_add_rule(a, var layer, "!**/*.keep.ext5");
+    try ig_layer_add_rule(a, var layer, ".idea/");
+    try ig_layer_add_rule(a, var layer, "!/Platforms/Android/testbed/.idea/");
+    try ig_layer_add_rule(a, var layer, "/Platforms/Android/testbed/.idea/*");
+    try ig_layer_add_rule(a, var layer, "!/Platforms/Android/testbed/.idea/inspectionProfiles/");
+    for 0..5 |i| {
+        rule.clear();
+        try rule.append_bytes_alloc(a, "tmp_pref_");
+        try append_number(a, var rule, i);
+        try rule.append_byte_alloc(a, '*');
+        try ig_layer_add_rule(a, var layer, rule.as_bytes());
+    }
+    testing::expect(layer.rule_count == 225);
+    let cid = try ig_store_push_layer(a, var store, -1, move layer, true);
+    testing::expect(ig_store_has_includes(store, cid));
+    testing::expect(ig_store_decision(store, cid, "repo/gen_exact_7", "gen_exact_7", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/gen_exact_42", "gen_exact_42", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/gen_exact_42", "gen_exact_42", true) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/foo.ext88", "foo.ext88", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/sub/bar.keep.ext5", "bar.keep.ext5", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/mod.pyc", "mod.pyc", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/keep.pyc", "keep.pyc", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/anchor_dir/file_19", "file_19", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/sub/anchor_dir/file_19", "file_19", false) == 0);
+    testing::expect(ig_store_decision(store, cid, "repo/libpython3.14.a", "libpython3.14.a", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/tmp_pref_3_xyz", "tmp_pref_3_xyz", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Other/.idea", ".idea", true) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Platforms/Android/testbed/.idea", ".idea", true) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Platforms/Android/testbed/.idea/workspace.xml", "workspace.xml", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Platforms/Android/testbed/.idea/inspectionProfiles", "inspectionProfiles", true) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Platforms/Android/testbed/.idea/inspectionProfiles/Project_Default.xml", "Project_Default.xml", false) == 0);
+}
+
+test "DFA cache flushes cleanly on large input without permanent disable" {
+    let a = mem::page_allocator();
+    var regex = regex_new(a); defer regex.deinit(a);
+    try regex_add(a, var regex, "[ab]*a[ab]{8}", false, false, false);
+    var vm = vm_new(a); defer vm.deinit(a);
+    var dfa = dfa_new(a); defer dfa.deinit(a);
+    var pad = string::new_alloc(a); defer pad.deinit(a);
+    for 0..5000 |_| { try pad.append_byte_alloc(a, 'b'); }
+    try pad.append_byte_alloc(a, 'a');
+    var bytes = [11]u8{};
+    for 0..512 |value| {
+        if value % 128 == 0 {
+            testing::expect(!(try regex_has(a, regex, var vm, var dfa, pad.as_bytes())));
+        }
+        for 0..11 |i| { bytes[i] = if (value & (1 << i)) == 0 { 'a' } else { 'b' }; }
+        let input = bytes.as_bytes();
+        let expected = (try regex_find(a, regex, var vm, input, 0)) != null;
+        testing::expect((try regex_has(a, regex, var vm, var dfa, input)) == expected);
+    }
+    testing::expect(dfa.flushes > 0 and !dfa.disabled and dfa.states.len() <= 256);
 }

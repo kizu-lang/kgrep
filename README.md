@@ -45,14 +45,14 @@ inspected first. Checksums share the release distribution channel.
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 7 9700X (8 cores / 16 threads), Linux x86-64, warm page cache, 9-round interleaved medians**.
+Measured on **AMD Ryzen 7 9700X (8 cores / 16 threads), Linux x86-64 (WSL2), warm page cache, 9-round interleaved medians**.
 
 Binaries compared:
 - `kgrep 0.1.0` (`linux-amd64-v3`, built with official Kizu `v0.34.0`, safe 128-bit `std::simd::u8x16`, 0 `unsafe`, 0 C, 0 PCRE2) — **403 KiB** stripped
 - `bgrep 0.1.6` (`linux-x86_64`, non-baseline release binary) — **2.98 MiB** stripped
-- `ripgrep 16.0.0` — **6.59 MiB** stripped
+- `ripgrep 16.0.0` (official stripped release binary) — **4.43 MiB** gnu / **4.98 MiB** musl
 
-Corpus: `kizu-lang/kizu` repository (3,773 files) + 56.6 MiB concatenated source file (`big50m.txt`). Every workload below was verified for **9/9 byte-exact SHA-256 output parity** (`kgrep == bgrep == ripgrep`) under `--sort path --color never --no-heading` (and `--no-config` for `rg`).
+Corpus: `kizu-lang/kizu` repository (3,773 files) + 54.0 MiB (56.7 MB) concatenated source file (`big50m.txt`). Every workload below was verified for **9/9 byte-exact SHA-256 output parity** (`kgrep == bgrep == ripgrep`) under `--sort path --color never --no-heading` (and `--no-config` for `rg`). Scope note: `kgrep` uses ASCII/byte-regex semantics (no Unicode properties or Unicode case folding), whereas `ripgrep` provides full Unicode regex support.
 
 ### 1. Real Repository Workloads (default flags, 3,773 files)
 
@@ -65,7 +65,7 @@ Corpus: `kizu-lang/kizu` repository (3,773 files) + 56.6 MiB concatenated source
 | `regex 'fn [a-z_]+\('` | **6.63 ms** | 8.51 ms | 7.71 ms | **1.16× faster** | **1.28× faster** |
 | `--files` | **2.13 ms** | 3.98 ms | 5.10 ms | **2.39× faster** | **1.87× faster** |
 
-### 2. Single-Core Large File (56.6 MiB, `-j 1`)
+### 2. Single-Core Large File (54.0 MiB / 56.7 MB, `-j 1`)
 
 | Workload | `kgrep 0.1.0` | `bgrep 0.1.6` | `ripgrep 16.0.0` | vs `ripgrep` | vs `bgrep` |
 |---|---:|---:|---:|---:|---:|
@@ -79,11 +79,13 @@ Corpus: `kizu-lang/kizu` repository (3,773 files) + 56.6 MiB concatenated source
 
 | Metric | `kgrep 0.1.0` | `bgrep 0.1.6` | `ripgrep 16.0.0` |
 |---|---:|---:|---:|
-| Stripped binary size | **403 KiB** | 2.98 MiB (7.6×) | 6.59 MiB (16.7×) |
+| Stripped binary size | **403 KiB** | 2.98 MiB (7.6×) | 4.43 MiB gnu / 4.98 MiB musl (11.2× / 12.6×) |
 | Empty startup (`--version`) | **0.53 ms** | 0.70 ms | 0.93 ms |
 | `-j 1 --files` total syscalls | **1,977** (11 `write`, 0 `clone3`) | 2,320 | — |
 
 **Honest Notes:**
+- Measured under Linux x86-64 on **WSL2**; absolute numbers vary on bare-metal Linux.
+- `kgrep` implements ASCII/byte-oriented regexes and case folding rather than full Unicode regexes, which keeps the engine and binary small compared to `ripgrep`.
 - Single-core raw throughput uses safe 128-bit `std::simd::u8x16` + 256 KiB `read()` (no `mmap`, no 256-bit AVX2 yet), so on single-file raw scans `kgrep` matches or edges `ripgrep` on literals (`~12.5 GB/s` rare scan) while trailing `bgrep`'s AVX2 raw scan and `ripgrep` on 3-way alternation / regex.
 - Thread scaling: default flags cap workers sensibly for low-contention repository walks and stay smooth up to `-j 16` (`7.35 ms` vs `ripgrep 8.48 ms` vs `bgrep 10.73 ms` on `literal 'fn '`), while at explicit `-j 4` `bgrep` runs `4.12 ms` vs `kgrep 6.56 ms` vs `ripgrep 7.23 ms`.
 
@@ -121,26 +123,32 @@ SQL, Java, Ruby, Nix, and Blood.
   one/two/three/four-byte search, backward newline scan, NUL detection, newline
   popcount, and rare-byte packed-pair literal filters (exact and case-folded).
   Two-to-four literal alternations use 64-byte-unrolled multi-byte SIMD
-  prefilters; larger literal sets use a compact edge-list Aho–Corasick
-  automaton.
+  prefilters; 5–64 literal alternations use 64-byte-unrolled `u8x16` multi-set
+  SIMD prefilters with inline 3-byte bucket verification; larger literal sets (>64) use
+  a compact edge-list Aho–Corasick automaton.
 - Regex compiles to a bounded Thompson program. Ordered PikeVM execution
   preserves greedy/lazy and alternation priority without exponential
   backtracking. Eligible boolean searches—including `Mode::Lines` when match
-  spans are not needed—use a bounded lazy DFA; assertions and cache saturation
-  fall back to the VM. Literal-prefix, case-folded prefix, 2–4 way prefix
-  alternation, and required-inner-literal extraction drive chunk-wide SIMD
-  prefiltering directly across 256 KiB buffers, jumping straight into the DFA
-  on prefix hits.
+  spans are not needed—use a bounded lazy DFA that flushes and reuses its
+  256-state cache on saturation (with a thrash guard falling back to the VM on
+  pathological state blowup). Literal-prefix, case-folded prefix, 2–64 way
+  prefix alternation, and required-inner-literal extraction drive chunk-wide
+  SIMD prefiltering directly across 256 KiB buffers, jumping straight into the
+  DFA on prefix hits.
 - Unsorted `ReadDir` preserves entry kinds and observes `.git`, `.gitignore`,
   `.ignore`, and `.rgignore` in the same pass, avoiding failed probes on
-  directories without ignore files. Ignore rules are shared by ID across
-  subdirectories and use exact/suffix/prefix/`u64`-NFA glob fast paths.
+  directories without ignore files. Each ignore file compiles once into an
+  immutable O(1) indexed layer (hash tables for exact basenames, single-dot
+  extensions, and anchored paths, plus a compact fallback slice for complex
+  globs) chained by parent ID inside a shared `RwLock<IgStore>` with zero
+  per-directory rule copying and exact Gitignore/hidden-directory negation
+  precedence.
 - Single-thread and single-file invocations run inline on the main thread with
   zero thread creation or mutex locking. Parallel runs use long-lived scoped
   workers (with worker 0 on the main thread), per-worker scratch Regions,
   reusable 256 KiB 4096-aligned read buffers, per-worker local directory stacks
-  with coarse-grained batched donation only when idle workers exist, and flat
-  reusable scheduler buffers.
+  with dynamic directory and mid-loop file-batch donation when idle workers
+  exist, and flat reusable scheduler buffers.
 - A 64 KiB per-worker output batch buffer and file ownership prevent output
   from different files interleaving while minimizing `write()` syscalls. Quiet
   search publishes an atomic stop flag. `--files` never opens file contents or
@@ -172,12 +180,12 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-Current local verification: **15 unit test groups and 154 fixture/parallel
-checks plus real-repository checks passed**, against ripgrep 15.2.0. Tests cover ignore precedence,
-negation, globstar, fast-path globs, sorted directory order, symlink loops, binary detection,
+Current local verification: **19 unit test groups and 168 fixture/parallel
+checks plus real-repository checks passed**, against ripgrep 15.2.0. Tests cover 225-rule indexed ignore precedence,
+hidden-directory negation (`.idea`), globstar, fast-path globs, sorted directory order, symlink loops, binary detection,
 CRLF, empty input, final newline absence, stdin, gzip, context, output modes,
-2–4 way multi-literal SIMD (exact and `-i`), regex prefix/alternation prefilters,
-and reads spanning 256 KiB boundaries. Results and output SHA-256
+2–4 way multi-literal SIMD and 5–64 way multi-set SIMD (exact and `-i`), regex prefix/alternation prefilters,
+DFA cache flushing and thrash fallback, and reads spanning 256 KiB boundaries. Results and output SHA-256
 hashes are written to `.artifacts/parity.json`.
 
 Manual byte-identical comparison:

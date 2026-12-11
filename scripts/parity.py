@@ -131,6 +131,15 @@ case("chunk256k-multi3", "-n", "-b", "fn |struct |enum ", "chunk256k")
 case("chunk256k-regex", "-n", "-b", r"fn [a-z_]+\(", "chunk256k")
 case("chunk256k-regex-count", "-c", r"fn [a-z_]+\(", "chunk256k")
 case("chunk256k-word", "-w", "-n", "foo", "chunk256k")
+case("ignore-hidden-negation", "--files", "hidden-neg")
+case("ignore-225-rules", "--files", "many-rules")
+case("multi-five", "-n", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-tree")
+case("multi-five-fold", "-in", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-tree")
+case("multi-five-word", "-wn", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-tree")
+case("multi-eight", "-n", "fn |struct |enum |let |pub |const |match |return ", "tree")
+case("regex-alt-five", "-n", r"(?:PyObject|PyDict|PyList|PyTuple|PyLong)_[A-Za-z]+", "py-tree")
+case("chunk256k-multi5", "-n", "-b", "PyObject|PyDict|PyList|PyTuple|PyLong", "chunk256k")
+case("chunk256k-multi5-list", "-l", "PyObject|PyDict|PyList|PyTuple|PyLong", "chunk256k")
 
 
 def fixture(root):
@@ -164,10 +173,26 @@ def fixture(root):
     write("huge", "x" * 131070 + "needle" + "x" * 131070 + "\n")
     write("stream", "blank\n" * 21844 + "needle\n" + "after\n" * 4 + "blank\n" * 21844 + "needle\n")
     pad_a = "filler line padding 0123456789\n" * 8456
-    pad_b = "x" * (262144 - len(pad_a) - 3) + "fn edge_256k(x)\n"
-    pad_c = "y" * (266240 - len(pad_a) - len(pad_b) - 4) + "struct Edge266k {\n"
-    pad_d = "z" * 4090 + "enum EdgeEnd\nfoo foobar foo\n"
+    pad_b = "x" * (262144 - len(pad_a) - 3) + "fn edge_256k(x) PyObject_HEAD\n"
+    pad_c = "y" * (266240 - len(pad_a) - len(pad_b) - 4) + "struct Edge266k { PyTuple\n"
+    pad_d = "z" * 4090 + "enum EdgeEnd PyLong\nfoo foobar foo\n"
     write("chunk256k", pad_a + pad_b + pad_c + pad_d)
+    (root / "hidden-neg/.git").mkdir(parents=True)
+    write("hidden-neg/.gitignore", ".idea/\n!/Platforms/Android/testbed/.idea/\n/Platforms/Android/testbed/.idea/*\n!/Platforms/Android/testbed/.idea/inspectionProfiles/\n*.pyc\n!keep.pyc\n")
+    for name in ("Platforms/Android/testbed/.idea/inspectionProfiles/Project_Default.xml", "Platforms/Android/testbed/.idea/workspace.xml", "Other/.idea/x.xml", "keep.pyc", "drop.pyc", ".hidden_other", "plain.txt"):
+        write("hidden-neg/" + name, "xml\n")
+    (root / "many-rules/.git").mkdir(parents=True)
+    rules_225 = [f"gen_exact_{i}" for i in range(100)] + [f"*.ext{i}" for i in range(90)] + [f"/anchor_dir/file_{i}" for i in range(20)] + [
+        "*.pyc", "!keep.pyc", "!gen_exact_42", "gen_exact_42/", "libpython*.a", "!**/*.keep.ext5",
+        ".idea/", "!/app/.idea/", "/app/.idea/*", "!/app/.idea/keep.xml",
+        "tmp_pref_0*", "tmp_pref_1*", "tmp_pref_2*", "tmp_pref_3*", "tmp_pref_4*",
+    ]
+    assert len(rules_225) == 225
+    write("many-rules/.gitignore", "\n".join(rules_225) + "\n")
+    for name in ("gen_exact_7", "gen_exact_42", "sub/gen_exact_42/nested.txt", "a.ext88", "sub/b.keep.ext5", "drop.pyc", "keep.pyc", "anchor_dir/file_19", "sub/anchor_dir/file_19", "libpython3.14.a", "tmp_pref_3_x", "app/.idea/keep.xml", "app/.idea/drop.xml", "other/.idea/drop.xml", "plain.py"):
+        write("many-rules/" + name, "ok\n")
+    write("py-tree/mod.c", "Py_INCREF(x);\nPyObject *o;\nPyDict_New();\npylong_helper();\nPyList_Append(a, b);\nPyTuple_Pack(1, o);\nPyLong_FromLong(42);\nPyLonger_NotWord();\n")
+    write("py-tree/other.py", "def f():\n    return 1\n# PyTuple comment\n# pyobject lower\n")
     write("links/plain", "foo\n")
     (root / "parent/.git").mkdir(parents=True)
     write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
@@ -343,6 +368,24 @@ def main():
                 ok = code == 0 and len(groups) == 8 and len(set(groups)) == 8 and len(lines) == 32768 and set(counts.values()) == {4096}
                 reports.append(dict(name=f"file-atomic-output-{jobs}", passed=ok))
                 if not ok: failures.append(f"file-atomic-output-{jobs}"); print("FAIL output blocks", jobs, error[:300])
+            big_expected = []
+            for i in range(200):
+                name = f"bigdir/f{i:03}.txt"
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"line1\nPyTuple item\nline3\n")
+                big_expected.append(f"{name.replace('/', os.sep)}:2:PyTuple item".encode())
+            for jobs in (1, 4, 8):
+                code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "-n", "PyObject|PyDict|PyList|PyTuple|PyLong", "bigdir"], root)
+                ok = code == 0 and sorted(output.splitlines()) == sorted(big_expected)
+                reports.append(dict(name=f"bigdir-steal-multi5-{jobs}", passed=ok))
+                if not ok: failures.append(f"bigdir-steal-multi5-{jobs}"); print("FAIL bigdir", jobs, error[:300])
+            for jobs in (1, 4):
+                code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "--files", "hidden-neg"], root)
+                ref = platform_expected(base64.b64decode(goldens["ignore-hidden-negation"]["stdout"]), ["--files", "hidden-neg"], root)
+                ok = code == 0 and sorted(output.splitlines()) == sorted(ref.splitlines())
+                reports.append(dict(name=f"parallel-hidden-neg-{jobs}", passed=ok))
+                if not ok: failures.append(f"parallel-hidden-neg-{jobs}"); print("FAIL hidden-neg", jobs, error[:300])
     if args.record_goldens:
         golden_path.write_text(json.dumps(goldens, indent=2) + "\n")
         print(f"Recorded {len(goldens)} independent goldens from {subprocess.check_output([rg, '--version']).decode().splitlines()[0]}")

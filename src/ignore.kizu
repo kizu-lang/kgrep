@@ -6,16 +6,223 @@ import std::string;
 enum GKind { Byte, Any, Star, Globstar, Globdir, Class }
 enum GlobFast { General, Exact, Suffix, Prefix }
 struct GToken { kind: GKind, byte: u8, bits: [4]u64 }
-struct Glob { tokens: array::Array<GToken>, literal: string::String, fast: GlobFast, slash: bool, anchored: bool, directory: bool }
+struct Glob {
+    tokens: array::Array<GToken>,
+    literal: string::String,
+    fast: GlobFast,
+    slash: bool,
+    anchored: bool,
+    directory: bool,
+    first_byte: u8,
+    has_first: bool,
+    last_byte: u8,
+    has_last: bool,
+}
 struct Rule { glob: Glob, base: string::String, prefix: string::String, include: bool, priority: i64 }
 struct IgContext { rules: array::Array<Rule>, repo: bool, global_loaded: bool }
+
+struct IgSlot {
+    hash: u64,
+    key_start: i64,
+    key_end: i64,
+    any_seq: i64,
+    any_include: bool,
+    dir_seq: i64,
+    dir_include: bool,
+}
+struct IgTable {
+    keys: string::String,
+    slots: array::Array<IgSlot>,
+    count: i64,
+}
+struct IgFallback {
+    glob: Glob,
+    seq: i64,
+    include: bool,
+}
+struct IgLayer {
+    base: string::String,
+    prefix: string::String,
+    priority: i64,
+    exact_name: IgTable,
+    ext_map: IgTable,
+    anchored: IgTable,
+    fallback: array::Array<IgFallback>,
+    max_fallback_seq: i64,
+    rule_count: i64,
+    has_includes: bool,
+}
+struct IgNode {
+    parent: i64,
+    layer_id: i64,
+    priority: i64,
+    repo: bool,
+    resets_vcs: bool,
+    has_any_includes: bool,
+    has_non_vcs_includes: bool,
+    max_prio_up: i64,
+    max_non_vcs_prio_up: i64,
+}
+struct IgStore {
+    layers: array::Array<IgLayer>,
+    nodes: array::Array<IgNode>,
+    global_loaded: bool,
+    global_layer_id: i64,
+    global_has_includes: bool,
+}
 
 pub fn (move self: Glob) deinit(a: Allocator) -> void { self.tokens.deinit(a); self.literal.deinit(a); return; }
 pub fn (move self: Rule) deinit(a: Allocator) -> void { self.glob.deinit(a); self.base.deinit(a); self.prefix.deinit(a); return; }
 pub fn (move self: IgContext) deinit(a: Allocator) -> void { self.rules.deinit(a); return; }
+pub fn (move self: IgTable) deinit(a: Allocator) -> void { self.keys.deinit(a); self.slots.deinit(a); return; }
+pub fn (move self: IgFallback) deinit(a: Allocator) -> void { self.glob.deinit(a); return; }
+pub fn (move self: IgLayer) deinit(a: Allocator) -> void {
+    self.base.deinit(a); self.prefix.deinit(a);
+    self.exact_name.deinit(a); self.ext_map.deinit(a); self.anchored.deinit(a);
+    self.fallback.deinit(a);
+    return;
+}
+pub fn (move self: IgStore) deinit(a: Allocator) -> void { self.layers.deinit(a); self.nodes.deinit(a); return; }
+
 fn ignore_new(a: Allocator) -> IgContext { return IgContext { rules: array::new_alloc<Rule>(a), repo: false, global_loaded: false }; }
+fn ig_table_new(a: Allocator) -> IgTable { return IgTable { keys: string::new_alloc(a), slots: array::new_alloc<IgSlot>(a), count: 0 }; }
+fn ig_slot_empty() -> IgSlot {
+    return IgSlot { hash: 0, key_start: 0, key_end: 0, any_seq: -1, any_include: false, dir_seq: -1, dir_include: false };
+}
+fn ig_layer_new(a: Allocator, base: []u8, prefix: []u8, priority: i64) -> Failure!IgLayer {
+    let base_s = try string::from_bytes_alloc(a, base); errdefer base_s.deinit(a);
+    let pref_s = try string::from_bytes_alloc(a, prefix); errdefer pref_s.deinit(a);
+    return IgLayer {
+        base: move base_s, prefix: move pref_s, priority: priority,
+        exact_name: ig_table_new(a), ext_map: ig_table_new(a), anchored: ig_table_new(a),
+        fallback: array::new_alloc<IgFallback>(a), max_fallback_seq: -1, rule_count: 0, has_includes: false,
+    };
+}
+fn ig_store_new(a: Allocator) -> IgStore {
+    return IgStore {
+        layers: array::new_alloc<IgLayer>(a),
+        nodes: array::new_alloc<IgNode>(a),
+        global_loaded: false,
+        global_layer_id: -1,
+        global_has_includes: false,
+    };
+}
+
+fn ig_hash_bytes(bytes: []u8, norm_sep: bool) -> u64 {
+    var h: u64 = 14695981039346656037;
+    let n = mem::len(bytes);
+    if !norm_sep {
+        for 0..n |i| {
+            h = (h ^ cast<u64>(bytes[i])) * 1099511628211;
+        }
+        return h;
+    }
+    for 0..n |i| {
+        var b = bytes[i];
+        if path_separator(b) { b = '/'; }
+        h = (h ^ cast<u64>(b)) * 1099511628211;
+    }
+    return h;
+}
+fn ig_key_equal(stored: []u8, query: []u8, norm_sep: bool) -> bool {
+    let n = mem::len(stored);
+    if n != mem::len(query) { return false; }
+    if !norm_sep { return equal(stored, query); }
+    for 0..n |i| {
+        var b = query[i];
+        if path_separator(b) { b = '/'; }
+        if stored[i] != b { return false; }
+    }
+    return true;
+}
+fn ig_table_rehash(a: Allocator, var tbl: IgTable, new_cap: i64) -> Failure!void {
+    var saved = array::new_alloc<IgSlot>(a); defer saved.deinit(a);
+    try saved.reserve_alloc(a, tbl.count);
+    for 0..tbl.slots.len() |i| {
+        let s = tbl.slots.get_or_panic(i);
+        if s.key_end > 0 { try saved.push_alloc(a, s); }
+    }
+    tbl.slots.clear(a);
+    try tbl.slots.reserve_alloc(a, new_cap);
+    for 0..new_cap |_| { try tbl.slots.push_alloc(a, ig_slot_empty()); }
+    let mask = new_cap - 1;
+    for 0..saved.len() |i| {
+        let s = saved.get_or_panic(i);
+        var idx = cast<i64>(s.hash & cast<u64>(mask));
+        while tbl.slots.get_or_panic(idx).key_end > 0 { idx = (idx + 1) & mask; }
+        try tbl.slots.set(idx, s);
+    }
+    return;
+}
+fn ig_table_put(a: Allocator, var tbl: IgTable, key: []u8, seq: i64, include: bool, dir_only: bool) -> Failure!void {
+    if mem::len(key) == 0 { return; }
+    if tbl.slots.len() == 0 { try ig_table_rehash(a, var tbl, 16); }
+    else if (tbl.count + 1) * 2 > tbl.slots.len() { let doubled = tbl.slots.len() * 2; try ig_table_rehash(a, var tbl, doubled); }
+    let h = ig_hash_bytes(key, false);
+    let mask = tbl.slots.len() - 1;
+    var idx = cast<i64>(h & cast<u64>(mask));
+    while true {
+        var s = tbl.slots.get_or_panic(idx);
+        if s.key_end == 0 {
+            let start = tbl.keys.len();
+            try tbl.keys.append_bytes_alloc(a, key);
+            let end = tbl.keys.len();
+            var any_seq: i64 = -1;
+            var any_inc = false;
+            if !dir_only { any_seq = seq; any_inc = include; }
+            try tbl.slots.set(idx, IgSlot {
+                hash: h, key_start: start, key_end: end,
+                any_seq: any_seq, any_include: any_inc,
+                dir_seq: seq, dir_include: include,
+            });
+            tbl.count = tbl.count + 1;
+            return;
+        }
+        var same = false;
+        if s.hash == h {
+            let kbytes = tbl.keys.as_bytes();
+            same = equal(kbytes[s.key_start..s.key_end], key);
+        }
+        if same {
+            if !dir_only {
+                if seq > s.any_seq { s.any_seq = seq; s.any_include = include; }
+            }
+            if seq > s.dir_seq { s.dir_seq = seq; s.dir_include = include; }
+            try tbl.slots.set(idx, s);
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return;
+}
+fn ig_table_lookup(tbl: IgTable, key: []u8, is_dir: bool, norm_sep: bool, var best_seq: i64, var best_include: bool) -> void {
+    let cap = tbl.slots.len();
+    if cap == 0 or mem::len(key) == 0 { return; }
+    let h = ig_hash_bytes(key, norm_sep);
+    let mask = cap - 1;
+    var idx = cast<i64>(h & cast<u64>(mask));
+    let kbytes = tbl.keys.as_bytes();
+    while true {
+        let s = tbl.slots.get_or_panic(idx);
+        if s.key_end == 0 { return; }
+        if s.hash == h and ig_key_equal(kbytes[s.key_start..s.key_end], key, norm_sep) {
+            var seq = s.any_seq;
+            var inc = s.any_include;
+            if is_dir { seq = s.dir_seq; inc = s.dir_include; }
+            if seq > best_seq { best_seq = seq; best_include = inc; }
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return;
+}
+
 fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
-    var out = Glob { tokens: array::new_alloc<GToken>(a), literal: string::new_alloc(a), fast: GlobFast::General, slash: false, anchored: false, directory: false };
+    var out = Glob {
+        tokens: array::new_alloc<GToken>(a), literal: string::new_alloc(a),
+        fast: GlobFast::General, slash: false, anchored: false, directory: false,
+        first_byte: 0, has_first: false, last_byte: 0, has_last: false,
+    };
     errdefer out.deinit(a);
     var at = 0;
     var end = mem::len(bytes);
@@ -54,6 +261,12 @@ fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
         try out.tokens.push_alloc(a, token);
     }
     let tlen = out.tokens.len();
+    if tlen > 0 {
+        let first_tok = out.tokens.get_or_panic(0);
+        if first_tok.kind == GKind::Byte and first_tok.byte != '/' { out.first_byte = first_tok.byte; out.has_first = true; }
+        let last_tok = out.tokens.get_or_panic(tlen - 1);
+        if last_tok.kind == GKind::Byte and last_tok.byte != '/' { out.last_byte = last_tok.byte; out.has_last = true; }
+    }
     var all_bytes = true;
     for 0..tlen |i| { if out.tokens.get_or_panic(i).kind != GKind::Byte { all_bytes = false; break; } }
     if all_bytes {
@@ -203,7 +416,8 @@ fn rule_matches_named(rule: Rule, path: []u8, known_name: []u8, is_dir: bool, fo
     if mem::len(known_name) > 0 { return glob_match(rule.glob, known_name, fold); }
     return glob_match(rule.glob, basename(relative), fold);
 }
-fn add_rule(a: Allocator, var context: IgContext, base: []u8, raw: []u8, priority: i64) -> Failure!void {
+
+fn ig_layer_add_rule(a: Allocator, var layer: IgLayer, raw: []u8) -> Failure!void {
     if mem::len(raw) == 0 or raw[0] == '#' { return; }
     var end = mem::len(raw);
     if end > 0 and raw[end - 1] == '\r' { end = end - 1; }
@@ -218,104 +432,323 @@ fn add_rule(a: Allocator, var context: IgContext, base: []u8, raw: []u8, priorit
     var include = false;
     if raw[0] == '!' { include = true; at = 1; }
     if at == end { return; }
-    let glob = try glob_compile(a, raw[at..end]); errdefer glob.deinit(a);
-    let directory = try string::from_bytes_alloc(a, base); errdefer directory.deinit(a);
-    try context.rules.push_alloc(a, Rule { glob: move glob, base: move directory, prefix: string::new_alloc(a), include: include, priority: priority });
+    var glob = try glob_compile(a, raw[at..end]); errdefer glob.deinit(a);
+    let seq = layer.rule_count;
+    layer.rule_count = layer.rule_count + 1;
+    if include { layer.has_includes = true; }
+    if !glob.slash and !glob.anchored {
+        if glob.fast == GlobFast::Exact and glob.literal.len() > 0 {
+            { try ig_table_put(a, var layer.exact_name, glob.literal.as_bytes(), seq, include, glob.directory); }
+            glob.deinit(a);
+            return;
+        }
+        if glob.fast == GlobFast::Suffix and glob.literal.len() >= 2 {
+            var is_single_ext = false;
+            {
+                let lit = glob.literal.as_bytes();
+                if lit[0] == '.' and scan1(lit, 1, '.') == mem::len(lit) {
+                    try ig_table_put(a, var layer.ext_map, lit, seq, include, glob.directory);
+                    is_single_ext = true;
+                }
+            }
+            if is_single_ext { glob.deinit(a); return; }
+        }
+    } else if glob.fast == GlobFast::Exact and glob.literal.len() > 0 {
+        {
+            let lit = glob.literal.as_bytes();
+            let pref = layer.prefix.as_bytes();
+            if mem::len(pref) == 0 {
+                try ig_table_put(a, var layer.anchored, lit, seq, include, glob.directory);
+            } else if starts(lit, pref) and mem::len(lit) > mem::len(pref) {
+                try ig_table_put(a, var layer.anchored, lit[mem::len(pref)..mem::len(lit)], seq, include, glob.directory);
+            }
+        }
+        glob.deinit(a);
+        return;
+    }
+    layer.max_fallback_seq = seq;
+    try layer.fallback.push_alloc(a, IgFallback { glob: move glob, seq: seq, include: include });
     return;
 }
-fn load_ignore(handle: Io, a: Allocator, var context: IgContext, base: []u8, path: []u8, priority: i64) -> Failure!void {
+
+fn ig_layer_load_file(handle: Io, a: Allocator, base: []u8, prefix: []u8, path: []u8, priority: i64) -> Failure!?IgLayer {
     if fs::read_file_alloc(handle, a, path, mem::Limit::Bytes(4194304)) |text| {
         defer text.deinit(a);
-        let bytes = text.as_bytes(); var at = 0;
-        while at < mem::len(bytes) { let end = scan1(bytes, at, '\n'); try add_rule(a, var context, base, bytes[at..end], priority); at = end + 1; }
-    } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory and failure != fs::Error::IsDirectory { return failure; } }
+        var layer = try ig_layer_new(a, base, prefix, priority); errdefer layer.deinit(a);
+        let bytes = text.as_bytes();
+        var at = 0;
+        while at < mem::len(bytes) {
+            let end = scan1(bytes, at, '\n');
+            try ig_layer_add_rule(a, var layer, bytes[at..end]);
+            at = end + 1;
+        }
+        if layer.rule_count == 0 { layer.deinit(a); return null; }
+        return move layer;
+    } else |failure| {
+        if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory and failure != fs::Error::IsDirectory { return failure; }
+    }
+    return null;
+}
+
+fn ig_store_push_vcs_marker(a: Allocator, var store: IgStore, parent_id: i64) -> Failure!i64 {
+    var p_non_vcs_prio: i64 = -1;
+    var p_non_vcs_inc = false;
+    if parent_id >= 0 {
+        let p = store.nodes.get_or_panic(parent_id);
+        p_non_vcs_prio = p.max_non_vcs_prio_up;
+        p_non_vcs_inc = p.has_non_vcs_includes;
+    }
+    let id = store.nodes.len();
+    try store.nodes.push_alloc(a, IgNode {
+        parent: parent_id, layer_id: -1, priority: -1,
+        repo: true, resets_vcs: true,
+        has_any_includes: p_non_vcs_inc, has_non_vcs_includes: p_non_vcs_inc,
+        max_prio_up: p_non_vcs_prio, max_non_vcs_prio_up: p_non_vcs_prio,
+    });
+    return id;
+}
+
+fn ig_store_push_layer(a: Allocator, var store: IgStore, parent_id: i64, move layer: IgLayer, repo_flag: bool) -> Failure!i64 {
+    errdefer layer.deinit(a);
+    let prio = layer.priority;
+    let inc = layer.has_includes;
+    let lid = store.layers.len();
+    try store.layers.push_alloc(a, move layer);
+    var p_max: i64 = -1;
+    var p_non_vcs: i64 = -1;
+    var p_any_inc = false;
+    var p_non_vcs_inc = false;
+    var repo_after = repo_flag;
+    if parent_id >= 0 {
+        let p = store.nodes.get_or_panic(parent_id);
+        p_max = p.max_prio_up;
+        p_non_vcs = p.max_non_vcs_prio_up;
+        p_any_inc = p.has_any_includes;
+        p_non_vcs_inc = p.has_non_vcs_includes;
+        if p.repo { repo_after = true; }
+    }
+    let is_non_vcs = prio >= 3;
+    var next_non_vcs = p_non_vcs;
+    if is_non_vcs and prio > next_non_vcs { next_non_vcs = prio; }
+    let next_non_vcs_inc = p_non_vcs_inc or (is_non_vcs and inc);
+    let id = store.nodes.len();
+    try store.nodes.push_alloc(a, IgNode {
+        parent: parent_id, layer_id: lid, priority: prio,
+        repo: repo_after, resets_vcs: false,
+        has_any_includes: p_any_inc or inc,
+        has_non_vcs_includes: next_non_vcs_inc,
+        max_prio_up: maximum(prio, p_max),
+        max_non_vcs_prio_up: next_non_vcs,
+    });
+    return id;
+}
+
+fn ig_store_is_repo(store: IgStore, ctx_id: i64) -> bool {
+    if ctx_id < 0 { return false; }
+    return store.nodes.get_or_panic(ctx_id).repo;
+}
+
+fn ig_store_has_includes(store: IgStore, ctx_id: i64) -> bool {
+    if ctx_id < 0 { return false; }
+    let node = store.nodes.get_or_panic(ctx_id);
+    return node.has_any_includes or (node.repo and store.global_has_includes);
+}
+
+fn ig_layer_match(layer: IgLayer, path: []u8, name: []u8, is_dir: bool) -> i64 {
+    if layer.rule_count == 0 { return 0; }
+    let base = layer.base.as_bytes();
+    var at = 0;
+    if mem::len(path) > 1 and path[0] == '.' and path_separator(path[1]) { at = 2; }
+    if mem::len(base) > 0 and !equal(base, ".") {
+        if path_separator(base[mem::len(base) - 1]) {
+            if !starts(path, base) or mem::len(path) <= mem::len(base) { return 0; }
+            at = mem::len(base);
+        } else {
+            if !starts(path, base) or mem::len(path) <= mem::len(base) or !path_separator(path[mem::len(base)]) { return 0; }
+            at = mem::len(base) + 1;
+        }
+    }
+    let relative = path[at..mem::len(path)];
+    let target_name = if mem::len(name) > 0 { name } else { basename(relative) };
+    var best_seq: i64 = -1;
+    var best_include = false;
+    if layer.exact_name.count > 0 {
+        ig_table_lookup(layer.exact_name, target_name, is_dir, false, var best_seq, var best_include);
+    }
+    if layer.ext_map.count > 0 {
+        var dot = mem::len(target_name);
+        while dot > 0 {
+            dot = dot - 1;
+            if target_name[dot] == '.' {
+                ig_table_lookup(layer.ext_map, target_name[dot..mem::len(target_name)], is_dir, false, var best_seq, var best_include);
+                break;
+            }
+        }
+    }
+    if layer.anchored.count > 0 {
+        var norm_sep = false;
+        comptime if std::target::is_windows() { norm_sep = true; }
+        ig_table_lookup(layer.anchored, relative, is_dir, norm_sep, var best_seq, var best_include);
+    }
+    if layer.fallback.len() > 0 and best_seq < layer.max_fallback_seq {
+        let pref = layer.prefix.as_bytes();
+        let no_pref = mem::len(pref) == 0;
+        var i = layer.fallback.len();
+        while i > 0 {
+            i = i - 1;
+            if layer.fallback.at(i) |fb| {
+                if fb.seq <= best_seq { break; }
+                if fb.glob.directory and !is_dir { continue; }
+                if fb.glob.slash or fb.glob.anchored {
+                    if no_pref and fb.glob.has_first and (mem::len(relative) == 0 or relative[0] != fb.glob.first_byte) { continue; }
+                    if fb.glob.has_last and (mem::len(relative) == 0 or relative[mem::len(relative) - 1] != fb.glob.last_byte) { continue; }
+                    if glob_match_parts(fb.glob, pref, relative, false) {
+                        best_seq = fb.seq;
+                        best_include = fb.include;
+                        break;
+                    }
+                } else {
+                    if fb.glob.has_first and (mem::len(target_name) == 0 or target_name[0] != fb.glob.first_byte) { continue; }
+                    if fb.glob.has_last and (mem::len(target_name) == 0 or target_name[mem::len(target_name) - 1] != fb.glob.last_byte) { continue; }
+                    if glob_match(fb.glob, target_name, false) {
+                        best_seq = fb.seq;
+                        best_include = fb.include;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if best_seq < 0 { return 0; }
+    if best_include { return 1; }
+    return -1;
+}
+
+fn ig_store_decision(store: IgStore, ctx_id: i64, path: []u8, name: []u8, is_dir: bool) -> i64 {
+    if ctx_id < 0 { return 0; }
+    var best_prio: i64 = -1;
+    var best_dec: i64 = 0;
+    var vcs_blocked = false;
+    var is_repo = false;
+    var cur = ctx_id;
+    var first = true;
+    while cur >= 0 {
+        let node = store.nodes.get_or_panic(cur);
+        if first { is_repo = node.repo; first = false; }
+        let max_up = if vcs_blocked { node.max_non_vcs_prio_up } else { node.max_prio_up };
+        if max_up <= best_prio { break; }
+        if node.layer_id >= 0 {
+            let blocked = vcs_blocked and (node.priority == 1 or node.priority == 2);
+            if !blocked and node.priority > best_prio {
+                if store.layers.at(node.layer_id) |layer| {
+                    let dec = ig_layer_match(layer, path, name, is_dir);
+                    if dec != 0 {
+                        best_prio = node.priority;
+                        best_dec = dec;
+                    }
+                }
+            }
+        }
+        if node.resets_vcs { vcs_blocked = true; }
+        cur = node.parent;
+    }
+    if best_dec == 0 and is_repo and store.global_layer_id >= 0 {
+        if store.layers.at(store.global_layer_id) |layer| {
+            return ig_layer_match(layer, path, name, is_dir);
+        }
+    }
+    return best_dec;
+}
+
+fn ig_ensure_globals(handle: Io, a: Allocator, options: Options, var store: IgStore) -> Failure!void {
+    if store.global_loaded or options.no_vcs or options.no_global { return; }
+    store.global_loaded = true;
+    if try load_globals_layer(handle, a) |layer_val| {
+        var layer = move layer_val; errdefer layer.deinit(a);
+        store.global_has_includes = layer.has_includes;
+        store.global_layer_id = store.layers.len();
+        try store.layers.push_alloc(a, move layer);
+    }
     return;
 }
-fn enter_directory_observed(handle: Io, a: Allocator, options: Options, var context: IgContext, path: []u8, has_git: bool, git_kind: fs::EntryKind, has_gitignore: bool, has_ignore: bool, has_rgignore: bool) -> Failure!bool {
-    if options.no_ignore { return false; }
-    let repo_after = context.repo or has_git;
-    let need_global = repo_after and !context.global_loaded and !options.no_vcs and !options.no_global;
+
+fn ig_enter_directory_observed(handle: Io, a: Allocator, options: Options, var store: IgStore, parent_id: i64, path: []u8, has_git: bool, git_kind: fs::EntryKind, has_gitignore: bool, has_ignore: bool, has_rgignore: bool) -> Failure!i64 {
+    if options.no_ignore { return parent_id; }
+    let repo_before = ig_store_is_repo(store, parent_id);
+    let repo_after = repo_before or has_git;
+    let need_global = repo_after and !store.global_loaded and !options.no_vcs and !options.no_global;
     let need_gitignore = repo_after and !options.no_vcs and has_gitignore;
     let need_dot = !options.no_dot and (has_ignore or has_rgignore);
-    if !has_git and !need_global and !need_gitignore and !need_dot { return false; }
+    if !has_git and !need_global and !need_gitignore and !need_dot { return parent_id; }
+    var cur = parent_id;
     var scratch = string::new_alloc(a); defer scratch.deinit(a);
-    if has_git {
-        context.repo = true;
-        for 0..context.rules.len() |i| { if context.rules.at_mut(i) |rule| { if rule.priority == 1 or rule.priority == 2 { rule.priority = -1; } } }
-    }
-    if context.repo and !context.global_loaded and !options.no_vcs and !options.no_global {
-        try load_globals(handle, a, var context); context.global_loaded = true;
-    }
-    if context.repo and !options.no_vcs {
-        if has_git { try load_repo_exclude_kind(handle, a, var context, path, git_kind); }
+    if has_git { cur = try ig_store_push_vcs_marker(a, var store, cur); }
+    if need_global { try ig_ensure_globals(handle, a, options, var store); }
+    if repo_after and !options.no_vcs {
+        if has_git {
+            if try load_repo_exclude_layer(handle, a, path, path, "", git_kind) |layer| {
+                cur = try ig_store_push_layer(a, var store, cur, move layer, true);
+            }
+        }
         if has_gitignore {
             try join_path(a, var scratch, path, ".gitignore");
-            try load_ignore(handle, a, var context, path, scratch.as_bytes(), 2);
+            if try ig_layer_load_file(handle, a, path, "", scratch.as_bytes(), 2) |layer| {
+                cur = try ig_store_push_layer(a, var store, cur, move layer, true);
+            }
         }
     }
     if !options.no_dot {
         if has_ignore {
             try join_path(a, var scratch, path, ".ignore");
-            try load_ignore(handle, a, var context, path, scratch.as_bytes(), 3);
+            if try ig_layer_load_file(handle, a, path, "", scratch.as_bytes(), 3) |layer| {
+                cur = try ig_store_push_layer(a, var store, cur, move layer, repo_after);
+            }
         }
         if has_rgignore {
             try join_path(a, var scratch, path, ".rgignore");
-            try load_ignore(handle, a, var context, path, scratch.as_bytes(), 4);
+            if try ig_layer_load_file(handle, a, path, "", scratch.as_bytes(), 4) |layer| {
+                cur = try ig_store_push_layer(a, var store, cur, move layer, repo_after);
+            }
         }
     }
-    return true;
+    return cur;
 }
-fn enter_directory(handle: Io, a: Allocator, options: Options, var context: IgContext, path: []u8) -> Failure!void {
-    if options.no_ignore { return; }
+
+fn ig_enter_ancestor(handle: Io, a: Allocator, options: Options, var store: IgStore, parent_id: i64, ancestor_path: []u8, effective_base: []u8, prefix: []u8) -> Failure!i64 {
+    if options.no_ignore { return parent_id; }
+    var cur = parent_id;
     var scratch = string::new_alloc(a); defer scratch.deinit(a);
-    try join_path(a, var scratch, path, ".git");
+    try join_path(a, var scratch, ancestor_path, ".git");
     let new_repo = try fs::exists(handle, scratch.as_bytes());
-    if new_repo {
-        context.repo = true;
-        for 0..context.rules.len() |i| { if context.rules.at_mut(i) |rule| { if rule.priority == 1 or rule.priority == 2 { rule.priority = -1; } } }
+    let repo_after = ig_store_is_repo(store, cur) or new_repo;
+    if new_repo { cur = try ig_store_push_vcs_marker(a, var store, cur); }
+    if repo_after and !store.global_loaded and !options.no_vcs and !options.no_global {
+        try ig_ensure_globals(handle, a, options, var store);
     }
-    if context.repo and !context.global_loaded and !options.no_vcs and !options.no_global {
-        try load_globals(handle, a, var context); context.global_loaded = true;
-    }
-    if context.repo and !options.no_vcs {
-        if new_repo { try load_repo_exclude(handle, a, var context, path); }
-        try join_path(a, var scratch, path, ".gitignore");
-        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 2);
+    if repo_after and !options.no_vcs {
+        if new_repo {
+            if try load_repo_exclude_layer(handle, a, ancestor_path, effective_base, prefix, fs::EntryKind::Unknown) |layer| {
+                cur = try ig_store_push_layer(a, var store, cur, move layer, true);
+            }
+        }
+        try join_path(a, var scratch, ancestor_path, ".gitignore");
+        if try ig_layer_load_file(handle, a, effective_base, prefix, scratch.as_bytes(), 2) |layer| {
+            cur = try ig_store_push_layer(a, var store, cur, move layer, true);
+        }
     }
     if !options.no_dot {
-        try join_path(a, var scratch, path, ".ignore");
-        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 3);
-        try join_path(a, var scratch, path, ".rgignore");
-        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 4);
-    }
-    return;
-}
-fn ignored(context: IgContext, path: []u8, is_dir: bool) -> bool {
-    return ignored_named(context, path, "", is_dir);
-}
-fn ignored_named(context: IgContext, path: []u8, known_name: []u8, is_dir: bool) -> bool {
-    var result = false;
-    var priority = -1;
-    for 0..context.rules.len() |i| {
-        if context.rules.at(i) |rule| {
-            if rule.priority >= 0 and rule.priority >= priority and rule_matches_named(rule, path, known_name, is_dir, false) { result = !rule.include; priority = rule.priority; }
+        try join_path(a, var scratch, ancestor_path, ".ignore");
+        if try ig_layer_load_file(handle, a, effective_base, prefix, scratch.as_bytes(), 3) |layer| {
+            cur = try ig_store_push_layer(a, var store, cur, move layer, repo_after);
+        }
+        try join_path(a, var scratch, ancestor_path, ".rgignore");
+        if try ig_layer_load_file(handle, a, effective_base, prefix, scratch.as_bytes(), 4) |layer| {
+            cur = try ig_store_push_layer(a, var store, cur, move layer, repo_after);
         }
     }
-    return result;
+    return cur;
 }
-fn clone_ignore(a: Allocator, context: IgContext) -> Failure!IgContext {
-    var result = ignore_new(a); errdefer result.deinit(a); result.repo = context.repo; result.global_loaded = context.global_loaded;
-    for 0..context.rules.len() |i| { if context.rules.at(i) |rule| {
-        let base = try string::from_bytes_alloc(a, rule.base.as_bytes()); errdefer base.deinit(a);
-        let prefix = try string::from_bytes_alloc(a, rule.prefix.as_bytes()); errdefer prefix.deinit(a);
-        let tokens = try rule.glob.tokens.clone_alloc(a); errdefer tokens.deinit(a);
-        let literal = try string::from_bytes_alloc(a, rule.glob.literal.as_bytes()); errdefer literal.deinit(a);
-        let glob = Glob { tokens: move tokens, literal: move literal, fast: rule.glob.fast, slash: rule.glob.slash, anchored: rule.glob.anchored, directory: rule.glob.directory };
-        errdefer glob.deinit(a);
-        try result.rules.push_alloc(a, Rule { base: move base, prefix: move prefix, glob: move glob, include: rule.include, priority: rule.priority });
-    } }
-    return move result;
-}
+
 fn type_extensions(name: []u8) -> AppError![]u8 {
     if equal(name, "kizu") { return "kizu"; } if equal(name, "rust") { return "rs"; }
     if equal(name, "c") { return "c|h"; } if equal(name, "cpp") { return "cpp|hpp|cc|hh|cxx|hxx|C|H"; }

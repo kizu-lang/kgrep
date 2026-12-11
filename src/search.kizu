@@ -105,10 +105,15 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
         while at < length {
             if shared.stop.load(sync::Ordering::Relaxed) or state.stopped { return at; }
             if try matcher_find(a, shared.matcher, var scan.vm, bytes, at) |span| {
+                if (eof or !shared.matcher.words or span.end < length) and (shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWithout or (state.binary and !shared.options.json)) {
+                    state.selected = 1; state.matches = 1; state.stopped = true;
+                    if shared.options.mode != Mode::FilesWithout { record_match(shared); }
+                    return at;
+                }
                 let newline = scan1(bytes, span.end, '\n');
                 if newline == length and !eof {
                     let start = rfind1(bytes, at, span.start, '\n');
-                    if need_line_num { state.line = state.line + count_newlines(bytes[at..start]); }
+                    if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
                     return start;
                 }
                 if shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWithout or (state.binary and !shared.options.json) {
@@ -125,7 +130,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
                     continue;
                 }
                 let start = rfind1(bytes, at, span.start, '\n');
-                if need_line_num { state.line = state.line + count_newlines(bytes[at..start]); }
+                if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
                 if shared.options.mode == Mode::Lines and !need_spans {
                     try emit_fast_match_line(a, shared, var scan, var state, path, bytes, start, newline, base);
                 } else {
@@ -139,7 +144,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
             } else {
                 var stop = length;
                 if !eof { stop = rfind1(bytes, at, length, '\n'); }
-                if need_line_num { state.line = state.line + count_newlines(bytes[at..stop]); }
+                if need_line_num and stop > at { state.line = state.line + count_newlines(bytes[at..stop]); }
                 return stop;
             }
         }
@@ -153,16 +158,16 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
             if hit >= length {
                 var stop = length;
                 if !eof { stop = rfind1(bytes, at, length, '\n'); }
-                if need_line_num { state.line = state.line + count_newlines(bytes[at..stop]); }
+                if need_line_num and stop > at { state.line = state.line + count_newlines(bytes[at..stop]); }
                 return stop;
             }
             let start = rfind1(bytes, at, hit, '\n');
             let newline = scan1(bytes, hit, '\n');
             if newline == length and !eof {
-                if need_line_num { state.line = state.line + count_newlines(bytes[at..start]); }
+                if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
                 return start;
             }
-            if need_line_num { state.line = state.line + count_newlines(bytes[at..start]); }
+            if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
             let end = minimum(newline + 1, length);
             if !need_spans {
                 var start_at: i64 = 0;

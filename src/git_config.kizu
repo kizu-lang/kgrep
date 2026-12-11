@@ -36,7 +36,7 @@ fn config_excludes(handle: Io, a: Allocator, path: []u8, var result: string::Str
     } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory { return failure; } }
     return;
 }
-fn load_globals(handle: Io, a: Allocator, var context: IgContext) -> Failure!void {
+fn load_globals_layer(handle: Io, a: Allocator) -> Failure!?IgLayer {
     var config = string::new_alloc(a); defer config.deinit(a);
     var exclude = string::new_alloc(a); defer exclude.deinit(a);
     if process::env("XDG_CONFIG_HOME") |xdg| { try join_path(a, var config, xdg, "git/config"); try join_path(a, var exclude, xdg, "git/ignore"); }
@@ -46,8 +46,8 @@ fn load_globals(handle: Io, a: Allocator, var context: IgContext) -> Failure!voi
         if config.len() > 0 { try config_excludes(handle, a, config.as_bytes(), var exclude); }
         if process::env("HOME") |home| { try join_path(a, var config, home, ".gitconfig"); try config_excludes(handle, a, config.as_bytes(), var exclude); }
     }
-    if exclude.len() > 0 { try load_ignore(handle, a, var context, "", exclude.as_bytes(), 0); }
-    return;
+    if exclude.len() > 0 { return ig_layer_load_file(handle, a, "", "", exclude.as_bytes(), 0); }
+    return null;
 }
 
 fn absolute_path(path: []u8) -> bool {
@@ -56,13 +56,10 @@ fn absolute_path(path: []u8) -> bool {
     comptime if std::target::is_windows() { if mem::len(path) > 1 and path[1] == ':' { return true; } }
     return false;
 }
-fn load_repo_exclude(handle: Io, a: Allocator, var context: IgContext, path: []u8) -> Failure!void {
-    return load_repo_exclude_kind(handle, a, var context, path, fs::EntryKind::Unknown);
-}
-fn load_repo_exclude_kind(handle: Io, a: Allocator, var context: IgContext, path: []u8, git_kind: fs::EntryKind) -> Failure!void {
+fn load_repo_exclude_layer(handle: Io, a: Allocator, repo_path: []u8, effective_base: []u8, prefix: []u8, git_kind: fs::EntryKind) -> Failure!?IgLayer {
     var gitdir = string::new_alloc(a); defer gitdir.deinit(a);
     var scratch = string::new_alloc(a); defer scratch.deinit(a);
-    try join_path(a, var gitdir, path, ".git");
+    try join_path(a, var gitdir, repo_path, ".git");
     var is_file = false;
     if git_kind == fs::EntryKind::File { is_file = true; }
     else if git_kind != fs::EntryKind::Directory {
@@ -76,7 +73,7 @@ fn load_repo_exclude_kind(handle: Io, a: Allocator, var context: IgContext, path
         if starts(line, "gitdir:") {
             let target = trim_ascii(line[7..mem::len(line)]);
             if absolute_path(target) { scratch.clear(); try scratch.append_bytes_alloc(a, target); }
-            else { try join_path(a, var scratch, path, target); }
+            else { try join_path(a, var scratch, repo_path, target); }
             gitdir.clear(); try gitdir.append_bytes_alloc(a, scratch.as_bytes());
         }
     }
@@ -89,6 +86,5 @@ fn load_repo_exclude_kind(handle: Io, a: Allocator, var context: IgContext, path
         gitdir.clear(); try gitdir.append_bytes_alloc(a, scratch.as_bytes());
     } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory { return failure; } }
     try join_path(a, var scratch, gitdir.as_bytes(), "info/exclude");
-    try load_ignore(handle, a, var context, path, scratch.as_bytes(), 1);
-    return;
+    return ig_layer_load_file(handle, a, effective_base, prefix, scratch.as_bytes(), 1);
 }

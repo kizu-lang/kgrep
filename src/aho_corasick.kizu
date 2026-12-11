@@ -1,4 +1,5 @@
 import std::array;
+import std::math;
 import std::mem;
 import std::string;
 
@@ -7,7 +8,7 @@ struct AcNode { edge: i64, failure: i64, terminal: i64, best: i64 }
 struct AcEdge { byte: u8, target: i64, next: i64 }
 struct Aho { nodes: array::Array<AcNode>, edges: array::Array<AcEdge>, max_length: i64 }
 struct Matcher {
-    literals: array::Array<Literal>, regex: Regex, aho: Aho, multi: MultiPair,
+    literals: array::Array<Literal>, regex: Regex, aho: Aho, multi: MultiPair, teddy: Teddy,
     literal: bool, fold: bool, words: bool, whole: bool, has_newline: bool,
 }
 
@@ -163,7 +164,7 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
     var out = Matcher {
         literals: array::new_alloc<Literal>(a), regex: regex_new(a),
         aho: Aho { nodes: array::new_alloc<AcNode>(a), edges: array::new_alloc<AcEdge>(a), max_length: 0 },
-        multi: multi_pair_empty(),
+        multi: multi_pair_empty(), teddy: teddy_empty(),
         literal: true, fold: options.case_mode != 0, words: options.word, whole: options.whole, has_newline: false,
     };
     errdefer out.deinit(a);
@@ -186,8 +187,14 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
                 if scan1(bytes, 0, '\n') < mem::len(bytes) { out.has_newline = true; }
             }
         }
-        if out.literals.len() > 4 { try ac_build(a, var out.aho, out.literals, out.fold); }
-        else if out.literals.len() >= 2 { out.multi = build_multi_pair_literals(out.literals, out.fold); }
+        if out.literals.len() >= 5 and out.literals.len() <= 64 {
+            out.teddy = build_teddy_literals(a, out.literals, out.fold);
+            if !out.teddy.active { try ac_build(a, var out.aho, out.literals, out.fold); }
+        } else if out.literals.len() > 64 {
+            try ac_build(a, var out.aho, out.literals, out.fold);
+        } else if out.literals.len() >= 2 {
+            out.multi = build_multi_pair_literals(out.literals, out.fold);
+        }
     }
     return move out;
 }
@@ -256,9 +263,70 @@ fn small_literal_find(matcher: Matcher, bytes: []u8, from: i64) -> ?Span {
     }
     return null;
 }
+fn verify_teddy_at(matcher: Matcher, bytes: []u8, candidate: i64, mask: u8) -> ?Span {
+    let n = matcher.literals.len();
+    var m = cast<u64>(mask);
+    if n <= 8 {
+        while m != 0 {
+            let idx = cast<i64>(math::trailing_zeros<u64>(m));
+            m = m & (m - 1);
+            if matcher.literals.at(idx) |literal| {
+                let needle = literal.text.as_bytes();
+                if literal_equal(bytes, candidate, needle, matcher.fold) {
+                    let span = Span { start: candidate, end: candidate + mem::len(needle) };
+                    if allowed_span(matcher, bytes, span) { return span; }
+                }
+            }
+        }
+        return null;
+    }
+    var best_id = 9223372036854775807;
+    var best_span: ?Span = null;
+    while m != 0 {
+        var idx = cast<i64>(math::trailing_zeros<u64>(m));
+        m = m & (m - 1);
+        while idx < n {
+            if idx >= best_id { break; }
+            if matcher.literals.at(idx) |literal| {
+                let needle = literal.text.as_bytes();
+                if literal_equal(bytes, candidate, needle, matcher.fold) {
+                    let span = Span { start: candidate, end: candidate + mem::len(needle) };
+                    if allowed_span(matcher, bytes, span) {
+                        best_id = idx;
+                        best_span = span;
+                        break;
+                    }
+                }
+            }
+            idx = idx + 8;
+        }
+    }
+    return best_span;
+}
+fn teddy_literal_find_inner(matcher: Matcher, t: Teddy, bytes: []u8, from: i64) -> ?Span {
+    let length = mem::len(bytes);
+    if from < 0 or from >= length or !t.active or t.min_len <= 0 { return null; }
+    var at = from;
+    while at < length {
+        at = teddy_next(t, bytes, at);
+        if at >= length { return null; }
+        var mask = t.b0[cast<i64>(bytes[at + t.d0])];
+        if t.min_len >= 2 { mask = mask & t.b1[cast<i64>(bytes[at + t.d1])]; }
+        if t.d2 >= 0 { mask = mask & t.b2[cast<i64>(bytes[at + t.d2])]; }
+        if mask != 0 {
+            if verify_teddy_at(matcher, bytes, at, mask) |span| { return span; }
+        }
+        at = at + 1;
+    }
+    return null;
+}
+fn teddy_literal_find(matcher: Matcher, bytes: []u8, from: i64) -> ?Span {
+    return teddy_literal_find_inner(matcher, matcher.teddy, bytes, from);
+}
 fn matcher_find(a: Allocator, matcher: Matcher, var vm: Vm, bytes: []u8, from: i64) -> Failure!?Span {
     if from > mem::len(bytes) { return null; }
     if !matcher.literal { return regex_find(a, matcher.regex, var vm, bytes, from); }
+    if matcher.teddy.active { return teddy_literal_find(matcher, bytes, from); }
     if matcher.literals.len() > 4 { return ac_find(matcher, bytes, from); }
     if matcher.literals.len() == 0 { return null; }
     if matcher.multi.count >= 2 { return small_literal_find(matcher, bytes, from); }
