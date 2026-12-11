@@ -100,3 +100,55 @@ fn path_separator(byte: u8) -> bool {
 }
 
 fn now_millis() -> i64 { let now = time::now(io::blocking()); return now.as_millis(); }
+
+fn read_small_file_alloc(handle: Io, a: Allocator, path: []u8, max_bytes: i64) -> Failure!string::String {
+    var file = try fs::open(handle, path); defer file.deinit();
+    let meta = try file.metadata(handle);
+    if meta.kind == fs::EntryKind::Directory { return fs::Error::IsDirectory; }
+    var out = string::new_alloc(a); errdefer out.deinit(a);
+    if meta.kind == fs::EntryKind::File and meta.size > 0 {
+        if meta.size > cast<u64>(max_bytes) { return fs::Error::LimitExceeded; }
+        let total = cast<i64>(meta.size);
+        try out.reserve_alloc(a, total);
+        var buf = [16384]u8{};
+        var pos: i64 = 0;
+        while pos < total {
+            let want = minimum(16384, total - pos);
+            var got: i64 = 0;
+            {
+                let writable = buf.as_mut_bytes();
+                got = try file.read_at(handle, cast<u64>(pos), var writable[0..want]);
+            }
+            if got <= 0 { break; }
+            let view = buf.as_bytes();
+            try out.append_bytes_alloc(a, view[0..got]);
+            pos = pos + got;
+        }
+        return move out;
+    }
+    var buf = [4096]u8{};
+    var pos: i64 = 0;
+    var use_pread = meta.kind == fs::EntryKind::File;
+    while true {
+        var got: i64 = 0;
+        {
+            let writable = buf.as_mut_bytes();
+            if use_pread {
+                if file.read_at(handle, cast<u64>(pos), var writable[0..4096]) |n| {
+                    got = n;
+                    pos = pos + got;
+                } else |_| {
+                    use_pread = false;
+                    got = try file.read(handle, var writable[0..4096]);
+                }
+            } else {
+                got = try file.read(handle, var writable[0..4096]);
+            }
+        }
+        if got <= 0 { break; }
+        if out.len() + got > max_bytes { return fs::Error::LimitExceeded; }
+        let view = buf.as_bytes();
+        try out.append_bytes_alloc(a, view[0..got]);
+    }
+    return move out;
+}

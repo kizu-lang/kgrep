@@ -239,7 +239,7 @@ test "Teddy 5-way and 8-way SIMD match every position and respect priority" {
     var opt5 = options_new(a); defer opt5.deinit(a);
     try add_patterns(a, var opt5, "PyObject|PyDict|PyList|PyTuple|PyLong", false);
     let m5 = try make_matcher(a, opt5); defer m5.deinit(a);
-    testing::expect(m5.teddy.active and m5.teddy.kind == 4);
+    testing::expect(m5.teddy.active and m5.teddy.kind == 4 and m5.teddy.d1 >= 2 and m5.teddy.d2 >= 3);
     var vm = vm_new(a); defer vm.deinit(a);
     var data = [193]u8{};
     for 0..193 |i| { data[i] = 'x'; }
@@ -490,4 +490,83 @@ test "hardware 256-bit Teddy 2 3 5 8 16 way literal parity overlapping and folde
     if try matcher_find(a, m16f, var vm, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz OmIcRoN zzz", 0) |span| {
         testing::expect(span.start == 41 and span.end == 48);
     } else { testing::fail("missing 16-way folded Teddy match"); }
+}
+
+test "optimal offset Teddy and MultiPair handle long common prefixes at byte 0 and EOF" {
+    let a = mem::page_allocator();
+    var vm = vm_new(a); defer vm.deinit(a);
+
+    var opt_foo = options_new(a); defer opt_foo.deinit(a);
+    try add_patterns(a, var opt_foo, "foo_a|foo_b|foo_c|foo_d|foo_e", false);
+    let m_foo = try make_matcher(a, opt_foo); defer m_foo.deinit(a);
+    testing::expect(m_foo.teddy.active and m_foo.teddy.kind == 4 and m_foo.teddy.d1 == 4);
+    if try matcher_find(a, m_foo, var vm, "foo_e", 0) |span| { testing::expect(span.start == 0 and span.end == 5); }
+    else { testing::fail("missing byte-0 common-prefix match"); }
+    if try matcher_find(a, m_foo, var vm, "foo_x foo_y foo_z foo_d", 0) |span| { testing::expect(span.start == 18 and span.end == 23); }
+    else { testing::fail("missing EOF common-prefix match"); }
+
+    var opt_long = options_new(a); defer opt_long.deinit(a);
+    try add_patterns(a, var opt_long, "my_service_handler_alpha|my_service_handler_beta|my_service_handler_gamma|my_service_handler_delta|my_service_handler_zeta", false);
+    let m_long = try make_matcher(a, opt_long); defer m_long.deinit(a);
+    testing::expect(m_long.teddy.active and m_long.teddy.d1 >= 19);
+    if try matcher_find(a, m_long, var vm, "my_service_handler_alpha", 0) |span| { testing::expect(span.start == 0 and span.end == 24); }
+    else { testing::fail("missing byte-0 long-prefix match"); }
+    if try matcher_find(a, m_long, var vm, "my_service_handler_other my_service_handler_zeta", 0) |span| { testing::expect(span.start == 25 and span.end == 48); }
+    else { testing::fail("missing EOF long-prefix match"); }
+
+    var opt_long8 = options_new(a); defer opt_long8.deinit(a);
+    opt_long8.case_mode = 1;
+    try add_patterns(a, var opt_long8, "ns_item_a1|ns_item_b2|ns_item_c3|ns_item_d4|ns_item_e5|ns_item_f6|ns_item_g7|ns_item_h8", false);
+    let m_long8 = try make_matcher(a, opt_long8); defer m_long8.deinit(a);
+    testing::expect(m_long8.teddy.active and m_long8.teddy.d1 >= 8);
+    if try matcher_find(a, m_long8, var vm, "ns_item_xx NS_ITEM_H8", 0) |span| { testing::expect(span.start == 11 and span.end == 21); }
+    else { testing::fail("missing 8-way folded common-prefix match"); }
+
+    var opt2 = options_new(a); defer opt2.deinit(a);
+    try add_patterns(a, var opt2, "very_long_shared_prefix_one|very_long_shared_prefix_two", false);
+    let m2 = try make_matcher(a, opt2); defer m2.deinit(a);
+    testing::expect(m2.multi.count == 2 and (m2.multi.d0 >= 24 or m2.multi.d1 >= 24));
+    if try matcher_find(a, m2, var vm, "very_long_shared_prefix_zero very_long_shared_prefix_two", 0) |span| { testing::expect(span.start == 29 and span.end == 56); }
+    else { testing::fail("missing 2-way long-prefix match"); }
+}
+
+test "indexed ignore covers arbitrary suffixes prefixes dir children and negation" {
+    let a = mem::page_allocator();
+    var store = ig_store_new(a); defer store.deinit(a);
+    var layer = try ig_layer_new(a, "repo", "", 2); errdefer layer.deinit(a);
+    try ig_layer_add_rule(a, var layer, "*~");
+    try ig_layer_add_rule(a, var layer, "!keep~");
+    try ig_layer_add_rule(a, var layer, "*.o.tmp");
+    try ig_layer_add_rule(a, var layer, "*_pb2.py");
+    try ig_layer_add_rule(a, var layer, "/prefix.*");
+    try ig_layer_add_rule(a, var layer, "!/prefix.keep");
+    try ig_layer_add_rule(a, var layer, "tmp_*");
+    try ig_layer_add_rule(a, var layer, "!tmp_ok");
+    try ig_layer_add_rule(a, var layer, "Doc/build/");
+    try ig_layer_add_rule(a, var layer, "Lib/site-packages/*");
+    try ig_layer_add_rule(a, var layer, "!Lib/site-packages/README.txt");
+    try ig_layer_add_rule(a, var layer, "build/*");
+    try ig_layer_add_rule(a, var layer, "!build/keep/");
+    testing::expect(layer.fb_name_last.len() == 0 and layer.fb_name_first.len() == 0 and layer.fb_path_first.len() == 0);
+    let cid = try ig_store_push_layer(a, var store, -1, move layer, true);
+    testing::expect(ig_store_decision(store, cid, "repo/edit~", "edit~", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/sub/edit~", "edit~", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/keep~", "keep~", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/a.o.tmp", "a.o.tmp", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/a.tmp", "a.tmp", false) == 0);
+    testing::expect(ig_store_decision(store, cid, "repo/msg_pb2.py", "msg_pb2.py", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/prefix.log", "prefix.log", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/prefix.keep", "prefix.keep", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/sub/prefix.log", "prefix.log", false) == 0);
+    testing::expect(ig_store_decision(store, cid, "repo/prefix.dir/inside", "inside", false) == 0);
+    testing::expect(ig_store_decision(store, cid, "repo/tmp_123", "tmp_123", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/tmp_ok", "tmp_ok", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Doc/build", "build", true) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Doc/build", "build", false) == 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Lib/site-packages/pkg.py", "pkg.py", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Lib/site-packages/README.txt", "README.txt", false) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/Lib/site-packages/sub/deep.py", "deep.py", false) == 0);
+    testing::expect(ig_store_decision(store, cid, "repo/build/out.o", "out.o", false) < 0);
+    testing::expect(ig_store_decision(store, cid, "repo/build/keep", "keep", true) > 0);
+    testing::expect(ig_store_decision(store, cid, "repo/build/keep/x.txt", "x.txt", false) == 0);
 }

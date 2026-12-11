@@ -99,7 +99,7 @@ fn worker_new(a: Allocator, id: i64, init_buf_size: i64) -> Failure!Worker {
     if init_buf_size > 0 {
         try fill_zero_bytes(a, var out.buffer, init_buf_size);
     }
-    try out.scan.output.reserve_alloc(a, 65536);
+    try out.scan.output.reserve_alloc(a, 131072);
     try out.dir_buf.reserve_alloc(a, 4096);
     try out.dir_items.reserve_alloc(a, 128);
     return move out;
@@ -185,8 +185,8 @@ fn scheduler_donate(a: Allocator, shared: Shared, var local: array::Array<LocalT
         let item = local.pop_or_panic(); defer item.deinit(a);
         try scheduler_push_entry(qalloc, var s, item);
     }
-    if count == 1 or s.waiting == 1 { shared.wake.notify_one(); }
-    else { shared.wake.notify_all(); }
+    if count >= s.waiting { shared.wake.notify_all(); }
+    else { for 0..count |_| { shared.wake.notify_one(); } }
     return;
 }
 fn scheduler_donate_files(a: Allocator, shared: Shared, var batches: array::Array<LocalTask>) -> Failure!void {
@@ -200,8 +200,8 @@ fn scheduler_donate_files(a: Allocator, shared: Shared, var batches: array::Arra
         try scheduler_push_entry(qalloc, var s, item);
     }
     if s.waiting > 0 {
-        if count == 1 or s.waiting == 1 { shared.wake.notify_one(); }
-        else { shared.wake.notify_all(); }
+        if count >= s.waiting { shared.wake.notify_all(); }
+        else { for 0..count |_| { shared.wake.notify_one(); } }
     }
     return;
 }
@@ -309,7 +309,7 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
     return;
 }
 fn output_finish_file(handle: Io, a: Allocator, shared: Shared, var worker: Scan) -> Failure!void {
-    if worker.claimed or worker.output.len() >= 65536 or shared.options.line_buffered {
+    if worker.claimed or worker.output.len() >= 131072 or shared.options.line_buffered {
         try output_flush(handle, a, shared, var worker, true);
     }
     return;

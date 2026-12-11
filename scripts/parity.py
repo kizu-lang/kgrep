@@ -140,6 +140,18 @@ case("multi-eight", "-n", "fn |struct |enum |let |pub |const |match |return ", "
 case("regex-alt-five", "-n", r"(?:PyObject|PyDict|PyList|PyTuple|PyLong)_[A-Za-z]+", "py-tree")
 case("chunk256k-multi5", "-n", "-b", "PyObject|PyDict|PyList|PyTuple|PyLong", "chunk256k")
 case("chunk256k-multi5-list", "-l", "PyObject|PyDict|PyList|PyTuple|PyLong", "chunk256k")
+case("common-prefix5-exact", "-n", "-b", "foo_a|foo_b|foo_c|foo_d|foo_e", "edge256k")
+case("common-prefix5-fold", "-in", "-b", "foo_a|foo_b|foo_c|foo_d|foo_e", "edge256k")
+case("common-prefix8-exact", "-n", "-b", "ns_item_a1|ns_item_b2|ns_item_c3|ns_item_d4|ns_item_e5|ns_item_f6|ns_item_g7|ns_item_h8", "edge256k")
+case("common-prefix8-fold", "-in", "-b", "ns_item_a1|ns_item_b2|ns_item_c3|ns_item_d4|ns_item_e5|ns_item_f6|ns_item_g7|ns_item_h8", "edge256k")
+case("multi5-list", "-l", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-tree")
+case("multi5-count", "-c", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-tree")
+case("multi5-whole-line", "-xn", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-lines")
+case("multi5-word-fold", "-iwn", "PyObject|PyDict|PyList|PyTuple|PyLong", "py-tree")
+case("ignore-indexed-complex", "--files", "complex-ignore")
+case("edge-sizes-search", "-n", "-b", "EDGE_MARKER", "size-edges")
+case("edge-sizes-list", "-l", "EDGE_MARKER", "size-edges")
+case("edge-sizes-count", "-c", "EDGE_MARKER", "size-edges")
 
 
 def fixture(root):
@@ -193,6 +205,51 @@ def fixture(root):
         write("many-rules/" + name, "ok\n")
     write("py-tree/mod.c", "Py_INCREF(x);\nPyObject *o;\nPyDict_New();\npylong_helper();\nPyList_Append(a, b);\nPyTuple_Pack(1, o);\nPyLong_FromLong(42);\nPyLonger_NotWord();\n")
     write("py-tree/other.py", "def f():\n    return 1\n# PyTuple comment\n# pyobject lower\n")
+    write("py-lines/exact_lines.txt", "PyObject\nPyDict\nPyList extra\nPyTuple\nPyLong\npylong\n")
+    edge_head = "foo_a ns_item_a1\n"
+    edge_mid_pad = "foo_x ns_item_xx filler line 0123456789\n" * 6550
+    edge_cross = "x" * (262144 - len(edge_head) - len(edge_mid_pad) - 2) + "foo_c FOO_D ns_item_e5 NS_ITEM_F6\n"
+    edge_tail = "y" * 4096 + "\nfoo_e ns_item_h8"
+    write("edge256k", edge_head + edge_mid_pad + edge_cross + edge_tail)
+    (root / "complex-ignore/.git").mkdir(parents=True)
+    write(
+        "complex-ignore/.gitignore",
+        "*~\n!keep~\n*.o.tmp\n*_pb2.py\n/prefix.*\n!/prefix.keep\ntmp_*\n!tmp_keep\nDoc/build/\nLib/site-packages/*\n!Lib/site-packages/keep.py\nbuild/*\n!build/keep/\n",
+    )
+    write("complex-ignore/sub/.gitignore", "!nested.o.tmp\n!drop~\nlocal_*\n")
+    for name in (
+        "drop~",
+        "keep~",
+        "a.o.tmp",
+        "a.tmp",
+        "proto_pb2.py",
+        "prefix.log",
+        "prefix.keep",
+        "sub/prefix.log",
+        "sub/nested.o.tmp",
+        "sub/drop~",
+        "sub/local_drop",
+        "sub/plain.py",
+        "tmp_drop",
+        "tmp_keep",
+        "Doc/build/index.html",
+        "Doc/src/index.rst",
+        "Lib/site-packages/drop.py",
+        "Lib/site-packages/keep.py",
+        "build/drop.o",
+        "build/keep/kept.txt",
+    ):
+        write("complex-ignore/" + name, "ok\n")
+    write("size-edges/empty.txt", b"")
+    exact_256k = b"EDGE_MARKER start\n" + b"a" * (262144 - 18 - 16) + b"EDGE_MARKER end\n"
+    assert len(exact_256k) == 262144
+    write("size-edges/exact256k.txt", exact_256k)
+    over_256k = b"b" * 262140 + b"\nEDGE_MARKER over\n" + b"c" * 16384 + b"\nEDGE_MARKER tail"
+    assert len(over_256k) > 266240
+    write("size-edges/over256k.txt", over_256k)
+    write("size-edges/bin_early_nul.dat", b"EDGE_MARKER " + b"x" * 100 + b"\0" + b"EDGE_MARKER\n")
+    write("size-edges/bin_7k_nul.dat", b"EDGE_MARKER\n" + b"y" * 7000 + b"\0" + b"z" * 2000 + b"\n")
+    write("size-edges/small.txt", b"EDGE_MARKER small\n")
     write("links/plain", "foo\n")
     (root / "parent/.git").mkdir(parents=True)
     write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
@@ -390,6 +447,7 @@ def main():
                 ("nested", "nested-repo", "nested"),
                 ("many-rules", "ignore-225-rules", "many-rules"),
                 ("ignored", "ignore-default", "ignored"),
+                ("complex-ignore", "ignore-indexed-complex", "complex-ignore"),
             ]:
                 ref = platform_expected(base64.b64decode(goldens[golden_key]["stdout"]), ["--files", suite_dir], root)
                 for jobs in (1, 4, 8):
@@ -397,6 +455,12 @@ def main():
                     ok = code == 0 and sorted(output.splitlines()) == sorted(ref.splitlines())
                     reports.append(dict(name=f"parallel-{suite_name}-{jobs}", passed=ok))
                     if not ok: failures.append(f"parallel-{suite_name}-{jobs}"); print("FAIL parallel", suite_name, jobs, error[:300])
+            ref_edges = platform_expected(base64.b64decode(goldens["edge-sizes-search"]["stdout"]), ["-n", "-b", "EDGE_MARKER", "size-edges"], root)
+            for jobs in (1, 4, 8):
+                code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "-n", "-b", "EDGE_MARKER", "size-edges"], root)
+                ok = code == 0 and sorted(output.splitlines()) == sorted(ref_edges.splitlines())
+                reports.append(dict(name=f"parallel-size-edges-{jobs}", passed=ok))
+                if not ok: failures.append(f"parallel-size-edges-{jobs}"); print("FAIL parallel size-edges", jobs, error[:300])
             bigfile = root / "parallel_readat.txt"
             unit = (
                 "filler line 0123456789 abcdefghijklmnopqrstuvwxyz\n"

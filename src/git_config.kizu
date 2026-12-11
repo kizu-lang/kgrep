@@ -17,7 +17,7 @@ fn expand_home(a: Allocator, var out: string::String, bytes: []u8) -> Failure!vo
     try out.append_bytes_alloc(a, bytes); return;
 }
 fn config_excludes(handle: Io, a: Allocator, path: []u8, var result: string::String) -> Failure!void {
-    if fs::read_file_alloc(handle, a, path, mem::Limit::Bytes(4194304)) |text| {
+    if read_small_file_alloc(handle, a, path, 4194304) |text| {
         defer text.deinit(a);
         let bytes = text.as_bytes(); var at = 0; var core = false;
         while at < mem::len(bytes) {
@@ -67,7 +67,7 @@ fn load_repo_exclude_layer(handle: Io, a: Allocator, repo_path: []u8, effective_
         is_file = metadata.kind == fs::EntryKind::File;
     }
     if is_file {
-        let text = try fs::read_file_alloc(handle, a, gitdir.as_bytes(), mem::Limit::Bytes(4194304));
+        let text = try read_small_file_alloc(handle, a, gitdir.as_bytes(), 4194304);
         defer text.deinit(a);
         let bytes = text.as_bytes(); let line = trim_ascii(bytes[0..scan1(bytes, 0, '\n')]);
         if starts(line, "gitdir:") {
@@ -78,7 +78,7 @@ fn load_repo_exclude_layer(handle: Io, a: Allocator, repo_path: []u8, effective_
         }
     }
     try join_path(a, var scratch, gitdir.as_bytes(), "commondir");
-    if fs::read_file_alloc(handle, a, scratch.as_bytes(), mem::Limit::Bytes(4194304)) |text| {
+    if read_small_file_alloc(handle, a, scratch.as_bytes(), 4194304) |text| {
         defer text.deinit(a);
         let bytes = text.as_bytes(); let target = trim_ascii(bytes[0..scan1(bytes, 0, '\n')]);
         if absolute_path(target) { scratch.clear(); try scratch.append_bytes_alloc(a, target); }
