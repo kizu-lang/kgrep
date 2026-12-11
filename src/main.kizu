@@ -1,6 +1,7 @@
 import std::io;
 import std::mem;
 import std::process;
+import std::string;
 
 fn main() -> io::Error!process::ExitStatus {
     let handle = io::blocking();
@@ -19,41 +20,91 @@ fn run_cli(handle: Io) -> Failure!u8 {
         options.deinit(a); return 0;
     }
     if options.help { try print_help(handle); options.deinit(a); return 0; }
+    if options.type_list { try type_list_print(handle, a, options); options.deinit(a); return 0; }
+    if options.hyperlink.len() > 0 { try expand_hyperlink(handle, a, var options); }
     let first = try execute(handle, a, move options);
     if first >= 0 { return cast<u8>(first); }
     let token = -first - 1;
     var again = options_new(a); errdefer again.deinit(a);
     try parse_arguments(handle, a, var again);
+    if again.hyperlink.len() > 0 { try expand_hyperlink(handle, a, var again); }
     again.no_pf = true;
     again.pf_skip = token / 2;
     again.pf_heading = (token % 2) == 1;
     let second = try execute(handle, a, move again);
     return cast<u8>(second);
 }
+fn expand_hyperlink(handle: Io, a: Allocator, var options: Options) -> Failure!void {
+    var host = string::new_alloc(a); defer host.deinit(a);
+    if process::env("HOSTNAME") |name| { try host.append_bytes_alloc(a, name); }
+    else {
+        if read_small_file_alloc(handle, a, "/proc/sys/kernel/hostname", 4096) |text| {
+            defer text.deinit(a);
+            let bytes = text.as_bytes();
+            var end = mem::len(bytes);
+            while end > 0 and (bytes[end - 1] == '\n' or bytes[end - 1] == '\r' or bytes[end - 1] == ' ') { end = end - 1; }
+            try host.append_bytes_alloc(a, bytes[0..end]);
+        } else |_| {}
+    }
+    var wsl = string::new_alloc(a); defer wsl.deinit(a);
+    if process::env("WSL_DISTRO_NAME") |distro| { try wsl.append_bytes_alloc(a, "wsl$/"); try wsl.append_bytes_alloc(a, distro); }
+    var out = string::new_alloc(a); defer out.deinit(a);
+    {
+        let format = options.hyperlink.as_bytes();
+        var at = 0;
+        while at < mem::len(format) {
+            if starts(format[at..mem::len(format)], "{host}") { try out.append_bytes_alloc(a, host.as_bytes()); at = at + 6; }
+            else if starts(format[at..mem::len(format)], "{wslprefix}") { try out.append_bytes_alloc(a, wsl.as_bytes()); at = at + 11; }
+            else { try out.append_byte_alloc(a, format[at]); at = at + 1; }
+        }
+    }
+    options.hyperlink.clear();
+    try options.hyperlink.append_bytes_alloc(a, out.as_bytes());
+    return;
+}
 fn print_help(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage: kgrep [OPTIONS] PATTERN [PATH ...]");
     try io::write_stdout_line(handle, "       kgrep [OPTIONS] -e PATTERN ... [PATH ...]");
-    try io::write_stdout_line(handle, "  -e, --regexp PATTERN       -f, --file FILE          -F, --fixed-strings");
-    try io::write_stdout_line(handle, "  -i, --ignore-case          -s, --case-sensitive     -S, --smart-case");
-    try io::write_stdout_line(handle, "  -w, --word-regexp          -x, --line-regexp        -v, --invert-match");
-    try io::write_stdout_line(handle, "  -n, --line-number          -N, --no-line-number     --column");
-    try io::write_stdout_line(handle, "  -b, --byte-offset          -H, --with-filename      -I, --no-filename");
-    try io::write_stdout_line(handle, "  -l, --files-with-matches   --files-without-match    --files");
-    try io::write_stdout_line(handle, "  -c, --count               --count-matches          -q, --quiet");
-    try io::write_stdout_line(handle, "  -o, --only-matching        -m, --max-count NUM      --json --vimgrep");
-    try io::write_stdout_line(handle, "  -A, --after-context NUM    -B, --before-context NUM -C, --context NUM");
-    try io::write_stdout_line(handle, "      --heading --no-heading --color never|auto|always -0, --null");
-    try io::write_stdout_line(handle, "  -g, --glob GLOB            --iglob GLOB             -t TYPE -T TYPE");
-    try io::write_stdout_line(handle, "  -., --hidden              -u / -uu / -uuu          --no-ignore");
-    try io::write_stdout_line(handle, "      --no-ignore-vcs --no-ignore-dot --no-ignore-global --no-ignore-parent");
-    try io::write_stdout_line(handle, "  -L, --follow               --max-depth NUM          --one-file-system");
-    try io::write_stdout_line(handle, "  -a, --text  --binary       -z, --search-zip (gz bz2 xz zst lz4)  -j, --threads NUM");
-    try io::write_stdout_line(handle, "  -P, --pcre2  --engine default|pcre2|auto  --auto-hybrid-regex");
-    try io::write_stdout_line(handle, "      --no-unicode  --no-pcre2-unicode  (Unicode \\w \\d \\s \\b . \\p{..} and case folding are on by default)");
-    try io::write_stdout_line(handle, "  -U, --multiline  --multiline-dotall      -r, --replace TEXT ($0 $1 $name ${n} $$)");
+    try io::write_stdout_line(handle, "       kgrep [OPTIONS] --files [PATH ...]");
+    try io::write_stdout_line(handle, "       kgrep --type-list");
+    try io::write_stdout_line(handle, "");
+    try io::write_stdout_line(handle, "SEARCH OPTIONS:");
+    try io::write_stdout_line(handle, "  -e, --regexp PATTERN        -f, --file FILE              -F, --fixed-strings");
+    try io::write_stdout_line(handle, "  -i, --ignore-case           -s, --case-sensitive         -S, --smart-case");
+    try io::write_stdout_line(handle, "  -w, --word-regexp           -x, --line-regexp            -v, --invert-match");
+    try io::write_stdout_line(handle, "  -m, --max-count NUM         -a, --text  --binary         -z, --search-zip (gz bz2 xz zst lz4)");
+    try io::write_stdout_line(handle, "  -P, --pcre2  --engine default|pcre2|auto  --auto-hybrid-regex  --no-unicode  --no-pcre2-unicode");
+    try io::write_stdout_line(handle, "  -U, --multiline             --multiline-dotall           --crlf  --null-data");
     try io::write_stdout_line(handle, "  -E, --encoding auto|none|utf-8|utf-16|utf-16le|utf-16be|latin1|windows-1252  --no-encoding");
-    try io::write_stdout_line(handle, "      --sort path|none       --sortr path             --line-buffered");
-    try io::write_stdout_line(handle, "      --no-config            -V, --version            -h, --help");
+    try io::write_stdout_line(handle, "  -j, --threads NUM           --mmap  --no-mmap            --stats  --no-messages");
+    try io::write_stdout_line(handle, "");
+    try io::write_stdout_line(handle, "FILTER OPTIONS:");
+    try io::write_stdout_line(handle, "  -g, --glob GLOB             --iglob GLOB                 --glob-case-insensitive  --no-glob-case-insensitive");
+    try io::write_stdout_line(handle, "  -t, --type TYPE             -T, --type-not TYPE          --type-add NAME:GLOB|NAME:include:A,B");
+    try io::write_stdout_line(handle, "      --type-clear TYPE       --type-list");
+    try io::write_stdout_line(handle, "  -., --hidden  --no-hidden   -u / -uu / -uuu              -L, --follow");
+    try io::write_stdout_line(handle, "      --no-ignore  --no-ignore-vcs  --no-ignore-dot  --no-ignore-global  --no-ignore-parent  --no-ignore-exclude");
+    try io::write_stdout_line(handle, "      --ignore-file PATH      --ignore-file-case-insensitive  --no-ignore-files");
+    try io::write_stdout_line(handle, "      --require-git  --no-require-git                      --one-file-system");
+    try io::write_stdout_line(handle, "  -d, --max-depth NUM  --maxdepth NUM                      --max-filesize NUM[K|M|G]");
+    try io::write_stdout_line(handle, "      --sort path|none  --sortr path  --sort-files  --no-sort-files");
+    try io::write_stdout_line(handle, "      --files");
+    try io::write_stdout_line(handle, "");
+    try io::write_stdout_line(handle, "OUTPUT OPTIONS:");
+    try io::write_stdout_line(handle, "  -n, --line-number           -N, --no-line-number         --column");
+    try io::write_stdout_line(handle, "  -b, --byte-offset           -H, --with-filename          -I, --no-filename");
+    try io::write_stdout_line(handle, "  -l, --files-with-matches    --files-without-match        -q, --quiet");
+    try io::write_stdout_line(handle, "  -c, --count                 --count-matches              --include-zero");
+    try io::write_stdout_line(handle, "  -o, --only-matching         -r, --replace TEXT ($0 $1 $name ${n} $$)  --passthru");
+    try io::write_stdout_line(handle, "  -A, --after-context NUM     -B, --before-context NUM     -C, --context NUM");
+    try io::write_stdout_line(handle, "      --context-separator SEP  --no-context-separator");
+    try io::write_stdout_line(handle, "      --field-match-separator SEP  --field-context-separator SEP  --path-separator SEP");
+    try io::write_stdout_line(handle, "      --heading  --no-heading -p, --pretty                 --color never|auto|always|ansi");
+    try io::write_stdout_line(handle, "      --hyperlink-format none|default|file|grep+|kitty|macvim|textmate|vscode|vscodium|cursor|FORMAT");
+    try io::write_stdout_line(handle, "  -M, --max-columns NUM       --max-columns-preview        --trim");
+    try io::write_stdout_line(handle, "      --json  --vimgrep       -0, --null                   --line-buffered  --block-buffered");
+    try io::write_stdout_line(handle, "      --no-config             -V, --version                -h, --help");
+    try io::write_stdout_line(handle, "");
     try io::write_stdout_line(handle, "Use - as a path to search stdin. Exit status: 0 match, 1 no match, 2 error.");
     return;
 }

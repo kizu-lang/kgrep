@@ -8,7 +8,7 @@ import std::string;
 import std::thread;
 import std::time;
 
-error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, SymlinkCycle }
+error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, SymlinkCycle, UnknownType, InvalidTypeDef, UnsupportedSort, InvalidSize, InvalidSeparator, InvalidHyperlink }
 error Failure = AppError or mem::Error or fs::Error or io::Error or process::Error or string::Error or array::Error or thread::Error or compress::Failure;
 
 fn equal(a: []u8, b: []u8) -> bool { return mem::equal_bytes(a, b); }
@@ -88,6 +88,10 @@ fn failure_message(failure: Failure) -> []u8 {
         AppError::MissingPattern => "no pattern supplied; use --help", AppError::InvalidNumber => "invalid numeric argument",
         AppError::InvalidRegex => "invalid or unsupported regular expression", AppError::RegexLimit => "regular expression exceeds the compilation limit",
         AppError::SymlinkCycle => "filesystem loop detected",
+        AppError::UnknownType => "unrecognized file type", AppError::InvalidTypeDef => "invalid definition (format is type:glob, e.g., html:*.html)",
+        AppError::UnsupportedSort => "sorting by modified, accessed, or created time is unavailable: Kizu v0.35.0 std::fs does not expose file timestamps",
+        AppError::InvalidSize => "invalid size: expected digits followed by an optional K, M or G suffix",
+        AppError::InvalidSeparator => "a path separator must be exactly one byte", AppError::InvalidHyperlink => "invalid hyperlink format",
         AppError::InputLimit => "input line or compressed data exceeds the 256 MiB limit", AppError::UnsupportedCompression => "unsupported compression; --search-zip supports gzip only",
         fs::Error::NotFound => "no such file or directory", fs::Error::PermissionDenied => "permission denied",
         _ => "input, output, or allocation failure",

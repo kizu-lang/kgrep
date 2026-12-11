@@ -30,7 +30,7 @@ struct Scheduler {
 struct Totals { elapsed: i64, searches: i64, searches_matched: i64, bytes_searched: i64, bytes_printed: i64, matched_lines: i64, matches: i64 }
 struct Writer { active: i64, waiters: i64, any_output: bool, totals: Totals }
 resource struct Shared {
-    options: Options, matcher: Matcher, globs: IgContext,
+    options: Options, matcher: Matcher, globs: IgContext, types: TypeFilter,
     root_ig: IgStore, root_nodes: i64,
     ig_store: sync::RwLock<IgStore>,
     scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>,
@@ -64,7 +64,7 @@ pub fn (move self: Scheduler) deinit(a: Allocator) -> void {
 }
 pub fn (move self: Shared) deinit(a: Allocator) -> void {
     let qalloc = mem::page_allocator();
-    self.options.deinit(a); self.matcher.deinit(a); self.globs.deinit(a);
+    self.options.deinit(a); self.matcher.deinit(a); self.globs.deinit(a); self.types.deinit(a);
     self.root_ig.deinit(qalloc);
     let ig = self.ig_store.into_inner(); ig.deinit(qalloc);
     let scheduler = self.scheduler.into_inner(); scheduler.deinit(qalloc);
@@ -254,21 +254,33 @@ fn ensure_file_sep(a: Allocator, shared: Shared, var scan: Scan, var state: File
     let sep_needed = shared.options.mode == Mode::Lines and !shared.options.json and (shared.options.heading or shared.options.before > 0 or shared.options.after > 0);
     if !sep_needed { return; }
     if scan.output.len() > 0 {
-        if shared.options.heading { try scan.output.append_byte_alloc(a, '\n'); }
-        else { try scan.output.append_bytes_alloc(a, "--\n"); }
+        if shared.options.crlf and !shared.single_thread {
+            if shared.options.heading { try scan.output.append_byte_alloc(a, '\n'); }
+            else if shared.options.ctx_sep_on { try scan.output.append_bytes_alloc(a, shared.options.ctx_sep.as_bytes()); try scan.output.append_byte_alloc(a, '\n'); }
+        }
+        else if shared.options.heading { try append_term(a, var scan.output, shared.options); }
+        else { try append_ctx_sep(a, var scan.output, shared.options); }
     } else if !scan.claimed {
         scan.batch_needs_sep = true;
     }
     return;
 }
+fn write_file_sep(handle: Io, shared: Shared) -> Failure!void {
+    var term = "\n";
+    if shared.options.null_data { term = "\x00"; }
+    if shared.options.crlf and shared.single_thread { term = "\r\n"; }
+    if shared.options.heading { try io::write_stdout(handle, term); return; }
+    if !shared.options.ctx_sep_on { return; }
+    try io::write_stdout(handle, shared.options.ctx_sep.as_bytes());
+    try io::write_stdout(handle, term);
+    return;
+}
 fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, last: bool) -> Failure!void {
     if worker.output.len() == 0 and !worker.claimed { return; }
     if shared.single_thread {
-        if worker.batch_needs_sep and worker.single_any_written {
-            if shared.options.heading { try io::write_stdout(handle, "\n"); }
-            else { try io::write_stdout(handle, "--\n"); }
-        }
+        if worker.batch_needs_sep and worker.single_any_written { try write_file_sep(handle, shared); }
         worker.batch_needs_sep = false;
+        if shared.options.null_data { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
         if worker.output.len() > 0 {
             try io::write_stdout(handle, worker.output.as_bytes());
             worker.single_any_written = true;
@@ -294,11 +306,9 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
     {
         let writer = guard.borrow_mut();
         if !last { writer.active = worker.id; worker.claimed = true; }
-        if worker.batch_needs_sep and writer.any_output {
-            if shared.options.heading { try io::write_stdout(handle, "\n"); }
-            else { try io::write_stdout(handle, "--\n"); }
-        }
+        if worker.batch_needs_sep and writer.any_output { try write_file_sep(handle, shared); }
         worker.batch_needs_sep = false;
+        if shared.options.null_data { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
         if worker.output.len() > 0 {
             try io::write_stdout(handle, worker.output.as_bytes());
             writer.any_output = true;
@@ -329,7 +339,7 @@ fn output_release(shared: Shared, var worker: Scan) -> void {
     return;
 }
 fn merge_totals(shared: Shared, totals: Totals) -> void {
-    if !shared.options.json { return; }
+    if !shared.options.json and !shared.options.stats { return; }
     var guard = shared.writer.lock(); defer guard.unlock();
     let writer = guard.borrow_mut();
     writer.totals.searches = writer.totals.searches + totals.searches;
@@ -343,6 +353,7 @@ fn merge_totals(shared: Shared, totals: Totals) -> void {
 }
 fn report_error(handle: Io, shared: Shared, path: []u8, failure: Failure) -> void {
     shared.errors.store(true, sync::Ordering::Release);
+    if shared.options.no_messages { return; }
     io::write_stderr(handle, "kgrep: ") catch return;
     if mem::len(path) > 0 { io::write_stderr(handle, path) catch return; io::write_stderr(handle, ": ") catch return; }
     io::write_stderr_line(handle, failure_message(failure)) catch return;

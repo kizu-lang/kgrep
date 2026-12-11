@@ -18,6 +18,15 @@ fn glob_decision(shared: Shared, path: []u8, is_dir: bool) -> i64 {
     if result == 0 and has_positive and !is_dir { return -1; }
     return result;
 }
+fn accept_file_filters(shared: Shared, path: []u8) -> bool {
+    if shared.types.active and type_filtered(shared.types, path) { return false; }
+    if shared.options.max_filesize >= 0 {
+        if fs::file_metadata(io::blocking(), path) |meta| {
+            if meta.size > cast<u64>(shared.options.max_filesize) { return false; }
+        } else |_| {}
+    }
+    return true;
+}
 fn accept_path_no_ignore(shared: Shared, path: []u8, name: []u8, is_dir: bool) -> Failure!bool {
     if shared.globs.rules.len() > 0 {
         let cli = glob_decision(shared, path, is_dir);
@@ -25,8 +34,8 @@ fn accept_path_no_ignore(shared: Shared, path: []u8, name: []u8, is_dir: bool) -
         if cli > 0 { return true; }
     }
     if !shared.options.hidden and mem::len(name) > 0 and name[0] == '.' { return false; }
-    if !is_dir and (shared.options.types.len() > 0 or shared.options.not_types.len() > 0) {
-        if try filtered_type(shared.options, path) { return false; }
+    if !is_dir and (shared.types.active or shared.options.max_filesize >= 0) {
+        if !accept_file_filters(shared, path) { return false; }
     }
     return true;
 }
@@ -45,8 +54,8 @@ fn accept_path_store(shared: Shared, store: IgStore, ctx_id: i64, path: []u8, na
         if dec < 0 { return false; }
         if dec == 0 and is_hidden { return false; }
     }
-    if !is_dir and (shared.options.types.len() > 0 or shared.options.not_types.len() > 0) {
-        if try filtered_type(shared.options, path) { return false; }
+    if !is_dir and (shared.types.active or shared.options.max_filesize >= 0) {
+        if !accept_file_filters(shared, path) { return false; }
     }
     return true;
 }
@@ -65,8 +74,8 @@ fn accept_path_split(shared: Shared, dyn_store: IgStore, ctx_id: i64, path: []u8
         if dec < 0 { return false; }
         if dec == 0 and is_hidden { return false; }
     }
-    if !is_dir and (shared.options.types.len() > 0 or shared.options.not_types.len() > 0) {
-        if try filtered_type(shared.options, path) { return false; }
+    if !is_dir and (shared.types.active or shared.options.max_filesize >= 0) {
+        if !accept_file_filters(shared, path) { return false; }
     }
     return true;
 }
@@ -235,21 +244,21 @@ fn expand_dir_inline(handle: Io, a: Allocator, shared: Shared, var worker: Worke
 fn parallel_enter_dir_layers(handle: Io, shared: Shared, parent_id: i64, in_repo: bool, dir_path: []u8, flags: DirFlags) -> Failure!i64 {
     if shared.options.no_ignore { return parent_id; }
     let repo_after = in_repo or flags.has_git;
-    let need_gitignore = repo_after and !shared.options.no_vcs and flags.has_gitignore;
+    let need_gitignore = (repo_after or shared.options.no_require_git) and !shared.options.no_vcs and flags.has_gitignore;
     let need_dot = !shared.options.no_dot and (flags.has_ignore or flags.has_rgignore);
     if !flags.has_git and !need_gitignore and !need_dot { return parent_id; }
     let qalloc = mem::page_allocator();
     var scratch = string::new_alloc(qalloc); defer scratch.deinit(qalloc);
     var pending = array::new_alloc<IgLayer>(qalloc); defer pending.deinit(qalloc);
-    if repo_after and !shared.options.no_vcs {
-        if flags.has_git {
+    if (repo_after or shared.options.no_require_git) and !shared.options.no_vcs {
+        if flags.has_git and !shared.options.no_exclude {
             if try load_repo_exclude_layer(handle, qalloc, dir_path, dir_path, "", flags.git_kind) |layer| {
                 try pending.push_alloc(qalloc, move layer);
             }
         }
         if flags.has_gitignore {
             try join_path(qalloc, var scratch, dir_path, ".gitignore");
-            if try ig_layer_load_file(handle, qalloc, dir_path, "", scratch.as_bytes(), 2) |layer| {
+            if try ig_layer_load_file_fold(handle, qalloc, dir_path, "", scratch.as_bytes(), 2, shared.options.ignore_ci) |layer| {
                 try pending.push_alloc(qalloc, move layer);
             }
         }
@@ -257,13 +266,13 @@ fn parallel_enter_dir_layers(handle: Io, shared: Shared, parent_id: i64, in_repo
     if !shared.options.no_dot {
         if flags.has_ignore {
             try join_path(qalloc, var scratch, dir_path, ".ignore");
-            if try ig_layer_load_file(handle, qalloc, dir_path, "", scratch.as_bytes(), 3) |layer| {
+            if try ig_layer_load_file_fold(handle, qalloc, dir_path, "", scratch.as_bytes(), 3, shared.options.ignore_ci) |layer| {
                 try pending.push_alloc(qalloc, move layer);
             }
         }
         if flags.has_rgignore {
             try join_path(qalloc, var scratch, dir_path, ".rgignore");
-            if try ig_layer_load_file(handle, qalloc, dir_path, "", scratch.as_bytes(), 4) |layer| {
+            if try ig_layer_load_file_fold(handle, qalloc, dir_path, "", scratch.as_bytes(), 4, shared.options.ignore_ci) |layer| {
                 try pending.push_alloc(qalloc, move layer);
             }
         }
@@ -509,7 +518,7 @@ fn build_globs(a: Allocator, options: Options) -> Failure!IgContext {
     for 0..2 |kind| {
         var length = options.globs.len(); if kind == 1 { length = options.iglobs.len(); }
         for 0..length |i| {
-            if kind == 0 { if options.globs.at(i) |text| { try add_cli_glob(a, var result, text.as_bytes(), 4); } }
+            if kind == 0 { if options.globs.at(i) |text| { try add_cli_glob(a, var result, text.as_bytes(), if options.glob_ci { 5 } else { 4 }); } }
             else { if options.iglobs.at(i) |text| { try add_cli_glob(a, var result, text.as_bytes(), 5); } }
         }
     }
@@ -591,6 +600,7 @@ fn run_sorted(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
     let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 65536 };
     var worker = try worker_new(a, 0, init_buf_size); defer worker.deinit(a);
     var store = ig_store_new(a); defer store.deinit(a);
+    try ig_load_custom(handle, a, shared.options, var store);
     for 0..shared.options.paths.len() |i| { if shared.options.paths.at(i) |path| {
         if shared.stop.load(sync::Ordering::Relaxed) { break; }
         if prepare_root(handle, a, a, shared, path.as_bytes(), var store) |value| {
@@ -610,6 +620,7 @@ fn run_inline(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
     let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 65536 };
     var worker = try worker_new(a, 0, init_buf_size); defer worker.deinit(a);
     var store = ig_store_new(a); defer store.deinit(a);
+    try ig_load_custom(handle, a, shared.options, var store);
     var stack = array::new_alloc<LocalTask>(a); defer stack.deinit(a);
     for 0..shared.options.paths.len() |i| { if shared.options.paths.at(i) |path| {
         if shared.stop.load(sync::Ordering::Relaxed) { break; }
@@ -678,6 +689,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
     errdefer options.deinit(a);
     let matcher = try make_matcher(a, options); errdefer matcher.deinit(a);
     let globs = try build_globs(a, options); errdefer globs.deinit(a);
+    let types = try type_filter_build(a, options); errdefer types.deinit(a);
     var filename = options.paths.len() > 1;
     var has_dir = false;
     var single_regular = false;
@@ -720,7 +732,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
                     }
                 }
                 if !is_binary {
-                    globs.deinit(a);
+                    globs.deinit(a); types.deinit(a);
                     return execute_parallel_file(handle, a, move options, move matcher, move file, single_path.as_bytes(), cast<i64>(single_size), filename, file_jobs);
                 }
                 file.deinit();
@@ -734,6 +746,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
     }
     let qalloc = mem::page_allocator();
     var root_ig = ig_store_new(qalloc); errdefer root_ig.deinit(qalloc);
+    try ig_load_custom(handle, qalloc, options, var root_ig);
     let ig_state = ig_store_new(qalloc); errdefer ig_state.deinit(qalloc);
     let scheduler_state = try scheduler_new(qalloc, jobs, jobs > 1); errdefer scheduler_state.deinit(qalloc);
     var root_tasks = array::new_alloc<LocalTask>(a); defer root_tasks.deinit(a);
@@ -744,13 +757,13 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
                 try root_tasks.push_alloc(a, move value);
             } else |failure| {
                 init_errors = true;
-                report_init_error(handle, path.as_bytes(), failure);
+                if !options.no_messages { report_init_error(handle, path.as_bytes(), failure); }
             }
         } }
     }
     let root_nodes = root_ig.nodes.len();
     let shared = Shared {
-        options: move options, matcher: move matcher, globs: move globs,
+        options: move options, matcher: move matcher, globs: move globs, types: move types,
         root_ig: move root_ig, root_nodes: root_nodes,
         ig_store: sync::rwlock<IgStore>(move ig_state),
         scheduler: sync::mutex<Scheduler>(move scheduler_state),
@@ -778,6 +791,12 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         try json_elapsed(a, var output, now_millis() - shared.started_at);
         try output.append_bytes_alloc(a, ",\"stats\":");
         try json_stats(a, var output, writer.totals); try output.append_bytes_alloc(a, "},\"type\":\"summary\"}\n");
+        try io::write_stdout(handle, output.as_bytes());
+    }
+    if shared.options.stats and !shared.options.json and shared.options.mode != Mode::Files {
+        var output = string::new_alloc(a); defer output.deinit(a);
+        var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
+        try stats_block(a, var output, writer.totals, now_millis() - shared.started_at);
         try io::write_stdout(handle, output.as_bytes());
     }
     if shared.options.mode == Mode::Quiet and shared.matched.load(sync::Ordering::Acquire) { return 0; }

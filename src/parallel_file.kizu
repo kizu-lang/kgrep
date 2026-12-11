@@ -588,7 +588,7 @@ fn pf_flush_window(handle: Io, a: Allocator, ctx: PfCtx, w: PfWindow, win_start:
 
 fn can_parallel_file(options: Options, size: u64, file_jobs: i64) -> bool {
     if file_jobs <= 1 or size < 2097152 { return false; }
-    if options.zip or options.json or options.line_buffered { return false; }
+    if options.zip or options.json or options.line_buffered or !options.plain { return false; }
     if options.mode == Mode::Files { return false; }
     if options.before > 0 or options.after > 0 { return false; }
     if options.max_count < 9223372036854775807 { return false; }
@@ -628,7 +628,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
 
     var file_prefix = string::new_alloc(a); defer file_prefix.deinit(a);
     if (ctx.show_filename and !ctx.options.heading) or ctx.options.vimgrep {
-        try colored_path(a, var file_prefix, ctx.display.as_bytes(), ctx.options.color == 1);
+        try colored_path(a, var file_prefix, ctx.display.as_bytes(), ctx.options);
         if ctx.options.null_output { try file_prefix.append_byte_alloc(a, 0); }
         else { try file_prefix.append_byte_alloc(a, ':'); }
     }
@@ -703,7 +703,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
             ctx.matched.store(true, sync::Ordering::Release);
         } else if (ctx.options.mode == Mode::Count or ctx.options.mode == Mode::CountMatches) and total_selected > 0 {
             if ctx.show_filename {
-                try colored_path(a, var flush_buf, ctx.display.as_bytes(), ctx.options.color == 1);
+                try colored_path(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
                 if ctx.options.null_output { try flush_buf.append_byte_alloc(a, 0); }
                 else { try flush_buf.append_byte_alloc(a, ':'); }
             }
