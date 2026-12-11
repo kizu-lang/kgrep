@@ -153,13 +153,23 @@ fn run_task(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var ta
 }
 fn worker_loop(handle: Io, a: Allocator, shared: Shared, id: i64) -> Failure!void {
     let task_allocator = mem::page_allocator();
-    var worker = try worker_new(a, id); defer worker.deinit(a);
+    var slots = array::new_alloc<Worker>(a); defer slots.deinit(a);
+    let initial = try worker_new(a, id); errdefer initial.deinit(a); try slots.push_alloc(a, move initial);
     while try take_task(shared, id) |value_task| {
         var task = move value_task; defer task.deinit(task_allocator); defer task_done(shared);
-        if run_task(handle, a, shared, var worker, var task) {} else |failure| { report_error(handle, shared, task.path.as_bytes(), failure); }
+        var reset = false;
+        if slots.at_mut(0) |worker| {
+            if run_task(handle, a, shared, var worker, var task) {} else |failure| { report_error(handle, shared, task.path.as_bytes(), failure); }
+            reset = worker.buffer.capacity() > 1048576 or worker.scan.output.capacity() > 1048576;
+        }
+        if reset {
+            let previous = slots.pop_or_panic(); previous.deinit(a);
+            let fresh = try worker_new(a, id); errdefer fresh.deinit(a); try slots.push_alloc(a, move fresh);
+        }
     }
     return;
 }
+
 fn worker_entry(shared: Shared, move id: i64) -> void {
     let handle = io::blocking();
     region scratch(mem::page_backing()) {
@@ -206,14 +216,16 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
         options: move options, matcher: move matcher, globs: move globs,
         scheduler: sync::mutex<Scheduler>(Scheduler { deques: move queues, outstanding: 0 }),
         writer: sync::mutex<Writer>(Writer { active: -1, any_output: false, totals: totals_new() }), wake: sync::condvar(),
-        stop: sync::atomic_bool(false), matched: sync::atomic_bool(false), errors: sync::atomic_bool(false), show_filename: filename,
+        stop: sync::atomic_bool(false), matched: sync::atomic_bool(false), errors: sync::atomic_bool(false), show_filename: filename, started_at: now_millis(),
     };
     defer shared.deinit(a);
     try execute_roots(handle, a, shared, jobs);
     if shared.options.json {
         var output = string::new_alloc(a); defer output.deinit(a);
         var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
-        try output.append_bytes_alloc(a, "{\"data\":{\"elapsed_total\":{\"human\":\"0.000000s\",\"nanos\":0,\"secs\":0},\"stats\":");
+        try output.append_bytes_alloc(a, "{\"data\":{\"elapsed_total\":");
+        try json_elapsed(a, var output, now_millis() - shared.started_at);
+        try output.append_bytes_alloc(a, ",\"stats\":");
         try json_stats(a, var output, writer.totals); try output.append_bytes_alloc(a, "},\"type\":\"summary\"}\n");
         try io::write_stdout(handle, output.as_bytes());
     }
@@ -232,13 +244,13 @@ fn root_task(handle: Io, a: Allocator, shared: Shared, path: []u8) -> Failure!Ta
         if !shared.options.no_parent and !shared.options.no_ignore {
             var parent = try fs::real_path_alloc(handle, a, path); defer parent.deinit(a);
             var end = parent.len();
-            { let bytes = parent.as_bytes(); while end > 1 and bytes[end - 1] != '/' { end = end - 1; } }
+            { let bytes = parent.as_bytes(); while end > 1 and !path_separator(bytes[end - 1]) { end = end - 1; } }
             if end > 1 {
                 try parent.truncate(end - 1);
                 var ancestors = array::new_alloc<string::String>(a); defer ancestors.deinit(a);
                 while parent.len() > 0 {
                     try add_text(a, var ancestors, parent.as_bytes());
-                    var last = parent.len(); { let bytes = parent.as_bytes(); while last > 0 and bytes[last - 1] != '/' { last = last - 1; } }
+                    var last = parent.len(); { let bytes = parent.as_bytes(); while last > 0 and !path_separator(bytes[last - 1]) { last = last - 1; } }
                     if last <= 1 { break; } try parent.truncate(last - 1);
                 }
                 var index = ancestors.len();

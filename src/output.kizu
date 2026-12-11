@@ -42,8 +42,20 @@ fn json_text(a: Allocator, var out: string::String, bytes: []u8) -> Failure!void
 fn json_begin(a: Allocator, var out: string::String, path: []u8) -> Failure!void {
     try out.append_bytes_alloc(a, "{\"type\":\"begin\",\"data\":{\"path\":"); try json_text(a, var out, path); try out.append_bytes_alloc(a, "}}\n"); return;
 }
+fn json_elapsed(a: Allocator, var out: string::String, millis: i64) -> Failure!void {
+    let elapsed = maximum(0, millis);
+    try out.append_bytes_alloc(a, "{\"secs\":"); try append_number(a, var out, elapsed / 1000);
+    try out.append_bytes_alloc(a, ",\"nanos\":"); try append_number(a, var out, (elapsed % 1000) * 1000000);
+    try out.append_bytes_alloc(a, ",\"human\":\""); try append_number(a, var out, elapsed / 1000);
+    try out.append_byte_alloc(a, '.');
+    try out.append_byte_alloc(a, cast<u8>((elapsed / 100) % 10) + '0');
+    try out.append_byte_alloc(a, cast<u8>((elapsed / 10) % 10) + '0');
+    try out.append_byte_alloc(a, cast<u8>(elapsed % 10) + '0');
+    try out.append_bytes_alloc(a, "000s\"}"); return;
+}
 fn json_stats(a: Allocator, var out: string::String, totals: Totals) -> Failure!void {
-    try out.append_bytes_alloc(a, "{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":"); try append_number(a, var out, totals.searches);
+    try out.append_bytes_alloc(a, "{\"elapsed\":"); try json_elapsed(a, var out, totals.elapsed);
+    try out.append_bytes_alloc(a, ",\"searches\":"); try append_number(a, var out, totals.searches);
     try out.append_bytes_alloc(a, ",\"searches_with_match\":"); try append_number(a, var out, totals.searches_matched);
     try out.append_bytes_alloc(a, ",\"bytes_searched\":"); try append_number(a, var out, totals.bytes_searched);
     try out.append_bytes_alloc(a, ",\"bytes_printed\":"); try append_number(a, var out, totals.bytes_printed);
@@ -52,8 +64,11 @@ fn json_stats(a: Allocator, var out: string::String, totals: Totals) -> Failure!
 }
 fn json_end(a: Allocator, var out: string::String, path: []u8, state: FileState) -> Failure!void {
     try out.append_bytes_alloc(a, "{\"type\":\"end\",\"data\":{\"path\":"); try json_text(a, var out, path);
-    try out.append_bytes_alloc(a, ",\"binary_offset\":null,\"stats\":");
-    var totals = totals_new(); totals.searches = 1; if state.selected > 0 { totals.searches_matched = 1; }
+    try out.append_bytes_alloc(a, ",\"binary_offset\":");
+    if state.binary_offset >= 0 { try append_number(a, var out, state.binary_offset); }
+    else { try out.append_bytes_alloc(a, "null"); }
+    try out.append_bytes_alloc(a, ",\"stats\":");
+    var totals = totals_new(); totals.elapsed = now_millis() - state.started_at; totals.searches = 1; if state.selected > 0 { totals.searches_matched = 1; }
     totals.bytes_searched = state.bytes; totals.bytes_printed = state.printed; totals.matched_lines = state.selected; totals.matches = state.matches;
     try json_stats(a, var out, totals); try out.append_bytes_alloc(a, "}}\n"); return;
 }

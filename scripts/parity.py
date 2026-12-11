@@ -95,6 +95,7 @@ for name, flags in [
     ("color-list", ["-l"]), ("color-count", ["-c", "-H"]),
 ]: case(name, "--color", "always", *flags, "foo", "tree")
 case("json-invalid-utf8", "--json", "foo", "invalid-utf8")
+case("json-binary", "--json", "foo", "binary")
 case("json-no-final", "--json", "foo", "no-final")
 case("word-alternatives", "-wo", "foo|foobar", "tree")
 case("word-fold-alternatives", "-iwo", "foo|foobar", "tree")
@@ -102,6 +103,12 @@ case("regex-count", "-c", "(?:foo|bar)+", "tree")
 case("regex-quiet", "-q", "(?:foo|bar)+", "tree")
 case("unknown-type", "-t", "unknown-type-name", "foo", "tree")
 case("pattern-stdin", "-f", "-", "tree", stdin="foo\nstruct\n")
+case("count-heading", "-c", "--heading", "foo", "tree")
+case("list-context", "-l", "-C2", "foo", "tree")
+case("quiet-precedence", "-q", "-l", "foo", "tree")
+case("json-count", "--json", "-c", "foo", "tree")
+case("count-json", "-c", "--json", "foo", "tree")
+case("json-heading", "--json", "--heading", "foo", "tree")
 case("empty-pattern-file", "-f", "empty", "tree")
 
 
@@ -145,8 +152,16 @@ def fixture(root):
     return linked
 
 
+def json_mode(args):
+    selected = False
+    for argument in args:
+        if argument == "--json": selected = True
+        if argument in {"-c", "--count", "--count-matches", "-l", "--files-with-matches", "--files-without-match", "--files"}: selected = False
+    return selected
+
+
 def normalized(data, args):
-    if "--json" not in args:
+    if not json_mode(args):
         return data
     def clean(value):
         if isinstance(value, dict):
@@ -155,6 +170,31 @@ def normalized(data, args):
             return [clean(v) for v in value]
         return value
     return json.dumps([clean(json.loads(line)) for line in data.splitlines()], sort_keys=True, separators=(",", ":")).encode()
+
+
+def platform_expected(data, flags, root):
+    if os.name != "nt":
+        return data
+    if json_mode(flags):
+        events = json.loads(data)
+        file_extra = 0
+        total_extra = 0
+        for event in events:
+            details = event["data"]
+            if "path" in details and "text" in details["path"]:
+                path = details["path"]["text"]
+                details["path"]["text"] = path.replace("/", "\\")
+                if event["type"] == "begin": file_extra = 0
+                if event["type"] in {"begin", "match", "context"}:
+                    file_extra += path.count("/")
+                    total_extra += path.count("/")
+                if event["type"] == "end": details["stats"]["bytes_printed"] += file_extra
+            if event["type"] == "summary": details["stats"]["bytes_printed"] += total_extra
+        return json.dumps(events, sort_keys=True, separators=(",", ":")).encode()
+    paths = [p.relative_to(root).as_posix().encode() for p in root.rglob("*") if p.is_file() or p.is_symlink()]
+    for path in sorted(paths, key=len, reverse=True):
+        data = data.replace(path, path.replace(b"/", b"\\"))
+    return data
 
 
 def run(binary, args, cwd, stdin=None):
@@ -190,7 +230,7 @@ def main():
                 continue
             code, output, error = run(binary, flags, root, entry["stdin"])
             actual = normalized(output, flags)
-            expected = base64.b64decode(goldens[name]["stdout"])
+            expected = platform_expected(base64.b64decode(goldens[name]["stdout"]), flags, root)
             ok = code == goldens[name]["code"] and actual == expected
             if rg:
                 refcode, reference, _ = run(rg, flags, root, entry["stdin"])
@@ -200,6 +240,7 @@ def main():
                 print("FAIL", name, "exit", code, "expected", goldens[name]["code"])
                 print("actual  ", repr(actual[:800]))
                 print("expected", repr(expected[:800]))
+                if rg: print("rg      ", repr(normalized(reference, flags)[:800]))
                 if error: print("stderr  ", error[:500].decode(errors="replace"))
             reports.append(dict(name=name, passed=ok, bytes=len(output), sha256=hashlib.sha256(output).hexdigest()))
         if not args.record_goldens:
@@ -208,9 +249,39 @@ def main():
                     code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), *flags], root)
                     reference = base64.b64decode(goldens[name]["stdout"])
                     if name == "literal": reference = base64.b64decode(goldens["numbers"]["stdout"])
+                    reference = platform_expected(reference, flags, root)
                     ok = code == goldens[name]["code"] and sorted(output.splitlines()) == sorted(reference.splitlines())
                     if not ok: failures.append(f"parallel-{name}-{jobs}"); print("FAIL parallel", name, jobs, error[:300])
                     reports.append(dict(name=f"parallel-{name}-{jobs}", passed=ok))
+        if not args.record_goldens:
+            expected_paths = []
+            for i in range(512):
+                name = f"stress/d{i % 32:02}/f{i:04}.txt"
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"needle\n")
+                expected_paths.append(name.replace("/", os.sep).encode())
+            for i in range(8):
+                path = root / f"blocks/f{i}.txt"
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"needle payload\n" * 4096)
+            for jobs in (1, 4, 8):
+                for mode, flags in [("files", ["--files"]), ("search", ["-l", "needle"])]:
+                    code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), *flags, "stress"], root)
+                    ok = code == 0 and sorted(output.splitlines()) == sorted(expected_paths)
+                    reports.append(dict(name=f"stealing-{mode}-{jobs}", passed=ok))
+                    if not ok: failures.append(f"stealing-{mode}-{jobs}"); print("FAIL stealing", mode, jobs, error[:300])
+                code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "needle", "blocks"], root)
+                lines = output.splitlines()
+                counts = {}
+                groups = []
+                for line in lines:
+                    name, text = line.split(b":", 1)
+                    counts[name] = counts.get(name, 0) + 1
+                    if not groups or groups[-1] != name: groups.append(name)
+                ok = code == 0 and len(groups) == 8 and len(set(groups)) == 8 and len(lines) == 32768 and set(counts.values()) == {4096}
+                reports.append(dict(name=f"file-atomic-output-{jobs}", passed=ok))
+                if not ok: failures.append(f"file-atomic-output-{jobs}"); print("FAIL output blocks", jobs, error[:300])
     if args.record_goldens:
         golden_path.write_text(json.dumps(goldens, indent=2) + "\n")
         print(f"Recorded {len(goldens)} independent goldens from {subprocess.check_output([rg, '--version']).decode().splitlines()[0]}")

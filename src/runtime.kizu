@@ -11,19 +11,19 @@ struct Task {
 struct FileIdentity { device: u64, inode: u64 }
 struct Deque { tasks: array::Array<Task> }
 struct Scheduler { deques: array::Array<Deque>, outstanding: i64 }
-struct Totals { searches: i64, searches_matched: i64, bytes_searched: i64, bytes_printed: i64, matched_lines: i64, matches: i64 }
+struct Totals { elapsed: i64, searches: i64, searches_matched: i64, bytes_searched: i64, bytes_printed: i64, matched_lines: i64, matches: i64 }
 struct Writer { active: i64, any_output: bool, totals: Totals }
 resource struct Shared {
     options: Options, matcher: Matcher, globs: IgContext,
     scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>, wake: sync::Condvar,
     stop: sync::AtomicBool, matched: sync::AtomicBool, errors: sync::AtomicBool,
-    show_filename: bool,
+    show_filename: bool, started_at: i64,
 }
 struct Worker { buffer: array::Array<u8>, path: string::String, name: string::String, scan: Scan }
 struct Scan {
     output: string::String, vm: Vm, dfa: DfaCache, spans: array::Array<Span>, id: i64, claimed: bool, first_batch: bool,
 }
-struct FileState { line: i64, selected: i64, matches: i64, last_printed: i64, after_until: i64, started: bool, stopped: bool, binary: bool, binary_offset: i64, bytes: i64, printed: i64 }
+struct FileState { started_at: i64, line: i64, selected: i64, matches: i64, last_printed: i64, after_until: i64, started: bool, stopped: bool, binary: bool, binary_offset: i64, bytes: i64, printed: i64 }
 
 pub fn (move self: Task) deinit(a: Allocator) -> void { self.path.deinit(a); self.names.deinit(a); self.context.deinit(a); self.ancestors.deinit(a); return; }
 pub fn (move self: Deque) deinit(a: Allocator) -> void { self.tasks.deinit(a); return; }
@@ -49,8 +49,8 @@ fn task_new(a: Allocator, path: []u8, kind: i64) -> Failure!Task {
     let owned = try string::from_bytes_alloc(a, path); errdefer owned.deinit(a);
     return Task { path: move owned, names: string::new_alloc(a), context: ignore_new(a), ancestors: array::new_alloc<FileIdentity>(a), depth: 0, device: 0, kind: kind };
 }
-fn file_state() -> FileState { return FileState { line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0, started: false, stopped: false, binary: false, binary_offset: -1, bytes: 0, printed: 0 }; }
-fn totals_new() -> Totals { return Totals { searches: 0, searches_matched: 0, bytes_searched: 0, bytes_printed: 0, matched_lines: 0, matches: 0 }; }
+fn file_state() -> FileState { return FileState { started_at: now_millis(), line: 1, selected: 0, matches: 0, last_printed: 0, after_until: 0, started: false, stopped: false, binary: false, binary_offset: -1, bytes: 0, printed: 0 }; }
+fn totals_new() -> Totals { return Totals { elapsed: 0, searches: 0, searches_matched: 0, bytes_searched: 0, bytes_printed: 0, matched_lines: 0, matches: 0 }; }
 fn enqueue(a: Allocator, shared: Shared, id: i64, move task: Task) -> Failure!void {
     errdefer task.deinit(a);
     var guard = shared.scheduler.lock(); defer guard.unlock();
@@ -104,16 +104,18 @@ fn task_done(shared: Shared) -> void {
 }
 fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, last: bool) -> Failure!void {
     if worker.output.len() == 0 and !worker.claimed { return; }
+    errdefer stop_all(shared);
     var guard = shared.writer.lock(); defer guard.unlock();
     while true {
+        if shared.stop.load(sync::Ordering::Acquire) { return io::Error::WriteFailed; }
         { let writer = guard.borrow(); if writer.active < 0 or writer.active == worker.id { break; } }
         shared.wake.wait<Writer>(var guard);
     }
     {
         let writer = guard.borrow_mut(); writer.active = worker.id; worker.claimed = true;
         if worker.first_batch {
-            if writer.any_output and shared.options.heading { try io::write_stdout(handle, "\n"); }
-            else if writer.any_output and (shared.options.before > 0 or shared.options.after > 0) and !shared.options.json { try io::write_stdout(handle, "--\n"); }
+            if writer.any_output and shared.options.heading and shared.options.mode == Mode::Lines and !shared.options.json { try io::write_stdout(handle, "\n"); }
+            else if writer.any_output and shared.options.mode == Mode::Lines and (shared.options.before > 0 or shared.options.after > 0) and !shared.options.json { try io::write_stdout(handle, "--\n"); }
             worker.first_batch = false;
         }
         if worker.output.len() > 0 {
@@ -141,3 +143,5 @@ fn report_error(handle: Io, shared: Shared, path: []u8, failure: Failure) -> voi
     io::write_stderr_line(handle, failure_message(failure)) catch return;
     return;
 }
+
+fn stop_all(shared: Shared) -> void { shared.stop.store(true, sync::Ordering::Release); shared.wake.notify_all(); return; }

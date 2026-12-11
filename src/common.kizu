@@ -6,6 +6,7 @@ import std::mem;
 import std::process;
 import std::string;
 import std::thread;
+import std::time;
 
 error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, SymlinkCycle }
 error Failure = AppError or mem::Error or fs::Error or io::Error or process::Error or string::Error or array::Error or thread::Error or compress::Failure;
@@ -53,7 +54,10 @@ fn join_path(allocator: Allocator, var out: string::String, parent: []u8, name: 
     out.clear();
     if mem::len(parent) > 0 {
         try out.append_bytes_alloc(allocator, parent);
-        if !ends(parent, "/") { try out.append_byte_alloc(allocator, '/'); }
+        if !path_separator(parent[mem::len(parent) - 1]) {
+            comptime if std::target::is_windows() { try out.append_byte_alloc(allocator, '\\'); }
+            else { try out.append_byte_alloc(allocator, '/'); }
+        }
     }
     try out.append_bytes_alloc(allocator, name);
     return;
@@ -69,3 +73,10 @@ fn failure_message(failure: Failure) -> []u8 {
         _ => "input, output, or allocation failure",
     };
 }
+
+fn path_separator(byte: u8) -> bool {
+    comptime if std::target::is_windows() { return byte == '/' or byte == '\\'; }
+    else { return byte == '/'; }
+}
+
+fn now_millis() -> i64 { let now = time::now(io::blocking()); return now.as_millis(); }

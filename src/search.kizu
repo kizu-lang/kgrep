@@ -68,7 +68,7 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
         if !shared.options.invert { state.matches = state.matches + scan.spans.len(); }
         else { state.matches = state.matches + 1; scan.spans.clear(a); }
         if shared.options.mode != Mode::FilesWithout { record_match(shared); }
-        if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout or state.binary { state.stopped = true; return; }
+        if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout or (state.binary and !shared.options.json) { state.stopped = true; return; }
         if shared.options.mode == Mode::Lines {
             try begin_output(a, shared, var scan, var state, path);
             if shared.options.before > 0 or shared.options.after > 0 { try emit_context(a, shared, var scan, var state, path, bytes, start, base); }
@@ -89,7 +89,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
         if shared.stop.load(sync::Ordering::Relaxed) or state.stopped { return at; }
         if simple {
             if try matcher_find(a, shared.matcher, var scan.vm, bytes, at) |span| {
-                if shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWithout or state.binary {
+                if shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWithout or (state.binary and !shared.options.json) {
                     state.selected = 1; state.matches = 1; state.stopped = true;
                     if shared.options.mode != Mode::FilesWithout { record_match(shared); }
                     return at;
@@ -122,7 +122,7 @@ fn finish_file(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var sta
         var count = state.selected; if shared.options.mode == Mode::CountMatches { count = state.matches; }
         try append_number(a, var scan.output, count); try scan.output.append_byte_alloc(a, '\n');
     }
-    if state.binary and state.selected > 0 and shared.options.mode == Mode::Lines {
+    if state.binary and state.selected > 0 and shared.options.mode == Mode::Lines and !shared.options.json {
         if shared.show_filename { try scan.output.append_bytes_alloc(a, path); try scan.output.append_bytes_alloc(a, ": "); }
         try scan.output.append_bytes_alloc(a, "binary file matches (found \"\\0\" byte around offset ");
         try append_number(a, var scan.output, state.binary_offset); try scan.output.append_bytes_alloc(a, ")\n");
@@ -130,7 +130,7 @@ fn finish_file(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var sta
     if shared.options.json and state.started { try json_end(a, var scan.output, path, state); }
     try output_flush(handle, a, shared, var scan, true);
     var guard = shared.writer.lock(); defer guard.unlock();
-    let writer = guard.borrow_mut(); writer.totals.searches = writer.totals.searches + 1;
+    let writer = guard.borrow_mut(); writer.totals.searches = writer.totals.searches + 1; writer.totals.elapsed = writer.totals.elapsed + now_millis() - state.started_at;
     if state.selected > 0 { writer.totals.searches_matched = writer.totals.searches_matched + 1; }
     writer.totals.bytes_searched = writer.totals.bytes_searched + state.bytes;
     writer.totals.bytes_printed = writer.totals.bytes_printed + state.printed;
@@ -173,7 +173,14 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
                 let check = bytes[0..minimum(8192, used)];
                 if scan1(check, 0, 0) < mem::len(check) { state.binary = true; state.binary_offset = scan1(check, 0, 0); if !explicit { break; } }
             }
-            first = false;
+        }
+        first = false;
+        if state.binary {
+            let writable = worker.buffer.as_mut_bytes();
+            for used - got..used |i| { if writable[i] == 0 { writable[i] = '\n'; } }
+        }
+        {
+            let storage = worker.buffer.as_bytes(); let bytes = storage[0..used];
             processed = try scan_chunk(handle, a, shared, var worker.scan, var state, path, bytes, processed, base, got == 0);
             state.bytes = base + processed;
             if got == 0 or state.stopped { break; }
@@ -197,7 +204,7 @@ fn search_bytes(handle: Io, a: Allocator, shared: Shared, var scan: Scan, path: 
     try finish_file(handle, a, shared, var scan, var state, path); return;
 }
 fn display_path(options: Options, path: []u8) -> []u8 {
-    if options.implicit_path and starts(path, "./") { return path[2..mem::len(path)]; }
+    if options.implicit_path and mem::len(path) > 1 and path[0] == '.' and path_separator(path[1]) { return path[2..mem::len(path)]; }
     return path;
 }
 fn search_file(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, explicit: bool) -> Failure!void {
