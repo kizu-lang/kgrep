@@ -72,18 +72,40 @@ fn json_end(a: Allocator, var out: string::String, path: []u8, state: FileState)
     totals.bytes_searched = state.bytes; totals.bytes_printed = state.printed; totals.matched_lines = state.selected; totals.matches = state.matches;
     try json_stats(a, var out, totals); try out.append_bytes_alloc(a, "}}\n"); return;
 }
-fn json_line(a: Allocator, var out: string::String, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
+fn render_replacement(a: Allocator, var out: string::String, matcher: Matcher, repl_bytes: []u8, raw: []u8, spans: array::Array<Span>, caps: array::Array<i64>, index: i64) -> Failure!void {
+    let span = spans.get_or_panic(index);
+    let groups = matcher.px.groups;
+    let base = index * groups * 2;
+    for 0..matcher.repl.len() |i| {
+        let tok = matcher.repl.get_or_panic(i);
+        if tok.kind == 0 { if tok.b > tok.a { try out.append_bytes_alloc(a, repl_bytes[tok.a..tok.b]); } }
+        else if tok.a == 0 { try out.append_bytes_alloc(a, raw[span.start..span.end]); }
+        else if tok.a > 0 and tok.a < groups and base + tok.a * 2 + 1 < caps.len() {
+            let start = caps.get_or_panic(base + tok.a * 2);
+            let end = caps.get_or_panic(base + tok.a * 2 + 1);
+            if start >= 0 and end >= start and end <= mem::len(raw) { try out.append_bytes_alloc(a, raw[start..end]); }
+        }
+    }
+    return;
+}
+fn json_line(a: Allocator, var out: string::String, matcher: Matcher, options: Options, caps: array::Array<i64>, path: []u8, raw: []u8, line: i64, offset: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
     if selected { try out.append_bytes_alloc(a, "{\"type\":\"match\",\"data\":{\"path\":"); }
     else { try out.append_bytes_alloc(a, "{\"type\":\"context\",\"data\":{\"path\":"); }
     try json_text(a, var out, path); try out.append_bytes_alloc(a, ",\"lines\":"); try json_text(a, var out, raw);
     try out.append_bytes_alloc(a, ",\"line_number\":"); try append_number(a, var out, line);
     try out.append_bytes_alloc(a, ",\"absolute_offset\":"); try append_number(a, var out, offset);
     try out.append_bytes_alloc(a, ",\"submatches\":[");
-    if selected {
+    {
         for 0..spans.len() |i| {
             let span = spans.get_or_panic(i);
             if i > 0 { try out.append_byte_alloc(a, ','); }
             try out.append_bytes_alloc(a, "{\"match\":"); try json_text(a, var out, raw[span.start..span.end]);
+            if options.has_replace {
+                var text = string::new_alloc(a); defer text.deinit(a);
+                let repl_bytes = options.replace.as_bytes();
+                try render_replacement(a, var text, matcher, repl_bytes, raw, spans, caps, i);
+                try out.append_bytes_alloc(a, ",\"replacement\":"); try json_text(a, var out, text.as_bytes());
+            }
             try out.append_bytes_alloc(a, ",\"start\":"); try append_number(a, var out, span.start);
             try out.append_bytes_alloc(a, ",\"end\":"); try append_number(a, var out, span.end); try out.append_byte_alloc(a, '}');
         }
@@ -117,34 +139,66 @@ fn format_prefix(a: Allocator, var out: string::String, options: Options, filena
         if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, delimiter); }
     }
     if options.line_number { try colored_number(a, var out, line, options.color == 1, true); try out.append_byte_alloc(a, delimiter); }
-    if options.column { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
+    if options.column and column > 0 { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
     if options.byte_offset { try colored_number(a, var out, offset, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
     return;
 }
-fn format_line(a: Allocator, options: Options, filename: bool, var worker: Scan, path: []u8, raw: []u8, line: i64, offset: i64, selected: bool) -> Failure!void {
-    if options.json { try json_line(a, var worker.output, path, raw, line, offset, worker.spans, selected); return; }
+fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool, var worker: Scan, path: []u8, raw: []u8, line: i64, offset: i64, selected: bool) -> Failure!void {
+    if offset < options.pf_skip { return; }
+    if options.json { try json_line(a, var worker.output, matcher, options, worker.caps, path, raw, line, offset, worker.spans, selected); return; }
+    let replace = options.has_replace and worker.spans.len() > 0;
     var length = mem::len(raw);
     if length > 0 and raw[length - 1] == '\n' { length = length - 1; }
-    if options.only and selected {
-        for 0..worker.spans.len() |i| {
-            let span = worker.spans.get_or_panic(i);
-            try format_prefix(a, var worker.output, options, filename, path, line, span.start + 1, offset + span.start, true);
-            if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
-            try worker.output.append_bytes_alloc(a, raw[span.start..span.end]);
-            if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+    if (options.only or options.vimgrep) and selected and !options.invert {
+        var text = string::new_alloc(a); defer text.deinit(a);
+        var marks = array::new_alloc<Span>(a); defer marks.deinit(a);
+        if replace {
+            let repl_bytes = options.replace.as_bytes();
+            var at = 0;
+            for 0..worker.spans.len() |k| {
+                let piece = worker.spans.get_or_panic(k);
+                try text.append_bytes_alloc(a, raw[at..piece.start]);
+                let mark_start = text.len();
+                try render_replacement(a, var text, matcher, repl_bytes, raw, worker.spans, worker.caps, k);
+                try marks.push_alloc(a, Span { start: mark_start, end: text.len() });
+                at = piece.end;
+            }
+            try text.append_bytes_alloc(a, raw[at..length]);
+        } else {
+            try text.append_bytes_alloc(a, raw[0..length]);
+            for 0..worker.spans.len() |k| { try marks.push_alloc(a, worker.spans.get_or_panic(k)); }
+        }
+        let shown = text.as_bytes();
+        for 0..marks.len() |i| {
+            let mark = marks.get_or_panic(i);
+            if options.only {
+                try format_prefix(a, var worker.output, options, filename, path, line, mark.start + 1, offset + mark.start, true);
+                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                try worker.output.append_bytes_alloc(a, shown[mark.start..mark.end]);
+                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+            } else {
+                try format_prefix(a, var worker.output, options, true, path, line, mark.start + 1, offset, true);
+                try worker.output.append_bytes_alloc(a, shown);
+            }
             try worker.output.append_byte_alloc(a, '\n');
         }
-    } else if options.vimgrep and selected {
-        for 0..worker.spans.len() |i| {
-            let span = worker.spans.get_or_panic(i);
-            try format_prefix(a, var worker.output, options, true, path, line, span.start + 1, offset, true);
-            try worker.output.append_bytes_alloc(a, raw[0..length]); try worker.output.append_byte_alloc(a, '\n');
-        }
     } else {
-        var column = 1;
-        if selected and worker.spans.len() > 0 { column = worker.spans.get_or_panic(0).start + 1; }
+        var column = 0;
+        if worker.spans.len() > 0 { column = worker.spans.get_or_panic(0).start + 1; }
         try format_prefix(a, var worker.output, options, filename, path, line, column, offset, selected);
-        if options.color == 1 and selected {
+        if replace {
+            var at = 0;
+            for 0..worker.spans.len() |i| {
+                let span = worker.spans.get_or_panic(i);
+                try worker.output.append_bytes_alloc(a, raw[at..span.start]);
+                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                let repl_bytes = options.replace.as_bytes();
+                try render_replacement(a, var worker.output, matcher, repl_bytes, raw, worker.spans, worker.caps, i);
+                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+                at = span.end;
+            }
+            try worker.output.append_bytes_alloc(a, raw[at..length]);
+        } else if options.color == 1 and worker.spans.len() > 0 {
             var at = 0;
             for 0..worker.spans.len() |i| {
                 let span = worker.spans.get_or_panic(i);

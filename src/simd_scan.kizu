@@ -42,6 +42,21 @@ fn scan1(bytes: []u8, start: i64, b0: u8) -> i64 {
     return length;
 }
 
+fn scan_nul(bytes: []u8) -> i64 {
+    let length = mem::len(bytes);
+    var at = 0;
+    let zero = simd::splat_u8x32(0);
+    while at <= length - 256 {
+        let m0 = simd::eq_u8x32(simd::load_u8x32(bytes, at), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 32), zero);
+        let m1 = simd::eq_u8x32(simd::load_u8x32(bytes, at + 64), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 96), zero);
+        let m2 = simd::eq_u8x32(simd::load_u8x32(bytes, at + 128), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 160), zero);
+        let m3 = simd::eq_u8x32(simd::load_u8x32(bytes, at + 192), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 224), zero);
+        if simd::bitmask_u8x32((m0 | m1) | (m2 | m3)) != 0 { return scan1(bytes, at, 0); }
+        at = at + 256;
+    }
+    return scan1(bytes, at, 0);
+}
+
 fn find_nl(bytes: []u8, start: i64) -> i64 {
     let length = mem::len(bytes);
     var at = start;

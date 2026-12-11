@@ -9,6 +9,7 @@ enum Mode { Lines, FilesWith, FilesWithout, Count, CountMatches, Files, Quiet }
 
 struct Options {
     patterns: array::Array<string::String>,
+    ml_patterns: array::Array<string::String>,
     paths: array::Array<string::String>,
     globs: array::Array<string::String>,
     iglobs: array::Array<string::String>,
@@ -23,11 +24,13 @@ struct Options {
     follow: bool, depth: i64, one_fs: bool, text: bool, zip: bool,
     jobs: i64, sort: i64, line_buffered: bool, unrestricted: i64,
     help: bool, version: bool, explicit_patterns: bool, implicit_path: bool,
+    unicode: bool, engine: i64, multiline: bool, dotall: bool,
+    replace: string::String, has_replace: bool, encoding: Encoding, binary: bool, no_pf: bool, pf_skip: i64, pf_heading: bool,
 }
 
 fn options_new(a: Allocator) -> Options {
     return Options {
-        patterns: array::new_alloc<string::String>(a), paths: array::new_alloc<string::String>(a),
+        patterns: array::new_alloc<string::String>(a), ml_patterns: array::new_alloc<string::String>(a), paths: array::new_alloc<string::String>(a),
         globs: array::new_alloc<string::String>(a), iglobs: array::new_alloc<string::String>(a),
         types: array::new_alloc<string::String>(a), not_types: array::new_alloc<string::String>(a),
         mode: Mode::Lines, quiet: false, fixed: false, case_mode: 0, word: false, whole: false, invert: false,
@@ -38,19 +41,22 @@ fn options_new(a: Allocator) -> Options {
         follow: false, depth: 9223372036854775807, one_fs: false, text: false, zip: false,
         jobs: 0, sort: 0, line_buffered: false, unrestricted: 0,
         help: false, version: false, explicit_patterns: false, implicit_path: false,
+        unicode: true, engine: 0, multiline: false, dotall: false,
+        replace: string::new_alloc(a), has_replace: false, encoding: Encoding::Auto, binary: false, no_pf: false, pf_skip: 0, pf_heading: false,
     };
 }
 
 pub fn (move self: Options) deinit(a: Allocator) -> void {
-    self.patterns.deinit(a); self.paths.deinit(a); self.globs.deinit(a); self.iglobs.deinit(a);
-    self.types.deinit(a); self.not_types.deinit(a);
+    self.patterns.deinit(a); self.ml_patterns.deinit(a); self.paths.deinit(a); self.globs.deinit(a); self.iglobs.deinit(a);
+    self.types.deinit(a); self.not_types.deinit(a); self.replace.deinit(a);
     return;
 }
 
 fn needs_value(name: []u8) -> bool {
     return equal(name, "regexp") or equal(name, "file") or equal(name, "after-context") or equal(name, "before-context") or
         equal(name, "context") or equal(name, "max-count") or equal(name, "color") or equal(name, "glob") or equal(name, "iglob") or
-        equal(name, "type") or equal(name, "type-not") or equal(name, "max-depth") or equal(name, "threads") or equal(name, "sort") or equal(name, "sortr");
+        equal(name, "type") or equal(name, "type-not") or equal(name, "max-depth") or equal(name, "threads") or equal(name, "sort") or equal(name, "sortr") or
+        equal(name, "replace") or equal(name, "encoding") or equal(name, "engine");
 }
 
 fn short_name(b: u8) -> AppError![]u8 {
@@ -62,6 +68,7 @@ fn short_name(b: u8) -> AppError![]u8 {
         'A' => return "after-context", 'B' => return "before-context", 'C' => return "context", 'm' => return "max-count", '0' => return "null",
         'g' => return "glob", 't' => return "type", 'T' => return "type-not", '.' => return "hidden", 'u' => return "unrestricted",
         'L' => return "follow", 'a' => return "text", 'z' => return "search-zip", 'j' => return "threads", 'V' => return "version", 'h' => return "help",
+        'P' => return "pcre2", 'U' => return "multiline", 'r' => return "replace", 'E' => return "encoding",
         _ => return AppError::InvalidOption,
     }
 }
@@ -69,11 +76,13 @@ fn short_name(b: u8) -> AppError![]u8 {
 fn add_patterns(a: Allocator, var out: Options, bytes: []u8, file: bool) -> mem::Error!void {
     var at = 0;
     let size = mem::len(bytes);
+    if !file { try add_text(a, var out.ml_patterns, bytes); }
     while at < size {
         var end = scan1(bytes, at, '\n');
         let next = end + 1;
         if file and end > at and bytes[end - 1] == '\r' { end = end - 1; }
         try add_text(a, var out.patterns, bytes[at..end]);
+        if file { try add_text(a, var out.ml_patterns, bytes[at..end]); }
         at = next;
     }
     if !file and (size == 0 or bytes[size - 1] == '\n') { try add_text(a, var out.patterns, ""); }
@@ -149,6 +158,33 @@ fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: [
     else if equal(name, "one-file-system") { out.one_fs = true; }
     else if equal(name, "text") { out.text = true; }
     else if equal(name, "search-zip") { out.zip = true; }
+    else if equal(name, "no-search-zip") { out.zip = false; }
+    else if equal(name, "no-text") { out.text = false; }
+    else if equal(name, "binary") { out.binary = true; }
+    else if equal(name, "no-binary") { out.binary = false; }
+    else if equal(name, "unicode") { out.unicode = true; }
+    else if equal(name, "no-unicode") or equal(name, "no-pcre2-unicode") { out.unicode = false; }
+    else if equal(name, "pcre2-unicode") { out.unicode = true; }
+    else if equal(name, "pcre2") { out.engine = 1; }
+    else if equal(name, "no-pcre2") or equal(name, "no-auto-hybrid-regex") { out.engine = 0; }
+    else if equal(name, "auto-hybrid-regex") { out.engine = 2; }
+    else if equal(name, "engine") {
+        if equal(value, "default") { out.engine = 0; }
+        else if equal(value, "pcre2") { out.engine = 1; }
+        else if equal(value, "auto") { out.engine = 2; }
+        else { return AppError::InvalidOption; }
+    }
+    else if equal(name, "multiline") { out.multiline = true; }
+    else if equal(name, "no-multiline") { out.multiline = false; }
+    else if equal(name, "multiline-dotall") { out.dotall = true; }
+    else if equal(name, "no-multiline-dotall") { out.dotall = false; }
+    else if equal(name, "replace") { out.replace.clear(); try out.replace.append_bytes_alloc(a, value); out.has_replace = true; }
+    else if equal(name, "encoding") {
+        var chosen = parse_encoding(value) orelse return AppError::InvalidOption;
+        if chosen == Encoding::Latin1 { chosen = Encoding::Windows1252; }
+        out.encoding = chosen;
+    }
+    else if equal(name, "no-encoding") { out.encoding = Encoding::Auto; }
     else if equal(name, "threads") { out.jobs = try number(value); }
     else if equal(name, "sort") {
         if equal(value, "path") { out.sort = 1; }
@@ -202,6 +238,10 @@ fn parse_arguments(handle: Io, a: Allocator, var out: Options) -> Failure!void {
     if !out.explicit_patterns and out.mode != Mode::Files {
         if positionals.at(0) |pattern| { try add_patterns(a, var out, pattern.as_bytes(), false); first_path = 1; }
         else { return AppError::MissingPattern; }
+    }
+    if out.multiline {
+        try out.patterns.truncate(a, 0);
+        for 0..out.ml_patterns.len() |i| { if out.ml_patterns.at(i) |pattern| { let pattern_bytes = pattern.as_bytes(); try add_text(a, var out.patterns, pattern_bytes); } }
     }
     for first_path..positionals.len() |i| { if positionals.at(i) |path| { try add_text(a, var out.paths, path.as_bytes()); } }
     if out.paths.len() == 0 {

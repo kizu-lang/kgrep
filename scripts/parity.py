@@ -2,9 +2,11 @@
 """Byte/exit-status differential tests, with independently recorded rg goldens."""
 import argparse
 import base64
+import bz2
 import gzip
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import shutil
@@ -14,8 +16,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ["--no-config", "--color", "never", "--no-heading", "--sort", "path"]
 CASES = []
-def case(name, *args, stdin=None, symlink=False):
-    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink))
+def case(name, *args, stdin=None, symlink=False, native_rg=True):
+    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg))
 
 for name, flags in [
     ("literal", []), ("numbers", ["-n"]), ("filename", ["-H"]), ("no-filename", ["-I"]),
@@ -154,6 +156,78 @@ case("edge-sizes-list", "-l", "EDGE_MARKER", "size-edges")
 case("edge-sizes-count", "-c", "EDGE_MARKER", "size-edges")
 
 
+for name, flags in [
+    ("uni-word", ["-o", r"\w+"]), ("uni-digit", ["-o", r"\d+"]), ("uni-space", ["-o", r"\s+"]),
+    ("uni-non-word", ["-o", r"\W+"]), ("uni-boundary", ["-o", r"\b\w"]), ("uni-dot", ["-o", "^.{3}"]),
+    ("uni-letter", ["-o", r"\p{L}+"]), ("uni-not-letter", ["-o", r"\P{L}+"]), ("uni-short-prop", ["-o", r"\pN+"]),
+    ("uni-hiragana", ["-o", r"\p{Hiragana}+"]), ("uni-han", ["-o", r"\p{Han}+"]), ("uni-greek", ["-o", r"\p{Greek}+"]),
+    ("uni-cyrillic", ["-o", r"\p{Cyrillic}+"]), ("uni-negated", ["-o", "[^a-z ]+"]), ("uni-class-accent", ["-o", "[é]+"]),
+    ("uni-fold-accent", ["-i", "-o", "ÉCOLE"]), ("uni-fold-fixed", ["-i", "-F", "-o", "ÉCOLE"]),
+    ("uni-fold-kelvin", ["-i", "-o", "kelvin"]), ("uni-fold-kelvin-sign", ["-i", "-o", "KELVIN"]),
+    ("uni-fold-long-s", ["-i", "-o", "strasse"]), ("uni-fold-long-s-sign", ["-i", "-o", "ſtra"]),
+    ("uni-fold-greek", ["-i", "-o", "ΔΈΛΤΑ"]), ("uni-smart-lower", ["-S", "-o", "école"]),
+    ("uni-smart-upper", ["-S", "-o", "École"]), ("uni-inline-fold", ["-o", "(?i)école"]),
+    ("uni-no-unicode", ["--no-unicode", "-o", r"\w+"]), ("uni-inline-off", ["-o", r"(?-u)\w+"]),
+    ("uni-inline-on", ["--no-unicode", "-o", r"(?u)\w+"]), ("uni-word-flag", ["-w", "-o", "δέλτα"]),
+    ("uni-word-rejected", [r"\p{Word}"]), ("uni-count", ["-c", r"\w+"]), ("uni-column", ["-n", "--column", "-b", "é"]),
+]: case(name, *flags, "uni.txt")
+for name, flags in [
+    ("pcre-backref", ["-o", r"(\w)\1"]), ("pcre-lookahead", ["-o", "foo(?= bar)"]), ("pcre-lookbehind", ["-o", r"(?<=\$)\d+"]),
+    ("pcre-negative-look", ["-o", r"\b(?!foo)\w+"]), ("pcre-named", ["-o", r"(?<w>hello) \k<w>"]), ("pcre-python-named", ["-o", r"(?P<w>hello) (?P=w)"]),
+    ("pcre-lazy", ["-o", "f.*?o"]), ("pcre-possessive", ["-o", r"\d++"]), ("pcre-atomic", ["-o", r"(?>a|ab)c"]),
+    ("pcre-extended", ["-o", r"(?x) hello \s world"]), ("pcre-dollar", ["-n", r"\d$"]), ("pcre-unbounded-behind", ["(?<=a+)b"]),
+    ("pcre-replace", ["-o", "-r", "<$1>", r"(\w+)o\b"]), ("pcre-no-unicode", ["--no-pcre2-unicode", "-o", r"\w+"]),
+]: case(name, "-P", *flags, "rep.txt", native_rg=False)
+case("engine-default-backref", r"(\w)\1", "rep.txt")
+case("engine-auto-backref", "--engine", "auto", "-o", r"(\w)\1", "rep.txt", native_rg=False)
+case("engine-pcre2", "--engine", "pcre2", "-o", r"(?<=\$)\d+", "rep.txt", native_rg=False)
+case("engine-hybrid", "--auto-hybrid-regex", "-o", r"(\w+) \1", "rep.txt", native_rg=False)
+case("engine-auto-plain", "--engine", "auto", "-n", "hello", "rep.txt", native_rg=False)
+for name, flags in [
+    ("replace-literal", ["-r", "X", "foo"]), ("replace-whole", ["-r", "[$0]", "o+"]), ("replace-groups", ["-r", "$2 $1", r"(\w+) (\w+)"]),
+    ("replace-named", ["-r", "<$n>", r"(?P<n>\d+)"]), ("replace-braced", ["-r", "${1}x", r"(\d)"]), ("replace-dollar", ["-r", "$$", r"\$"]),
+    ("replace-unknown", ["-r", "[$nope]", "foo"]), ("replace-only", ["-o", "-n", "-r", "<$0>", "o+"]), ("replace-context", ["-C1", "-n", "-r", "X", "hello"]),
+    ("replace-json", ["--json", "-r", "$1!", r"(h\w+)"]), ("replace-count", ["-c", "-r", "X", "o"]), ("replace-vimgrep", ["--vimgrep", "-r", "X", "o"]),
+]: case(name, *flags, "rep.txt")
+for name, flags in [
+    ("ml-lines", ["-n", r"foo\nbar"]), ("ml-column", ["-n", "--column", "-b", r"foo\nbar"]), ("ml-only", ["-o", "-n", "-b", r"foo\nbar"]),
+    ("ml-count", ["-c", r"foo\nbar"]), ("ml-count-matches", ["--count-matches", r"foo\nbar"]), ("ml-invert", ["-v", "-n", r"foo\nbar"]),
+    ("ml-context", ["-n", "-C1", r"foo\nbar"]), ("ml-after", ["-n", "-A1", r"foo\nbar"]), ("ml-before", ["-n", "-B1", r"foo\nbar"]),
+    ("ml-json", ["--json", r"foo\nbar"]), ("ml-replace", ["-n", "-r", "X", r"foo\nbar"]), ("ml-replace-only", ["-o", "-r", "<$0>", r"foo\nbar"]),
+    ("ml-replace-json", ["--json", "-r", "X", r"foo\nbar"]), ("ml-dot", ["-n", "foo.bar"]), ("ml-dotall", ["--multiline-dotall", "-n", "foo.bar"]),
+    ("ml-lazy", ["-n", r"(?s)foo.*?bar"]), ("ml-text-start", ["-n", r"\Afoo"]), ("ml-text-end", ["-n", r"end\n\z"]),
+    ("ml-vimgrep", ["--vimgrep", r"foo\nbar"]), ("ml-max", ["-n", "-m1", r"foo\nbar"]), ("ml-newline", ["-n", "-o", r"\n"]),
+    ("ml-pcre", ["-n", "-P", r"foo\n(?=bar)"]), ("ml-merge", ["-n", r"[a-z]+\n[a-z]+"]),
+]: case(name, "-U", *flags, "ml.txt", native_rg=flags[-1] != r"foo\n(?=bar)")
+case("ml-adjacent", "-U", "-n", r"a\nb", "ml2.txt")
+case("ml-adjacent-count", "-U", "-c", r"a\nb", "ml2.txt")
+case("ml-adjacent-invert", "-U", "-n", "-v", r"a\nb", "ml2.txt")
+for name, flags in [
+    ("enc-auto", ["-n", "-b", "."]), ("enc-auto-column", ["-n", "--column", "o"]), ("enc-none", ["-E", "none", "-n", "foo", "enc/u8bom.txt"]),
+    ("enc-utf16le-nobom", ["-E", "utf-16le", "-n", "foo", "enc/u16le-nobom.txt"]), ("enc-utf16-nobom", ["-E", "utf-16", "-n", "foo", "enc/u16le-nobom.txt"]),
+    ("enc-utf16be", ["-E", "utf-16be", "-n", "-o", r"\w+", "enc/u16be.txt"]), ("enc-latin1", ["-E", "latin1", "-n", "€", "enc/cp1252.txt"]),
+    ("enc-1252", ["-E", "windows-1252", "-n", "é", "enc/cp1252.txt"]), ("enc-cp1252", ["-E", "cp1252", "-o", r"\S+", "enc/cp1252.txt"]),
+    ("enc-iso", ["-E", "iso-8859-1", "-n", "€", "enc/cp1252.txt"]), ("enc-utf8", ["-E", "utf-8", "-n", "caf", "enc/cp1252.txt"]),
+    ("enc-reset", ["-E", "latin1", "--no-encoding", "-n", "foo", "enc"]), ("enc-unknown", ["-E", "bogus", "foo", "enc"]),
+    ("enc-json", ["--json", "foo", "enc/u16le.txt"]), ("enc-multiline", ["-U", "-n", r"foo\n", "enc/u16be.txt"]),
+]: case(name, *flags, *([] if flags[-1].startswith("enc") else ["enc"]))
+for name, flags in [
+    ("zip-walk", ["-n", "needle", "zip"]), ("zip-count", ["-c", "needle", "zip"]), ("zip-gz", ["-n", "-b", "needle", "zip/t.gz"]),
+    ("zip-bz2", ["-n", "needle", "zip/t.bz2"]), ("zip-xz", ["-n", "needle", "zip/t.xz"]), ("zip-zst", ["-n", "needle", "zip/t.zst"]),
+    ("zip-lz4", ["-n", "needle", "zip/t.lz4"]), ("zip-plain", ["-n", "needle", "zip/plain.txt"]), ("zip-json", ["--json", "needle", "zip/t.xz"]),
+]: case(name, "-z", *flags, native_rg=False)
+for name, flags in [
+    ("nul-walk", ["-n"]), ("nul-binary", ["-n", "--binary"]), ("nul-binary-count", ["-c", "--binary"]), ("nul-text", ["-n", "-a"]),
+    ("nul-count", ["-c"]), ("nul-count-matches", ["--count-matches"]), ("nul-list", ["-l"]), ("nul-without", ["--files-without-match"]),
+    ("nul-json", ["--json"]), ("nul-binary-json", ["--json", "--binary"]), ("nul-only", ["-o", "-b"]), ("nul-multiline", ["-U", "-n"]),
+]: case(name, *flags, "NEEDLE", "nulbin")
+for name, flags in [
+    ("invert-column", ["-n", "--column", "-v"]), ("invert-only", ["-o", "-v"]), ("invert-vimgrep", ["--vimgrep", "-v"]),
+    ("invert-context-column", ["-n", "--column", "-v", "-C1"]), ("invert-context-color", ["--color", "always", "-n", "--column", "-v", "-C1"]),
+    ("invert-json-context", ["--json", "-v", "-C1"]), ("invert-replace-context", ["-n", "-v", "-C1", "-r", "X"]),
+    ("context-json-submatches", ["--json", "-C1"]), ("replace-only-offsets", ["-o", "-b", "--column", "-r", "<$0>"]),
+]: case(name, *flags, "foo", "ml.txt")
+
 def fixture(root):
     def write(name, data):
         path = root / name
@@ -250,6 +324,30 @@ def fixture(root):
     write("size-edges/bin_early_nul.dat", b"EDGE_MARKER " + b"x" * 100 + b"\0" + b"EDGE_MARKER\n")
     write("size-edges/bin_7k_nul.dat", b"EDGE_MARKER\n" + b"y" * 7000 + b"\0" + b"z" * 2000 + b"\n")
     write("size-edges/small.txt", b"EDGE_MARKER small\n")
+    write("uni.txt", "foo 日本語 bar\nΔέλτα δέλτα\nПривет мир\nÉcole école\nKelvin Kelvin kelvin\nſtraße STRASSE strasse\n123 ٣٤٥\nmixed\tspace x\nひらがな カタカナ 漢字\n")
+    write("rep.txt", "foo bar foo\nhello hello world\nprice $5 and $10\nabc123def\naabb ccc\n")
+    write("ml.txt", "one foo\nbar two\nthree\nfoo\nbar\nx foo\nbaz bar foo\nbar end\n")
+    write("ml2.txt", "a\nb a\nb\nzz\na\nb\n")
+    write("enc/u8bom.txt", b"\xef\xbb\xbffoo bar\nbaz foo\n")
+    utf16_text = "foo Привет\nbar\nfoo €\n"
+    write("enc/u16le.txt", b"\xff\xfe" + utf16_text.encode("utf-16-le"))
+    write("enc/u16be.txt", b"\xfe\xff" + utf16_text.encode("utf-16-be"))
+    write("enc/u16le-nobom.txt", utf16_text.encode("utf-16-le"))
+    write("enc/cp1252.txt", b"price \x80 5\ncaf\xe9 foo\n")
+    zip_text = b"alpha\nbeta needle\ngamma\nneedle again\n"
+    write("zip/plain.txt", zip_text)
+    write("zip/t.gz", gzip.compress(zip_text, mtime=0))
+    write("zip/t.bz2", bz2.compress(zip_text))
+    write("zip/t.xz", lzma.compress(zip_text, format=lzma.FORMAT_XZ))
+    write("zip/t.zst", base64.b64decode("KLUv/SQlKQEAYWxwaGEKYmV0YSBuZWVkbGUKZ2FtbWEKbmVlZGxlIGFnYWluCtBbfck="))
+    write("zip/t.lz4", base64.b64decode("BCJNGGRApyQAAADyCWFscGhhCmJldGEgbmVlZGxlCmdhbW1hCg0AcCBhZ2FpbgoAAAAAA6cdxw=="))
+    write("nulbin/a100.txt", b"NEEDLE start\n" + b"x" * 100 + b"\0\nNEEDLE after\n")
+    filler = b"".join(b"f filler line %06d padding\n" % i for i in range(500))
+    write("nulbin/b16k.txt", b"NEEDLE first\n" + filler + b"y" * (16384 - 13 - len(filler)) + b"\0zz\nNEEDLE after16k\n")
+    big = b"".join((b"NEEDLE middle %06d\n" if i in (3000, 9000) else b"g filler line %06d padding\n") % i for i in range(10000))
+    write("nulbin/c300k.txt", b"NEEDLE first\n" + big + b"w" * (307200 - 13 - len(big)) + b"\0\nNEEDLE after300k\n")
+    write("nulbin/plain.txt", b"NEEDLE plain\n")
+    write("nulbin/utf16.txt", b"\xff\xfe" + "NEEDLE wide\nother\n".encode("utf-16-le"))
     write("links/plain", "foo\n")
     (root / "parent/.git").mkdir(parents=True)
     write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
@@ -371,7 +469,7 @@ def main():
             actual = normalized(output, flags)
             expected = platform_expected(base64.b64decode(goldens[name]["stdout"]), flags, root)
             ok = code == goldens[name]["code"] and actual == expected
-            if rg:
+            if rg and (entry["native_rg"] or os.name != "nt"):
                 refcode, reference, _ = run(rg, flags, root, entry["stdin"])
                 ok = ok and code == refcode and actual == normalized(reference, flags)
             if not ok:
@@ -379,7 +477,7 @@ def main():
                 print("FAIL", name, "exit", code, "expected", goldens[name]["code"])
                 print("actual  ", repr(actual[:800]))
                 print("expected", repr(expected[:800]))
-                if rg: print("rg      ", repr(normalized(reference, flags)[:800]))
+                if rg and (entry["native_rg"] or os.name != "nt"): print("rg      ", repr(normalized(reference, flags)[:800]))
                 if error: print("stderr  ", error[:500].decode(errors="replace"))
             reports.append(dict(name=name, passed=ok, bytes=len(output), sha256=hashlib.sha256(output).hexdigest()))
         if not args.record_goldens:

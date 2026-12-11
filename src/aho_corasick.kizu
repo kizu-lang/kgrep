@@ -7,14 +7,16 @@ struct Literal { text: string::String, first: i64, second: i64 }
 struct AcNode { edge: i64, failure: i64, terminal: i64, best: i64 }
 struct AcEdge { byte: u8, target: i64, next: i64 }
 struct Aho { nodes: array::Array<AcNode>, edges: array::Array<AcEdge>, max_length: i64 }
+struct ReplTok { kind: i64, a: i64, b: i64 }
 struct Matcher {
     literals: array::Array<Literal>, regex: Regex, aho: Aho, multi: MultiPair, teddy: Teddy,
     literal: bool, fold: bool, words: bool, whole: bool, has_newline: bool,
+    px: Px, px_mode: i64, multiline: bool, repl: array::Array<ReplTok>, repl_caps: bool,
 }
 
 pub fn (move self: Literal) deinit(a: Allocator) -> void { self.text.deinit(a); return; }
 pub fn (move self: Aho) deinit(a: Allocator) -> void { self.nodes.deinit(a); self.edges.deinit(a); return; }
-pub fn (move self: Matcher) deinit(a: Allocator) -> void { self.literals.deinit(a); self.regex.deinit(a); self.aho.deinit(a); return; }
+pub fn (move self: Matcher) deinit(a: Allocator) -> void { self.literals.deinit(a); self.regex.deinit(a); self.aho.deinit(a); self.px.deinit(a); self.repl.deinit(a); return; }
 fn literal_add(a: Allocator, var out: array::Array<Literal>, bytes: []u8) -> Failure!void {
     let text = try string::from_bytes_alloc(a, bytes);
     errdefer text.deinit(a);
@@ -182,27 +184,114 @@ fn build_multi_pair_literals(literals: array::Array<Literal>, fold: bool) -> Mul
     }
     return mp;
 }
+fn smart_fold(options: Options) -> bool {
+    for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
+        let bytes = pattern.as_bytes();
+        var at = 0;
+        while at < mem::len(bytes) {
+            let b = bytes[at];
+            if b == '\\' and !options.fixed {
+                at = at + 2;
+                if at - 1 < mem::len(bytes) and (bytes[at - 1] == 'p' or bytes[at - 1] == 'P' or bytes[at - 1] == 'x' or bytes[at - 1] == 'u' or bytes[at - 1] == 'k') and at < mem::len(bytes) and (bytes[at] == '{' or bytes[at] == '<') {
+                    while at < mem::len(bytes) and bytes[at] != '}' and bytes[at] != '>' { at = at + 1; }
+                }
+                continue;
+            }
+            if b >= 'A' and b <= 'Z' { return false; }
+            if b >= 0x80 {
+                let d = utf8_decode_at(bytes, at);
+                if d.len > 1 and options.unicode and matches_property(cast<u16>(47), d.cp) { return false; }
+                at = at + maximum(1, d.len);
+                continue;
+            }
+            at = at + 1;
+        }
+    } }
+    return true;
+}
+fn compile_replacement(a: Allocator, var out: Matcher, repl: []u8) -> Failure!void {
+    var at = 0;
+    var lit = 0;
+    let n = mem::len(repl);
+    while at < n {
+        if repl[at] != '$' { at = at + 1; continue; }
+        if at + 1 < n and repl[at + 1] == '$' {
+            try out.repl.push_alloc(a, ReplTok { kind: 0, a: lit, b: at + 1 });
+            at = at + 2; lit = at; continue;
+        }
+        var name_start = at + 1;
+        var name_end = name_start;
+        var next = name_start;
+        if name_start < n and repl[name_start] == '{' {
+            let close = scan1(repl, name_start + 1, '}');
+            if close >= n { at = at + 1; continue; }
+            name_start = name_start + 1; name_end = close; next = close + 1;
+        } else {
+            while name_end < n and word(repl[name_end]) { name_end = name_end + 1; }
+            next = name_end;
+        }
+        if name_end == name_start { at = at + 1; continue; }
+        try out.repl.push_alloc(a, ReplTok { kind: 0, a: lit, b: at });
+        let name = repl[name_start..name_end];
+        var group = -1;
+        if number(name) |value| { group = value; }
+        else |_| { if out.px.active { group = px_name_group(out.px, name); } }
+        if group != 0 { out.repl_caps = true; }
+        try out.repl.push_alloc(a, ReplTok { kind: 1, a: group, b: 0 });
+        at = next; lit = at;
+    }
+    try out.repl.push_alloc(a, ReplTok { kind: 0, a: lit, b: n });
+    return;
+}
 fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
     var out = Matcher {
         literals: array::new_alloc<Literal>(a), regex: regex_new(a),
         aho: Aho { nodes: array::new_alloc<AcNode>(a), edges: array::new_alloc<AcEdge>(a), max_length: 0 },
         multi: multi_pair_empty(), teddy: teddy_empty(),
         literal: true, fold: options.case_mode != 0, words: options.word, whole: options.whole, has_newline: false,
+        px: px_new(a), px_mode: 0, multiline: false, repl: array::new_alloc<ReplTok>(a), repl_caps: false,
     };
     errdefer out.deinit(a);
-    if options.case_mode == 2 {
-        for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
-            let bytes = pattern.as_bytes(); for 0..mem::len(bytes) |j| { if bytes[j] >= 'A' and bytes[j] <= 'Z' { out.fold = false; } }
-        } }
-    }
-    for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
-        if !(try literal_pattern(a, var out.literals, pattern.as_bytes(), options.fixed)) { out.literal = false; break; }
-    } }
-    if !out.literal {
-        out.literals.clear(a);
-        for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| { try regex_add(a, var out.regex, pattern.as_bytes(), out.fold, options.whole, options.word); } }
-        try extract_first(a, var out.regex);
+    if options.case_mode == 2 { out.fold = smart_fold(options); }
+    var px_flags = px_f_multi;
+    if options.unicode { px_flags = px_flags | px_f_uni; }
+    if out.fold { px_flags = px_flags | px_f_fold; }
+    if options.dotall { px_flags = px_flags | px_f_dotall; }
+    if options.engine == 1 {
+        try px_build(a, var out.px, options.patterns, options.fixed, px_flags, true, true, options.whole, options.word);
+        out.px_mode = 2;
+        out.literal = false;
+        out.regex.start = -1;
     } else {
+        var old_ok = true;
+        for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
+            if !(try literal_pattern(a, var out.literals, pattern.as_bytes(), options.fixed)) { out.literal = false; break; }
+        } }
+        if !out.literal {
+            out.literals.clear(a);
+            for 0..options.patterns.len() |i| { if options.patterns.at(i) |pattern| {
+                if old_ok {
+                    if regex_add(a, var out.regex, pattern.as_bytes(), out.fold, options.whole, options.word) {} else |_| { old_ok = false; }
+                }
+            } }
+            if old_ok { try extract_first(a, var out.regex); }
+        }
+        var px_ok = true;
+        if px_build(a, var out.px, options.patterns, options.fixed, px_flags, false, options.engine == 2, options.whole, options.word) {} else |failure| {
+            px_ok = false;
+            if !old_ok { return failure; }
+        }
+        if !px_ok { out.px.active = false; }
+        else if out.px.fancy or !old_ok { out.px_mode = 2; }
+        else if out.px.sensitive { out.px_mode = 1; }
+        if out.px_mode == 2 { out.literal = false; out.regex.start = -1; }
+    }
+    if options.has_replace {
+        try compile_replacement(a, var out, options.replace.as_bytes());
+        if out.repl_caps and out.px.active { out.px_mode = 2; out.literal = false; }
+    }
+    if options.multiline and out.px.active and out.px.can_nl { out.multiline = true; }
+    if out.literal {
         for 0..out.literals.len() |i| {
             if out.literals.at(i) |lit| {
                 let bytes = lit.text.as_bytes();

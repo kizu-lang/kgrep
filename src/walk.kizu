@@ -674,7 +674,7 @@ fn report_init_error(handle: Io, path: []u8, failure: Failure) -> void {
     io::write_stderr_line(handle, failure_message(failure)) catch return;
     return;
 }
-fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
+fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
     errdefer options.deinit(a);
     let matcher = try make_matcher(a, options); errdefer matcher.deinit(a);
     let globs = try build_globs(a, options); errdefer globs.deinit(a);
@@ -698,7 +698,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
         var file_jobs: i64 = 1;
         if options.jobs > 0 { file_jobs = minimum(256, maximum(1, options.jobs)); }
         else { file_jobs = minimum(8, maximum(1, thread::cpu_count(handle))); }
-        if can_parallel_file(options, single_size, file_jobs) {
+        if can_parallel_file(options, single_size, file_jobs) and matcher.px_mode == 0 and !options.has_replace and !options.multiline and !options.no_pf and (options.encoding == Encoding::Auto or options.encoding == Encoding::None) {
             var single_path = string::new_alloc(a); defer single_path.deinit(a);
             if options.paths.at(0) |p0| { try single_path.append_bytes_alloc(a, p0.as_bytes()); }
             if fs::open(handle, single_path.as_bytes()) |opened| {
@@ -716,6 +716,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!u8 {
                     else {
                         let hv = head.as_bytes();
                         if scan1(hv[0..got], 0, 0) < got { is_binary = true; }
+                        if options.encoding == Encoding::Auto and detect_bom(hv[0..got]).kind != DetectedBom::None { is_binary = true; }
                     }
                 }
                 if !is_binary {
