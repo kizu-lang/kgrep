@@ -51,8 +51,9 @@ fn ml_before(a: Allocator, shared: Shared, var scan: Scan, var state: FileState,
     }
     let context = shared.options.before > 0 or shared.options.after > 0;
     if context and ctx.any_printed and first_line > state.last_printed + 1 and !shared.options.json {
-        try scan.output.append_bytes_alloc(a, "--\n");
-        state.printed = state.printed + 3;
+        let before_sep = scan.output.len();
+        try append_ctx_sep(a, var scan.output, shared.options);
+        state.printed = state.printed + scan.output.len() - before_sep;
     }
     var at = from;
     var current = first_line;

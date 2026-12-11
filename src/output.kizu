@@ -1,4 +1,6 @@
 import std::array;
+import std::fs;
+import std::io;
 import std::mem;
 import std::string;
 import std::unicode;
@@ -52,6 +54,28 @@ fn json_elapsed(a: Allocator, var out: string::String, millis: i64) -> Failure!v
     try out.append_byte_alloc(a, cast<u8>((elapsed / 10) % 10) + '0');
     try out.append_byte_alloc(a, cast<u8>(elapsed % 10) + '0');
     try out.append_bytes_alloc(a, "000s\"}"); return;
+}
+fn stats_seconds(a: Allocator, var out: string::String, millis: i64) -> Failure!void {
+    let elapsed = maximum(0, millis);
+    try append_number(a, var out, elapsed / 1000);
+    try out.append_byte_alloc(a, '.');
+    try out.append_byte_alloc(a, cast<u8>((elapsed / 100) % 10) + '0');
+    try out.append_byte_alloc(a, cast<u8>((elapsed / 10) % 10) + '0');
+    try out.append_byte_alloc(a, cast<u8>(elapsed % 10) + '0');
+    try out.append_bytes_alloc(a, "000");
+    return;
+}
+fn stats_block(a: Allocator, var out: string::String, totals: Totals, total_millis: i64) -> Failure!void {
+    try out.append_byte_alloc(a, '\n');
+    try append_number(a, var out, totals.matches); try out.append_bytes_alloc(a, " matches\n");
+    try append_number(a, var out, totals.matched_lines); try out.append_bytes_alloc(a, " matched lines\n");
+    try append_number(a, var out, totals.searches_matched); try out.append_bytes_alloc(a, " files contained matches\n");
+    try append_number(a, var out, totals.searches); try out.append_bytes_alloc(a, " files searched\n");
+    try append_number(a, var out, totals.bytes_printed); try out.append_bytes_alloc(a, " bytes printed\n");
+    try append_number(a, var out, totals.bytes_searched); try out.append_bytes_alloc(a, " bytes searched\n");
+    try stats_seconds(a, var out, totals.elapsed); try out.append_bytes_alloc(a, " seconds spent searching\n");
+    try stats_seconds(a, var out, total_millis); try out.append_bytes_alloc(a, " seconds total\n");
+    return;
 }
 fn json_stats(a: Allocator, var out: string::String, totals: Totals) -> Failure!void {
     try out.append_bytes_alloc(a, "{\"elapsed\":"); try json_elapsed(a, var out, totals.elapsed);
@@ -112,13 +136,114 @@ fn json_line(a: Allocator, var out: string::String, matcher: Matcher, options: O
     }
     try out.append_bytes_alloc(a, "]}}\n"); return;
 }
-fn colored_path(a: Allocator, var out: string::String, path: []u8, color: bool) -> Failure!void {
+fn append_path_text(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
+    if options.path_sep < 0 { try out.append_bytes_alloc(a, path); return; }
+    let sep = cast<u8>(options.path_sep);
+    for 0..mem::len(path) |i| {
+        if path_separator(path[i]) { try out.append_byte_alloc(a, sep); } else { try out.append_byte_alloc(a, path[i]); }
+    }
+    return;
+}
+fn colored_path(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
+    let color = options.color == 1;
     if color {
         comptime if std::target::is_windows() { try out.append_bytes_alloc(a, "\x1b[0m\x1b[36m"); }
         else { try out.append_bytes_alloc(a, "\x1b[0m\x1b[35m"); }
     }
-    try out.append_bytes_alloc(a, path);
+    try append_path_text(a, var out, path, options);
     if color { try out.append_bytes_alloc(a, "\x1b[0m"); }
+    return;
+}
+fn hyperlink_open(a: Allocator, var out: string::String, options: Options, path: []u8, line: i64, column: i64) -> Failure!void {
+    var absolute = string::new_alloc(a); defer absolute.deinit(a);
+    if fs::real_path_alloc(io::blocking(), a, path) |resolved| {
+        defer resolved.deinit(a);
+        let bytes = resolved.as_bytes();
+        comptime if std::target::is_windows() {
+            if mem::len(bytes) > 0 and !path_separator(bytes[0]) { try absolute.append_byte_alloc(a, '/'); }
+            for 0..mem::len(bytes) |i| { if bytes[i] == '\\' { try absolute.append_byte_alloc(a, '/'); } else { try absolute.append_byte_alloc(a, bytes[i]); } }
+        } else { try absolute.append_bytes_alloc(a, bytes); }
+    } else |_| { try absolute.append_bytes_alloc(a, path); }
+    try out.append_bytes_alloc(a, "\x1b]8;;");
+    let format = options.hyperlink.as_bytes();
+    var at = 0;
+    while at < mem::len(format) {
+        let rest = format[at..mem::len(format)];
+        if starts(rest, "{path}") { try out.append_bytes_alloc(a, absolute.as_bytes()); at = at + 6; }
+        else if starts(rest, "{line}") { try append_number(a, var out, line); at = at + 6; }
+        else if starts(rest, "{column}") { try append_number(a, var out, column); at = at + 8; }
+        else { try out.append_byte_alloc(a, format[at]); at = at + 1; }
+    }
+    try out.append_bytes_alloc(a, "\x1b\\");
+    return;
+}
+fn hyperlink_close(a: Allocator, var out: string::String) -> Failure!void { try out.append_bytes_alloc(a, "\x1b]8;;\x1b\\"); return; }
+fn hyperlink_line_dependent(options: Options) -> bool {
+    let format = options.hyperlink.as_bytes();
+    for 0..mem::len(format) |i| { let rest = format[i..mem::len(format)]; if starts(rest, "{line}") or starts(rest, "{column}") { return true; } }
+    return false;
+}
+fn linked_path(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
+    if options.hyperlink.len() > 0 { try hyperlink_open(a, var out, options, path, 1, 1); }
+    try colored_path(a, var out, path, options);
+    if options.hyperlink.len() > 0 { try hyperlink_close(a, var out); }
+    return;
+}
+fn append_ctx_sep(a: Allocator, var out: string::String, options: Options) -> Failure!void {
+    if !options.ctx_sep_on { return; }
+    try out.append_bytes_alloc(a, options.ctx_sep.as_bytes());
+    try append_term(a, var out, options);
+    return;
+}
+fn trim_start(raw: []u8, length: i64) -> i64 {
+    var at = 0;
+    while at < length {
+        let b = raw[at];
+        if !(b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 11 or b == 12) { break; }
+        at = at + 1;
+    }
+    return at;
+}
+fn more_matches(a: Allocator, var out: string::String, count: i64) -> Failure!void {
+    try out.append_bytes_alloc(a, " [... ");
+    try append_number(a, var out, count);
+    if count == 1 { try out.append_bytes_alloc(a, " more match]"); } else { try out.append_bytes_alloc(a, " more matches]"); }
+    return;
+}
+fn write_exceeded(a: Allocator, options: Options, var out: string::String, raw: []u8, from: i64, length: i64, spans: array::Array<Span>, selected: bool) -> Failure!void {
+    let known = selected and (options.color == 1 or options.has_replace or options.stats or options.column);
+    if options.max_columns_preview {
+        let cut = minimum(length, from + options.max_columns);
+        var at = from;
+        var shown = 0;
+        if options.color == 1 {
+            for 0..spans.len() |i| {
+                let span = spans.get_or_panic(i);
+                if span.start >= cut { break; }
+                shown = shown + 1;
+                if span.end <= at { continue; }
+                let s0 = maximum(at, span.start);
+                let e0 = minimum(cut, span.end);
+                try out.append_bytes_alloc(a, raw[at..s0]);
+                try out.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
+                try out.append_bytes_alloc(a, raw[s0..e0]);
+                try out.append_bytes_alloc(a, "\x1b[0m");
+                at = e0;
+            }
+        } else {
+            for 0..spans.len() |i| { if spans.get_or_panic(i).start < cut { shown = shown + 1; } }
+        }
+        try out.append_bytes_alloc(a, raw[at..cut]);
+        if known and spans.len() > 0 { try more_matches(a, var out, spans.len() - shown); }
+        else { try out.append_bytes_alloc(a, " [... omitted end of long line]"); }
+        return;
+    }
+    if !selected { try out.append_bytes_alloc(a, "[Omitted long context line]"); }
+    else if known and spans.len() > 0 {
+        try out.append_bytes_alloc(a, "[Omitted long line with ");
+        try append_number(a, var out, spans.len());
+        try out.append_bytes_alloc(a, " matches]");
+    } else { try out.append_bytes_alloc(a, "[Omitted long matching line]"); }
     return;
 }
 fn colored_number(a: Allocator, var out: string::String, n: i64, color: bool, line: bool) -> Failure!void {
@@ -128,19 +253,67 @@ fn colored_number(a: Allocator, var out: string::String, n: i64, color: bool, li
     return;
 }
 fn path_output(a: Allocator, var out: string::String, path: []u8, options: Options) -> Failure!void {
-    try colored_path(a, var out, path, options.color == 1);
-    if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, '\n'); }
+    if options.plain { try colored_path(a, var out, path, options); }
+    else { try linked_path(a, var out, path, options); }
+    if options.null_output { try out.append_byte_alloc(a, 0); }
+    else if options.crlf and options.mode != Mode::Files { try out.append_bytes_alloc(a, "\r\n"); }
+    else { try out.append_byte_alloc(a, '\n'); }
     return;
 }
 fn format_prefix(a: Allocator, var out: string::String, options: Options, filename: bool, path: []u8, line: i64, column: i64, offset: i64, selected: bool) -> Failure!void {
+    if !options.plain { try format_prefix_custom(a, var out, options, filename, path, line, column, offset, selected); return; }
     var delimiter: u8 = ':'; if !selected { delimiter = '-'; }
     if filename and !options.heading {
-        try colored_path(a, var out, path, options.color == 1);
+        try colored_path(a, var out, path, options);
         if options.null_output { try out.append_byte_alloc(a, 0); } else { try out.append_byte_alloc(a, delimiter); }
     }
     if options.line_number { try colored_number(a, var out, line, options.color == 1, true); try out.append_byte_alloc(a, delimiter); }
     if options.column and column > 0 { try colored_number(a, var out, column, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
     if options.byte_offset { try colored_number(a, var out, offset, options.color == 1, false); try out.append_byte_alloc(a, delimiter); }
+    return;
+}
+fn append_delim(a: Allocator, var out: string::String, options: Options, selected: bool) -> Failure!void {
+    if selected { let d = options.match_sep.as_bytes(); try out.append_bytes_alloc(a, d); }
+    else { let d = options.field_ctx_sep.as_bytes(); try out.append_bytes_alloc(a, d); }
+    return;
+}
+fn format_prefix_custom(a: Allocator, var out: string::String, options: Options, filename: bool, path: []u8, line: i64, column: i64, offset: i64, selected: bool) -> Failure!void {
+    let linking = options.hyperlink.len() > 0 and filename;
+    let line_dep = linking and (!options.heading or hyperlink_line_dependent(options));
+    if line_dep { try hyperlink_open(a, var out, options, path, line, maximum(1, column)); }
+    var pending = false;
+    var nul = false;
+    if filename and !options.heading {
+        try colored_path(a, var out, path, options);
+        pending = true; nul = options.null_output;
+    }
+    if options.line_number {
+        if pending { try prefix_sep(a, var out, options, selected, nul); nul = false; }
+        try colored_number(a, var out, line, options.color == 1, true);
+        pending = true;
+    }
+    if options.column and column > 0 {
+        if pending { try prefix_sep(a, var out, options, selected, nul); nul = false; }
+        try colored_number(a, var out, column, options.color == 1, false);
+        pending = true;
+    }
+    if options.byte_offset {
+        if pending { try prefix_sep(a, var out, options, selected, nul); nul = false; }
+        try colored_number(a, var out, offset, options.color == 1, false);
+        pending = true;
+    }
+    if line_dep { try hyperlink_close(a, var out); }
+    if pending { try prefix_sep(a, var out, options, selected, nul); }
+    return;
+}
+fn prefix_sep(a: Allocator, var out: string::String, options: Options, selected: bool, nul: bool) -> Failure!void {
+    if nul { try out.append_byte_alloc(a, 0); return; }
+    try append_delim(a, var out, options, selected);
+    return;
+}
+fn append_term(a: Allocator, var out: string::String, options: Options) -> Failure!void {
+    if options.crlf { try out.append_byte_alloc(a, '\r'); }
+    try out.append_byte_alloc(a, '\n');
     return;
 }
 fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool, var worker: Scan, path: []u8, raw: []u8, line: i64, offset: i64, selected: bool) -> Failure!void {
@@ -173,23 +346,50 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
             let mark = marks.get_or_panic(i);
             if options.only {
                 try format_prefix(a, var worker.output, options, filename, path, line, mark.start + 1, offset + mark.start, true);
-                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
-                try worker.output.append_bytes_alloc(a, shown[mark.start..mark.end]);
-                if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+                var mark_end = mark.end;
+                let over = options.max_columns > 0 and mark.end - mark.start > options.max_columns;
+                if over { mark_end = mark.start + options.max_columns; }
+                if over and !options.max_columns_preview { try worker.output.append_bytes_alloc(a, "[Omitted long matching line]"); }
+                else {
+                    if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                    try worker.output.append_bytes_alloc(a, shown[mark.start..mark_end]);
+                    if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m"); }
+                    if over { try more_matches(a, var worker.output, 0); }
+                }
             } else {
                 try format_prefix(a, var worker.output, options, true, path, line, mark.start + 1, offset, true);
-                try worker.output.append_bytes_alloc(a, shown);
+                if options.color == 1 {
+                    try worker.output.append_bytes_alloc(a, shown[0..mark.start]);
+                    try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
+                    try worker.output.append_bytes_alloc(a, shown[mark.start..mark.end]);
+                    try worker.output.append_bytes_alloc(a, "\x1b[0m");
+                    try worker.output.append_bytes_alloc(a, shown[mark.end..mem::len(shown)]);
+                } else { try worker.output.append_bytes_alloc(a, shown); }
             }
-            try worker.output.append_byte_alloc(a, '\n');
+            try append_term(a, var worker.output, options);
         }
     } else {
         var column = 0;
         if worker.spans.len() > 0 { column = worker.spans.get_or_panic(0).start + 1; }
         try format_prefix(a, var worker.output, options, filename, path, line, column, offset, selected);
+        var at0 = 0;
+        if !options.plain {
+            if options.trim { at0 = trim_start(raw, length); }
+            if options.max_columns > 0 {
+                var total = length - at0;
+                if length < mem::len(raw) { total = total + 1; }
+                if total > options.max_columns {
+                    try write_exceeded(a, options, var worker.output, raw, at0, length, worker.spans, selected);
+                    try worker.output.append_byte_alloc(a, '\n');
+                    return;
+                }
+            }
+        }
         if replace {
-            var at = 0;
+            var at = at0;
             for 0..worker.spans.len() |i| {
                 let span = worker.spans.get_or_panic(i);
+                if span.start < at { continue; }
                 try worker.output.append_bytes_alloc(a, raw[at..span.start]);
                 if options.color == 1 { try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
                 let repl_bytes = options.replace.as_bytes();
@@ -199,16 +399,17 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
             }
             try worker.output.append_bytes_alloc(a, raw[at..length]);
         } else if options.color == 1 and worker.spans.len() > 0 {
-            var at = 0;
+            var at = at0;
             for 0..worker.spans.len() |i| {
                 let span = worker.spans.get_or_panic(i);
+                if span.start < at { continue; }
                 try worker.output.append_bytes_alloc(a, raw[at..span.start]);
                 try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
                 try worker.output.append_bytes_alloc(a, raw[span.start..span.end]);
                 try worker.output.append_bytes_alloc(a, "\x1b[0m"); at = span.end;
             }
             try worker.output.append_bytes_alloc(a, raw[at..length]);
-        } else { try worker.output.append_bytes_alloc(a, raw[0..length]); }
+        } else { try worker.output.append_bytes_alloc(a, raw[at0..length]); }
         try worker.output.append_byte_alloc(a, '\n');
     }
     return;

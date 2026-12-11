@@ -1,0 +1,175 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::string;
+
+struct TypeDef { name: string::String, globs: string::String }
+struct TypeGlob { glob: Glob, negated: bool }
+struct TypeFilter { globs: array::Array<TypeGlob>, has_select: bool, active: bool }
+
+pub fn (move self: TypeDef) deinit(a: Allocator) -> void { self.name.deinit(a); self.globs.deinit(a); return; }
+pub fn (move self: TypeGlob) deinit(a: Allocator) -> void { self.glob.deinit(a); return; }
+pub fn (move self: TypeFilter) deinit(a: Allocator) -> void { self.globs.deinit(a); return; }
+
+fn type_filter_empty(a: Allocator) -> TypeFilter { return TypeFilter { globs: array::new_alloc<TypeGlob>(a), has_select: false, active: false }; }
+
+fn type_find(defs: array::Array<TypeDef>, name: []u8) -> i64 {
+    for 0..defs.len() |i| { if defs.at(i) |d| { if equal(d.name.as_bytes(), name) { return i; } } }
+    return -1;
+}
+fn type_slot(a: Allocator, var defs: array::Array<TypeDef>, name: []u8) -> Failure!i64 {
+    let found = type_find(defs, name);
+    if found >= 0 { return found; }
+    let owned = try string::from_bytes_alloc(a, name); errdefer owned.deinit(a);
+    try defs.push_alloc(a, TypeDef { name: move owned, globs: string::new_alloc(a) });
+    return defs.len() - 1;
+}
+fn type_add_glob(a: Allocator, var defs: array::Array<TypeDef>, index: i64, glob: []u8) -> Failure!void {
+    if defs.at_mut(index) |d| {
+        try d.globs.append_bytes_alloc(a, glob);
+        try d.globs.append_byte_alloc(a, '\n');
+    }
+    return;
+}
+fn type_defs_build(a: Allocator, options: Options) -> Failure!array::Array<TypeDef> {
+    var defs = array::new_alloc<TypeDef>(a);
+    if type_defs_fill(a, options, var defs) {} else |failure| { defs.deinit(a); return failure; }
+    return move defs;
+}
+fn type_defs_fill(a: Allocator, options: Options, var defs: array::Array<TypeDef>) -> Failure!void {
+    let table = builtin_type_table();
+    var at = 0;
+    while at < mem::len(table) {
+        let end = scan1(table, at, '\n');
+        let line = table[at..end];
+        let colon = scan1(line, 0, ':');
+        let slot = try type_slot(a, var defs, line[0..colon]);
+        var g = colon + 2;
+        while g < mem::len(line) {
+            let comma = scan1(line, g, ',');
+            try type_add_glob(a, var defs, slot, line[g..comma]);
+            g = comma + 2;
+        }
+        at = end + 1;
+    }
+    for 0..options.type_defs.len() |i| { if options.type_defs.at(i) |spec_value| {
+        let spec = spec_value.as_bytes();
+        if spec[0] == 'c' {
+            let found = type_find(defs, spec[1..mem::len(spec)]);
+            if found >= 0 { let removed = try defs.remove(found); removed.deinit(a); }
+            continue;
+        }
+        let body = spec[1..mem::len(spec)];
+        let colon = scan1(body, 0, ':');
+        if colon == 0 or colon >= mem::len(body) { return AppError::InvalidTypeDef; }
+        let name = body[0..colon];
+        let rest = body[colon + 1..mem::len(body)];
+        if starts(rest, "include:") {
+            let list = rest[8..mem::len(rest)];
+            var collected = string::new_alloc(a); defer collected.deinit(a);
+            var p = 0;
+            while p < mem::len(list) {
+                let comma = scan1(list, p, ',');
+                let other = type_find(defs, list[p..comma]);
+                if other < 0 { return AppError::UnknownType; }
+                if defs.at(other) |d| { try collected.append_bytes_alloc(a, d.globs.as_bytes()); }
+                p = comma + 1;
+            }
+            let slot = try type_slot(a, var defs, name);
+            if defs.at_mut(slot) |d| { try d.globs.append_bytes_alloc(a, collected.as_bytes()); }
+        } else {
+            if mem::len(rest) == 0 { return AppError::InvalidTypeDef; }
+            let slot = try type_slot(a, var defs, name);
+            try type_add_glob(a, var defs, slot, rest);
+        }
+    } }
+    return;
+}
+fn type_filter_build(a: Allocator, options: Options) -> Failure!TypeFilter {
+    var filter = type_filter_empty(a); errdefer filter.deinit(a);
+    if options.type_sel.len() == 0 { return move filter; }
+    var defs = try type_defs_build(a, options); defer defs.deinit(a);
+    filter.active = true;
+    for 0..options.type_sel.len() |i| { if options.type_sel.at(i) |sel_value| {
+        let sel = sel_value.as_bytes();
+        let negated = sel[0] == '-';
+        let name = sel[1..mem::len(sel)];
+        if !negated { filter.has_select = true; }
+        var lo = type_find(defs, name);
+        var hi = lo + 1;
+        if equal(name, "all") { lo = 0; hi = defs.len(); }
+        else if lo < 0 { return AppError::UnknownType; }
+        for lo..hi |k| { if defs.at(k) |d| {
+            let globs = d.globs.as_bytes();
+            var g = 0;
+            while g < mem::len(globs) {
+                let end = scan1(globs, g, '\n');
+                let compiled = try glob_compile(a, globs[g..end]); errdefer compiled.deinit(a);
+                try filter.globs.push_alloc(a, TypeGlob { glob: move compiled, negated: negated });
+                g = end + 1;
+            }
+        } }
+    } }
+    return move filter;
+}
+fn type_filtered(filter: TypeFilter, path: []u8) -> bool {
+    let name = basename(path);
+    var index = filter.globs.len();
+    while index > 0 {
+        index = index - 1;
+        if filter.globs.at(index) |entry| {
+            if glob_match(entry.glob, name, false) { return entry.negated; }
+        }
+    }
+    return filter.has_select;
+}
+fn type_list_print(handle: Io, a: Allocator, options: Options) -> Failure!void {
+    var defs = try type_defs_build(a, options); defer defs.deinit(a);
+    var order = array::new_alloc<i64>(a); defer order.deinit(a);
+    for 0..defs.len() |i| {
+        if defs.at(i) |d| { if d.globs.len() == 0 { continue; } }
+        var pos = order.len();
+        try order.push_alloc(a, i);
+        while pos > 0 {
+            let prev = order.get_or_panic(pos - 1);
+            var less = false;
+            if defs.at(i) |d| { if defs.at(prev) |e| { less = mem::compare(d.name.as_bytes(), e.name.as_bytes()) < 0; } }
+            if !less { break; }
+            try order.swap(pos, pos - 1);
+            pos = pos - 1;
+        }
+    }
+    var out = string::new_alloc(a); defer out.deinit(a);
+    var spans = array::new_alloc<Span>(a); defer spans.deinit(a);
+    for 0..order.len() |k| { if defs.at(order.get_or_panic(k)) |d| {
+        let globs = d.globs.as_bytes();
+        spans.clear(a);
+        var g = 0;
+        while g < mem::len(globs) {
+            let end = scan1(globs, g, '\n');
+            var pos = spans.len();
+            var dup = false;
+            for 0..spans.len() |j| { let s = spans.get_or_panic(j); if equal(globs[s.start..s.end], globs[g..end]) { dup = true; } }
+            if !dup {
+                try spans.push_alloc(a, Span { start: g, end: end });
+                while pos > 0 {
+                    let prev = spans.get_or_panic(pos - 1);
+                    if mem::compare(globs[g..end], globs[prev.start..prev.end]) >= 0 { break; }
+                    try spans.swap(pos, pos - 1);
+                    pos = pos - 1;
+                }
+            }
+            g = end + 1;
+        }
+        try out.append_bytes_alloc(a, d.name.as_bytes());
+        try out.append_bytes_alloc(a, ": ");
+        for 0..spans.len() |j| {
+            let s = spans.get_or_panic(j);
+            if j > 0 { try out.append_bytes_alloc(a, ", "); }
+            try out.append_bytes_alloc(a, globs[s.start..s.end]);
+        }
+        try out.append_byte_alloc(a, '\n');
+    } }
+    try io::write_stdout(handle, out.as_bytes());
+    return;
+}

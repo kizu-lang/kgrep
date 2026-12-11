@@ -8,6 +8,7 @@ import hashlib
 import json
 import lzma
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,8 +17,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ["--no-config", "--color", "never", "--no-heading", "--sort", "path"]
 CASES = []
-def case(name, *args, stdin=None, symlink=False, native_rg=True):
-    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg))
+def case(name, *args, stdin=None, symlink=False, native_rg=True, posix_only=False):
+    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg, posix_only=posix_only))
 
 for name, flags in [
     ("literal", []), ("numbers", ["-n"]), ("filename", ["-H"]), ("no-filename", ["-I"]),
@@ -228,6 +229,121 @@ for name, flags in [
     ("context-json-submatches", ["--json", "-C1"]), ("replace-only-offsets", ["-o", "-b", "--column", "-r", "<$0>"]),
 ]: case(name, *flags, "foo", "ml.txt")
 
+for name, flags in [
+    ("w2-maxfs-files", ["--files", "--max-filesize", "100", "w2/sizes"]), ("w2-maxfs-k", ["--files", "--max-filesize", "2K", "w2/sizes"]),
+    ("w2-maxfs-m", ["--files", "--max-filesize", "1M", "w2/sizes"]), ("w2-maxfs-explicit", ["-l", "x", "--max-filesize", "1", "w2/sizes", "w2/sizes/s2k.txt"]),
+    ("w2-maxfs-search", ["-c", "x", "--max-filesize", "1500", "w2/sizes"]), ("w2-maxfs-bad", ["--max-filesize", "1KB", "--files", "w2/sizes"]),
+    ("w2-maxfs-fraction", ["--max-filesize", "0.5K", "--files", "w2/sizes"]),
+    ("w2-depth-short", ["--files", "-d", "1", "w2/repo"]), ("w2-depth-attached", ["--files", "-d1", "w2/repo"]), ("w2-maxdepth", ["--files", "--maxdepth", "1", "w2/repo"]),
+    ("w2-glob-ci", ["--files", "-g", "*.TXT", "--glob-case-insensitive", "w2/norepo"]), ("w2-glob-ci-neg", ["--files", "--glob-case-insensitive", "-g", "!*.TXT", "w2/norepo"]),
+    ("w2-glob-ci-off", ["--files", "--glob-case-insensitive", "--no-glob-case-insensitive", "-g", "*.TXT", "w2/norepo"]),
+    ("w2-ignore-file", ["--files", "--ignore-file", "w2/custom.ign", "w2/repo"]), ("w2-ignore-file-anchored", ["--files", "--ignore-file", "w2/anch.ign", "w2/repo"]),
+    ("w2-ignore-file-search", ["-n", "x", "--ignore-file", "w2/custom.ign", "w2/repo"]),
+    ("w2-ignore-file-multi", ["--files", "--ignore-file", "w2/custom.ign", "--ignore-file", "w2/rs.ign", "w2/repo"]),
+    ("w2-no-ignore-files", ["--files", "--ignore-file", "w2/custom.ign", "--no-ignore-files", "w2/repo"]),
+    ("w2-no-ignore-keeps-file", ["--files", "--no-ignore", "--ignore-file", "w2/custom.ign", "w2/repo"]),
+    ("w2-ignore-ci", ["--files", "--ignore-file-case-insensitive", "w2/ci"]), ("w2-ignore-cs", ["--files", "w2/ci"]),
+    ("w2-repo", ["--files", "w2/repo"]), ("w2-no-exclude", ["--files", "--no-ignore-exclude", "w2/repo"]),
+    ("w2-require-git", ["--files", "w2/norepo"]), ("w2-no-require-git", ["--files", "--no-require-git", "w2/norepo"]),
+    ("w2-require-git-last", ["--files", "--no-require-git", "--require-git", "w2/norepo"]),
+    ("w2-no-require-git-search", ["-c", "x", "--no-require-git", "w2/norepo"]),
+    ("w2-no-hidden", ["--files", "--hidden", "--no-hidden", "w2/norepo"]), ("w2-hidden-last", ["--files", "--no-hidden", "--hidden", "w2/norepo"]),
+    ("w2-type-add", ["--files", "--type-add", "zz:*.TXT", "-t", "zz", "w2/norepo"]),
+    ("w2-type-add-include", ["--files", "--type-add", "zz:include:rust,markdown", "-t", "zz", "w2/repo"]),
+    ("w2-type-add-comma-glob", ["--files", "--type-add", "zz:*.md,*.rs", "-t", "zz", "w2/repo"]),
+    ("w2-type-clear", ["-t", "rust", "--type-clear", "rust", "x", "w2/repo"]), ("w2-type-clear-readd", ["--files", "--type-clear", "rust", "--type-add", "rust:*.md", "-t", "rust", "w2/repo"]),
+    ("w2-type-order-not-last", ["--files", "-t", "rust", "-T", "rust", "w2/repo"]), ("w2-type-order-sel-last", ["--files", "-T", "rust", "-t", "rust", "w2/repo"]),
+    ("w2-type-all", ["--files", "-t", "all", "w2/norepo"]), ("w2-type-builtin-make", ["--files", "-t", "make", "w2/types"]),
+    ("w2-type-builtin-license", ["--files", "-t", "license", "w2/types"]), ("w2-type-builtin-c", ["--files", "-t", "c", "w2/types"]),
+    ("w2-type-builtin-not-c", ["--files", "-T", "c", "w2/types"]),
+    ("w2-type-list", ["--type-clear", "kizu", "--type-list"]),
+    ("w2-type-list-custom", ["--type-clear", "kizu", "--type-add", "foo:*.foo", "--type-add", "foo:include:rust,go", "--type-clear", "c", "--type-list"]),
+    ("w2-type-bad-def", ["--type-add", "bad", "--type-list"]), ("w2-type-bad-include", ["--type-add", "zz:include:nope", "-t", "zz", "x", "w2/repo"]),
+    ("w2-mmap", ["--mmap", "-n", "foo", "w2/a.txt"]), ("w2-no-mmap", ["--no-mmap", "-n", "foo", "w2/a.txt"]),
+    ("w2-sort-files", ["--files", "--sort", "none", "--sort-files", "w2/repo"]), ("w2-no-sort-files", ["--files", "--no-sort-files", "--sort-files", "w2/repo"]),
+]: case(name, *flags)
+for name, flags in [
+    ("passthru", ["--passthru", "-n", "foo", "w2/a.txt"]), ("passthru-prefix", ["--passthru", "-H", "-b", "foo", "w2/a.txt"]),
+    ("passthru-only", ["--passthru", "-o", "foo", "w2/a.txt"]), ("passthru-count", ["--passthru", "-c", "foo", "w2/a.txt"]),
+    ("passthru-invert", ["--passthru", "-v", "-n", "foo", "w2/a.txt"]), ("passthru-replace", ["--passthru", "-r", "X", "foo", "w2/a.txt"]),
+    ("passthru-fields", ["--passthru", "-n", "--field-context-separator=|", "--field-match-separator=>>", "foo", "w2/a.txt"]),
+    ("passthru-context-wins", ["--passthru", "-A1", "-n", "foo", "w2/a.txt"]), ("passthru-wins", ["-A1", "--passthru", "-n", "foo", "w2/a.txt"]),
+    ("passthru-nomatch", ["--passthru", "absent_needle", "w2/a.txt"]), ("passthru-dir", ["--passthru", "-n", "foo", "w2"]),
+    ("passthru-heading", ["--passthru", "--heading", "foo", "w2/a.txt", "w2/c.txt"]), ("passthru-color", ["--passthru", "--color", "always", "-n", "foo", "w2/a.txt"]),
+    ("passthru-alias", ["--passthrough", "foo", "w2/a.txt"]),
+    ("stats", ["--stats", "foo", "w2"]), ("stats-count", ["--stats", "-c", "foo", "w2"]), ("stats-list", ["--stats", "-l", "foo", "w2"]),
+    ("stats-quiet", ["--stats", "-q", "foo", "w2"]), ("stats-files", ["--stats", "--files", "w2"]), ("stats-nomatch", ["--stats", "absent_needle", "w2/a.txt"]),
+    ("stats-invert", ["--stats", "-v", "-c", "foo", "w2/a.txt"]), ("stats-only", ["--stats", "-o", "foo", "w2/d/e/long.txt"]),
+    ("stats-context", ["--stats", "-A1", "-n", "foo", "w2/a.txt"]), ("stats-count-matches", ["--stats", "--count-matches", "foo", "w2/a.txt"]),
+    ("stats-max", ["--stats", "-m1", "foo", "w2/a.txt"]), ("stats-json", ["--stats", "--json", "foo", "w2/a.txt"]),
+    ("stats-regex", ["--stats", "-c", r"fo+ [a-z]+", "w2"]), ("stats-heading", ["--stats", "--heading", "-n", "foo", "w2"]),
+    ("include-zero", ["-c", "--include-zero", "zz", "w2"]), ("include-zero-matches", ["--count-matches", "--include-zero", "zz", "w2"]),
+    ("include-zero-list", ["-l", "--include-zero", "zz", "w2"]), ("include-zero-explicit", ["-c", "--include-zero", "zz", "w2/a.txt", "w2/d/b.txt"]),
+    ("include-zero-none", ["-c", "--include-zero", "absent_needle", "w2/a.txt"]),
+    ("w2-crlf-anchor", ["--crlf", "-n", "foo$|bar$", "w2/c.txt"]), ("w2-crlf-only", ["--crlf", "-o", "ba", "w2/c.txt"]),
+    ("w2-crlf-count", ["--crlf", "-c", "o$", "w2/c.txt"]), ("w2-crlf-line", ["--crlf", "-x", "foo", "w2/c.txt"]), ("w2-crlf-word", ["--crlf", "-w", "foo", "w2/c.txt"]),
+    ("w2-crlf-color", ["--crlf", "--color", "always", "bar", "w2/c.txt"]), ("w2-crlf-context", ["--crlf", "-A1", "foo", "w2/c.txt", "w2/a.txt"]),
+    ("w2-crlf-heading", ["--crlf", "--heading", "foo", "w2/c.txt", "w2/a.txt"]), ("w2-crlf-list", ["--crlf", "-l", "foo", "w2/c.txt"]),
+    ("w2-crlf-count-path", ["--crlf", "-c", "-H", "foo", "w2/c.txt"]), ("w2-crlf-off", ["-n", "bar$", "w2/c.txt"]),
+    ("null-data", ["--null-data", "-n", "foo", "w2/nd.bin"]), ("null-data-count", ["--null-data", "-c", "foo", "w2/nd.bin"]),
+    ("null-data-list", ["--null-data", "-l", "foo", "w2/nd.bin"]), ("null-data-heading", ["--null-data", "--heading", "foo", "w2/nd.bin", "w2/a.txt"]),
+    ("null-data-context", ["--null-data", "-A1", "foo", "w2/a.txt", "w2/nd.bin"]), ("null-data-anchor", ["--null-data", "two$", "w2/nd.bin"]),
+    ("null-data-offset", ["--null-data", "-b", "-o", "foo", "w2/nd.bin"]), ("null-data-stdin", ["--null-data", "-n", "b", "-"]),
+    ("max-columns", ["-M", "20", "-n", "foo", "w2"]), ("max-columns-long", ["--max-columns", "20", "-n", "foo", "w2"]),
+    ("max-columns-preview", ["-M", "20", "--max-columns-preview", "-n", "foo", "w2"]),
+    ("max-columns-preview-only", ["-M", "20", "--max-columns-preview", "-o", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-only", ["-M", "3", "-o", "foo", "w2/d/e/long.txt"]), ("max-columns-only-cut", ["-M2", "-o", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-only-preview-cut", ["-M", "2", "--max-columns-preview", "-o", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-color", ["-M", "20", "--color", "always", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-preview-color", ["-M20", "--max-columns-preview", "--color", "always", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-preview-color-21", ["-M", "21", "--max-columns-preview", "--color", "always", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-preview-color-23", ["-M", "23", "--max-columns-preview", "--color", "always", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-preview-color-30", ["-M", "30", "--max-columns-preview", "--color", "always", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-count", ["-M", "20", "-c", "foo", "w2/d/e/long.txt"]), ("max-columns-stats", ["-M", "10", "--stats", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-context", ["-M", "6", "-A1", "-n", "foo", "w2/a.txt"]), ("max-columns-context-preview", ["-M6", "--max-columns-preview", "-A1", "-n", "foo", "w2/a.txt"]),
+    ("max-columns-boundary-7", ["-M", "7", "foo", "w2/a.txt"]), ("max-columns-boundary-8", ["-M", "8", "foo", "w2/a.txt"]),
+    ("max-columns-invert", ["-M", "6", "-v", "-n", "foo", "w2/a.txt"]), ("max-columns-column", ["-M", "10", "--column", "foo", "w2/d/e/long.txt"]),
+    ("max-columns-zero", ["-M", "0", "foo", "w2/d/e/long.txt"]), ("max-columns-replace", ["-M", "20", "--max-columns-preview", "-r", "XYZ", "foo", "w2/d/e/long.txt"]),
+    ("trim", ["--trim", "-n", "foo", "w2/d/b.txt"]), ("trim-only", ["--trim", "-o", "foo", "w2/d/b.txt"]), ("trim-column", ["--trim", "--column", "foo", "w2/d/b.txt"]),
+    ("trim-offset", ["--trim", "-b", "foo", "w2/d/b.txt"]), ("trim-max-columns", ["--trim", "-M", "13", "foo", "w2/d/b.txt"]),
+    ("trim-color", ["--trim", "--color", "always", "foo", "w2/d/b.txt"]), ("trim-vertical", ["--trim", "foo", "w2/d/ws.txt"]),
+    ("trim-context", ["--trim", "-B1", "-n", "indented", "w2/d/ws.txt"]), ("trim-replace", ["--trim", "-r", "Z", "foo", "w2/d/b.txt"]),
+    ("ctx-sep", ["-A1", "--context-separator", "##", "foo", "w2/a.txt", "w2/c.txt"]), ("ctx-sep-none", ["-A1", "--no-context-separator", "foo", "w2/a.txt", "w2/c.txt"]),
+    ("ctx-sep-empty", ["-A1", "--context-separator=", "foo", "w2/a.txt"]), ("ctx-sep-escape", ["-A1", "--context-separator", r"a\tb\x41", "foo", "w2/a.txt"]),
+    ("ctx-sep-heading", ["-A1", "--heading", "--context-separator=@@", "foo", "w2/a.txt", "w2/c.txt"]), ("ctx-sep-before", ["-B1", "--context-separator", "~~", "foo", "w2/a.txt"]),
+    ("field-seps", ["-n", "-b", "--column", "-H", "-A1", "--field-match-separator", "=>", "--field-context-separator", r"\t", "foo", "w2/a.txt"]),
+    ("field-vimgrep", ["--vimgrep", "--field-match-separator", "|", "foo", "w2/a.txt"]), ("field-count", ["-c", "--field-match-separator", "|", "-H", "foo", "w2/a.txt"]),
+    ("field-only", ["-o", "--field-match-separator", "|", "-n", "foo", "w2/a.txt"]), ("field-empty", ["--field-match-separator=", "-n", "foo", "w2/a.txt"]),
+    ("field-null", ["-0", "-H", "-n", "-b", "--field-match-separator=X", "foo", "w2/d/b.txt"]),
+    ("pretty", ["-p", "foo", "w2/a.txt", "w2/c.txt"]), ("pretty-short-color-never", ["-p", "--color", "never", "foo", "w2/a.txt"]),
+    ("pretty-overridden", ["--color", "never", "-p", "--no-heading", "-N", "foo", "w2/a.txt", "w2/c.txt"]), ("pretty-long", ["--pretty", "foo", "w2/a.txt"]),
+    ("color-ansi", ["--color", "ansi", "-n", "foo", "w2/a.txt"]), ("color-vimgrep", ["--color", "always", "--vimgrep", "foo", "w2"]),
+    ("block-buffered", ["--block-buffered", "-n", "foo", "w2/a.txt"]), ("block-line-buffered", ["--line-buffered", "--block-buffered", "-n", "foo", "w2"]),
+    ("no-messages", ["--no-messages", "foo", "w2/missing", "w2/a.txt"]), ("no-messages-only-missing", ["--no-messages", "foo", "w2/missing"]),
+]: case(name, *flags, stdin="foo\0bar\0baz\n" if flags[-1] == "-" else None)
+for name, flags in [
+    ("path-sep", ["--path-separator", "\\", "foo", "w2/d"]), ("path-sep-list", ["--path-separator", "#", "-l", "foo", "w2"]),
+    ("path-sep-files", ["--files", "--path-separator", "#", "w2/d"]), ("path-sep-empty", ["--path-separator", "", "-l", "foo", "w2/d"]),
+    ("path-sep-bad", ["--path-separator", "::", "-l", "foo", "w2"]), ("path-sep-count", ["--path-separator", "+", "-c", "foo", "w2"]),
+    ("hyperlink-line", ["--color", "always", "--hyperlink-format", "file://{path}:{line}:{column}", "-H", "-n", "foo", "w2/a.txt"]),
+    ("hyperlink-never", ["--color", "never", "--hyperlink-format", "file://{path}", "-H", "foo", "w2/a.txt"]),
+    ("hyperlink-vscode", ["--color", "always", "--hyperlink-format", "vscode", "-H", "foo", "w2/a.txt"]),
+    ("hyperlink-list", ["--color", "always", "--hyperlink-format", "file://{path}#{line}", "-l", "foo", "w2/d"]),
+    ("hyperlink-count", ["--color", "always", "--hyperlink-format", "file://{path}", "-c", "foo", "w2/a.txt", "w2/d/b.txt"]),
+    ("hyperlink-none", ["--color", "always", "--hyperlink-format", "none", "-l", "foo", "w2/a.txt"]),
+    ("hyperlink-no-scheme", ["--color", "always", "--hyperlink-format", "x{path}", "-l", "foo", "w2/d"]),
+    ("hyperlink-bad-var", ["--color", "always", "--hyperlink-format", "x:{path}{bad}", "-l", "foo", "w2/d"]),
+    ("hyperlink-no-path", ["--color", "always", "--hyperlink-format", "x:{line}", "-l", "foo", "w2/d"]),
+    ("hyperlink-grep-heading", ["--color", "always", "--hyperlink-format", "grep+", "--heading", "-n", "foo", "w2/a.txt", "w2/c.txt"]),
+    ("hyperlink-path-heading", ["--color", "always", "--hyperlink-format", "file://{path}", "--heading", "-n", "foo", "w2/a.txt", "w2/c.txt"]),
+    ("hyperlink-grep-heading-bare", ["--color", "always", "--hyperlink-format", "grep+", "--heading", "foo", "w2/a.txt", "w2/c.txt"]),
+    ("hyperlink-column-offset", ["--color", "always", "--hyperlink-format", "grep+", "-H", "--column", "-b", "-0", "foo", "w2/a.txt"]),
+    ("hyperlink-context", ["--color", "always", "--hyperlink-format", "file://{path}", "-H", "--column", "-b", "-0", "-A1", "foo", "w2/a.txt"]),
+    ("hyperlink-vimgrep", ["--color", "always", "--hyperlink-format", "file://{path}", "--vimgrep", "foo", "w2/a.txt", "w2/d/b.txt"]),
+    ("hyperlink-only", ["--color", "always", "--hyperlink-format", "file://{path}#{line}", "-o", "foo", "w2/a.txt", "w2/d/b.txt"]),
+    ("hyperlink-single", ["--color", "always", "--hyperlink-format", "grep+", "-n", "foo", "w2/a.txt"]),
+]: case(name, *flags, posix_only=True)
+
 def fixture(root):
     def write(name, data):
         path = root / name
@@ -349,6 +465,32 @@ def fixture(root):
     write("nulbin/plain.txt", b"NEEDLE plain\n")
     write("nulbin/utf16.txt", b"\xff\xfe" + "NEEDLE wide\nother\n".encode("utf-16-le"))
     write("links/plain", "foo\n")
+    write("w2/a.txt", "foo one\nbar\nbaz\nqux\nfoo two\nzz\nzz\nzz\nfoo three\n")
+    write("w2/c.txt", b"foo\r\nbar\r\n")
+    write("w2/d/b.txt", "  \tfoo indented\nnone\n")
+    write("w2/d/ws.txt", b" \x0b\x0cfoo\n\t\tindented line\n")
+    write("w2/d/e/long.txt", "aaaaaaaaaaaaaaaaaaaa foo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb foo cccccccccc\n")
+    write("w2/nd.bin", b"foo one\0bar\0foo\ntwo\0")
+    write("w2/custom.ign", "*.md\n")
+    write("w2/rs.ign", "*.rs\n")
+    write("w2/anch.ign", "/w2/repo/sub\n")
+    write("w2/norepo/.gitignore", "*.log\n")
+    for name in ("a.log", "a.txt", "B.TXT", ".hid"):
+        write("w2/norepo/" + name, "x\n")
+    (root / "w2/repo/.git/info").mkdir(parents=True)
+    write("w2/repo/.git/info/exclude", "*.tmp\n")
+    write("w2/repo/.gitignore", "*.log\n")
+    for name in ("a.log", "a.tmp", "a.txt", "sub/c.md", "sub/d.rs"):
+        write("w2/repo/" + name, "x\n")
+    write("w2/ci/.ignore", "*.TXT\n")
+    write("w2/ci/a.txt", "x\n")
+    write("w2/ci/b.md", "x\n")
+    write("w2/sizes/s10.txt", "x" * 9 + "\n")
+    write("w2/sizes/s1500.txt", "x" * 1499 + "\n")
+    write("w2/sizes/s2k.txt", "x" * 2047 + "\n")
+    write("w2/sizes/s3k.txt", "x" * 3071 + "\n")
+    for name in ("Makefile", "GNUmakefile", "rules.mk", "LICENSE", "COPYING.txt", "main.c", "util.h", "x.cpp", "notes.txt"):
+        write("w2/types/" + name, "x\n")
     (root / "parent/.git").mkdir(parents=True)
     write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
     write("parent/nest/.gitignore", "local.txt\n")
@@ -386,7 +528,12 @@ def json_mode(args):
     return selected
 
 
-def normalized(data, args):
+def normalized(data, args, root=None):
+    if root is not None:
+        for spelling in sorted({str(root), str(root.resolve())}, key=len, reverse=True):
+            data = data.replace(spelling.encode(), b"<ROOT>")
+    if "--stats" in args:
+        data = re.sub(rb"[0-9]+\.[0-9]+ seconds", b"<T> seconds", data)
     if not json_mode(args):
         return data
     def clean(value):
@@ -442,12 +589,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=ROOT / ".artifacts/kgrep")
     parser.add_argument("--record-goldens", action="store_true")
+    parser.add_argument("--record-missing", action="store_true")
     parser.add_argument("--real", action="append", default=[])
     args = parser.parse_args()
     binary = args.binary.resolve()
     rg = shutil.which("rg")
     golden_path = ROOT / "tests/golden.json"
     goldens = {} if args.record_goldens else json.loads(golden_path.read_text())
+    if args.record_missing:
+        args.record_goldens = True
     if os.name == "nt" and not args.record_goldens:
         goldens.update(json.loads((ROOT / "tests/golden-windows.json").read_text()))
     reports = []
@@ -459,25 +609,28 @@ def main():
             if entry["symlink"] and not linked:
                 print("SKIP symlinks unavailable:", entry["name"])
                 continue
+            if entry["posix_only"] and os.name == "nt":
+                continue
             name, flags = entry["name"], entry["args"]
             if args.record_goldens:
+                if name in goldens: continue
                 assert rg, "rg required to record independent expectations"
                 code, output, _ = run(rg, flags, root, entry["stdin"])
-                goldens[name] = dict(code=code, stdout=base64.b64encode(normalized(output, flags)).decode())
+                goldens[name] = dict(code=code, stdout=base64.b64encode(normalized(output, flags, root)).decode())
                 continue
             code, output, error = run(binary, flags, root, entry["stdin"])
-            actual = normalized(output, flags)
+            actual = normalized(output, flags, root)
             expected = platform_expected(base64.b64decode(goldens[name]["stdout"]), flags, root)
             ok = code == goldens[name]["code"] and actual == expected
             if rg and (entry["native_rg"] or os.name != "nt"):
                 refcode, reference, _ = run(rg, flags, root, entry["stdin"])
-                ok = ok and code == refcode and actual == normalized(reference, flags)
+                ok = ok and code == refcode and actual == normalized(reference, flags, root)
             if not ok:
                 failures.append(name)
                 print("FAIL", name, "exit", code, "expected", goldens[name]["code"])
                 print("actual  ", repr(actual[:800]))
                 print("expected", repr(expected[:800]))
-                if rg and (entry["native_rg"] or os.name != "nt"): print("rg      ", repr(normalized(reference, flags)[:800]))
+                if rg and (entry["native_rg"] or os.name != "nt"): print("rg      ", repr(normalized(reference, flags, root)[:800]))
                 if error: print("stderr  ", error[:500].decode(errors="replace"))
             reports.append(dict(name=name, passed=ok, bytes=len(output), sha256=hashlib.sha256(output).hexdigest()))
         if not args.record_goldens:
@@ -553,6 +706,22 @@ def main():
                     ok = code == 0 and sorted(output.splitlines()) == sorted(ref.splitlines())
                     reports.append(dict(name=f"parallel-{suite_name}-{jobs}", passed=ok))
                     if not ok: failures.append(f"parallel-{suite_name}-{jobs}"); print("FAIL parallel", suite_name, jobs, error[:300])
+            by_name = {entry["name"]: entry for entry in CASES}
+            for golden_key in ("stats", "stats-count", "stats-list", "include-zero", "passthru-dir", "w2-ignore-file", "w2-ignore-file-search",
+                               "w2-no-require-git-search", "w2-type-add-include", "w2-maxfs-search", "max-columns-preview", "w2-no-exclude", "w2-ignore-ci"):
+                flags = by_name[golden_key]["args"]
+                ref = normalized(platform_expected(base64.b64decode(goldens[golden_key]["stdout"]), flags, root), flags, root)
+                for jobs in (1, 4, 8):
+                    code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), *flags], root)
+                    ok = code == goldens[golden_key]["code"] and sorted(normalized(output, flags, root).splitlines()) == sorted(ref.splitlines())
+                    reports.append(dict(name=f"parallel-{golden_key}-{jobs}", passed=ok))
+                    if not ok: failures.append(f"parallel-{golden_key}-{jobs}"); print("FAIL parallel", golden_key, jobs, output[:300], error[:300])
+            for mode in ("modified", "accessed", "created"):
+                for flag in ("--sort", "--sortr"):
+                    code, output, error = run(binary, [flag, mode, "--files", "w2/repo"], root)
+                    ok = code == 2 and output == b"" and b"timestamps" in error
+                    reports.append(dict(name=f"sort-{mode}{flag[-1]}-explicit-error", passed=ok))
+                    if not ok: failures.append(f"sort-{mode}{flag}"); print("FAIL sort timestamp error", flag, mode, code, error[:300])
             ref_edges = platform_expected(base64.b64decode(goldens["edge-sizes-search"]["stdout"]), ["-n", "-b", "EDGE_MARKER", "size-edges"], root)
             for jobs in (1, 4, 8):
                 code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "-n", "-b", "EDGE_MARKER", "size-edges"], root)
