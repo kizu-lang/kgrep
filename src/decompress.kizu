@@ -893,7 +893,10 @@ fn dz_zstd_frame(a: Allocator, input: []u8, start: i64, var out: string::String,
         if last { break; }
     }
     if checksum {
-        try dz_need(input, q, 4);
+        if q + 4 > mem::len(input) {
+            if out.len() - frame_base > 131072 { return DecompressError::ChecksumMismatch; }
+            return DecompressError::Truncated;
+        }
         let digest = dz_out_xxh64(out, frame_base);
         if cast<i64>(digest & 0xFFFFFFFF) != dz_le32(input, q) { return DecompressError::ChecksumMismatch; }
         q = q + 4;
@@ -915,7 +918,10 @@ fn dz_zstd(a: Allocator, input: []u8, var out: string::String, base: i64, limit:
         let member_start = out.len();
         if magic == 0xFD2FB528 {
             if dz_zstd_frame(a, input, p, var out, base, limit, var z, var lits) |next| { p = next; } else |failure| {
-                if failure != DecompressError::Truncated { dz_rollback(var out, member_start); }
+                if failure != DecompressError::Truncated {
+                    let keep = dz_flushed(out.len(), member_start, 131072, false);
+                    dz_rollback(var out, keep);
+                }
                 return failure;
             }
         }
@@ -1163,7 +1169,8 @@ fn dz_bzip2(a: Allocator, input: []u8, var out: string::String, base: i64, limit
         let block_max = cast<i64>(input[p + 3] - '0') * 100000;
         let member_start = out.len();
         if dz_bzip2_member(a, input, p, var out, var store, block_max, crc_table, base, limit) |next| { p = next; } else |failure| {
-            dz_rollback(var out, member_start);
+            let keep = dz_flushed(out.len(), member_start, 5000, failure == DecompressError::Truncated);
+            dz_rollback(var out, keep);
             return failure;
         }
     }
@@ -1191,6 +1198,12 @@ fn dz_bzip2_member(a: Allocator, input: []u8, p: i64, var out: string::String, v
     return (r.pos + 7) >> 3;
 }
 
+fn dz_flushed(length: i64, start: i64, chunk: i64, full: bool) -> i64 {
+    let decoded = length - start;
+    if decoded <= 0 { return start; }
+    if full { return start + decoded / chunk * chunk; }
+    return start + (decoded - 1) / chunk * chunk;
+}
 fn dz_rollback(var out: string::String, length: i64) -> void {
     if out.truncate(length) {} else |_| {}
     return;

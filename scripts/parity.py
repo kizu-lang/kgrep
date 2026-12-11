@@ -431,6 +431,30 @@ for name, flags in [
 ]: case(name, *flags,
         native_rg=not any(flag in {"-PUo", "-PU", "-zHn"} for flag in flags))
 for name, flags in [
+    ("qa3-p0-nul-ml-caret-tail", ["-U", "--null-data", "-nob", "^tail", "qa3/records"]),
+    ("qa3-p0-nul-ml-caret-two", ["-U", "--null-data", "-nob", "^two", "qa3/records"]),
+    ("qa3-p0-nul-ml-dollar-two", ["-U", "--null-data", "-nob", "two$", "qa3/records"]),
+    ("qa3-p0-nul-ml-dollar-middle", ["-U", "--null-data", "-nob", "middle$", "qa3/records"]),
+    ("qa3-p0-nul-ml-dollar-one", ["-U", "--null-data", "-nob", "one$", "qa3/records"]),
+    ("qa3-p0-nul-ml-start-tail", ["-U", "--null-data", "-nob", r"\Atail", "qa3/records"]),
+    ("qa3-p0-nul-ml-caret-short", ["-U", "--null-data", "-c", "^c", "qa3/short"]),
+    ("qa3-p1-ml-only-omit", ["-U", "-o", "-M3", r"abcdef|\nQ", "qa3/columns"]),
+    ("qa3-p1-ml-only-preview", ["-U", "-o", "-M3", "--max-columns-preview", r"abcdef|\nQ", "qa3/columns"]),
+    ("qa3-p1-ml-only-omit-n", ["-U", "-on", "-M3", r"abcdef|\nQ", "qa3/columns"]),
+    ("qa3-p1-ml-only-preview-color", ["-U", "-o", "-M3", "--max-columns-preview", "--color=always", r"abcdef|\nQ", "qa3/columns"]),
+    ("qa3-p1-ml-only-fits", ["-U", "-o", "-M6", r"abcdef|\nQ", "qa3/columns"]),
+    ("qa3-p2-ml-list-stats", ["-U", "-l", "--stats", r"hit|\nQ", "qa3/mult"]),
+    ("qa3-p2-ml-quiet-stats", ["-U", "-q", "--stats", r"hit|\nQ", "qa3/mult"]),
+    ("qa3-p2-ml-without-stats", ["-U", "--files-without-match", "--stats", r"hit|\nQ", "qa3/mult"]),
+    ("qa3-p2-ml-count-stats", ["-U", "-c", "--stats", r"hit|\nQ", "qa3/mult"]),
+    ("qa3-p2-ml-list-invert-stats", ["-U", "-l", "-v", "--stats", r"o\nb", "qa3/two"]),
+    ("qa3-p2-pcre-nul-escape", ["-PU", "--null-data", "-nob", r"^two\0tail", "qa3/records"]),
+    ("qa3-p2-pcre-nul-escape-match", ["-PU", "--null-data", "-nob", r"two\0", "qa3/records"]),
+    ("qa3-p2-pcre-octal-escape", ["-P", "-c", r"a\011b", "qa3/octal"]),
+    ("qa3-p2-pcre-octal-class", ["-P", "-ab", "-o", r"[\0-\07]", "qa3/octal"]),
+]: case(name, *flags,
+        native_rg=not any(flag in {"-PU", "-P"} for flag in flags))
+for name, flags in [
     ("qa-p1-hyperlink-file-encoded", ["-Hn", "--color=always", "--hyperlink-format", "file", "hit", "qa/strange #%.txt"]),
     ("qa-p1-hyperlink-path-encoded", ["--color", "always", "--hyperlink-format", "x://{path}", "-l", "hit", "qa/strange #%.txt", "qa/odd q?&=+,;@$!'()*[]~.txt"]),
 ]: case(name, *flags, posix_only=True)
@@ -637,6 +661,21 @@ def fixture(root):
         write(f"qa2/t5.{ext}", whole[:-5])
         write(f"qa2/flip.{ext}", whole[:-2] + bytes([whole[-2] ^ 0x80]) + whole[-1:])
         write(f"qa2/two.{ext}", whole + whole[:-5])
+    write("qa3/records", b"one\nmiddle\0two\0tail\nend")
+    write("qa3/short", b"c\0c\nc\0\0c")
+    write("qa3/columns", b"abcdef\nxyz abcdef\n")
+    write("qa3/mult", b"x hit hit\nabc\nnext hit\n")
+    write("qa3/two", b"foo\nbar\nbaz\n")
+    write("qa3/octal", b"a\tb\nx\0y\nz\x018\nq\x07w\n")
+    verified = dict(
+        bz2=bz2.compress((b"x" * 71 + b"\nhit verified\n") * 16000, 1),
+        zst=base64.b64decode(
+            "KLUv/QRY/AAAiHh4CmhpdCB2ZXJpZmllZAp4AwBh/1jIgQFoFRS0AUwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQ"
+            "AkwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQAkwAAAh4AQD8/zkQAk0A"
+            "AAh4AQB8QB0IAVVGWNM="),
+    )
+    for ext, whole in verified.items():
+        write(f"qa3/blocks.{ext}", whole[:-2] + bytes([whole[-2] ^ 0x80]) + whole[-1:])
     qa_gzip = gzip.compress(b"miss\nhit first\nhit second\n", mtime=0)
     write("qa/truncate.gz", qa_gzip[:-5])
     write("qa/bad-magic.gz", bytes([qa_gzip[0] ^ 1]) + qa_gzip[1:])
@@ -820,6 +859,17 @@ def main():
                 code, output, error = run(binary, flags, root)
                 ok = code == 0 and len(output) == size and hashlib.sha256(output).hexdigest() == digest
                 if rg:
+                    refcode, reference, _ = run(rg, flags, root)
+                    ok = ok and refcode == code and reference == output
+                reports.append(dict(name=name, passed=ok))
+                if not ok: failures.append(name); print("FAIL", name, len(output), error[:300])
+            for name, flags, size, digest in [
+                ("zip-bz2-blocks-damaged", ["-zHn", "hit", "qa3/blocks.bz2"], 536443, "57f1f4422a4622bdc99fdbb4f175dcf95ee1f0b00bf84bebe87878290f44efe2"),
+                ("zip-zst-blocks-damaged", ["-zHn", "hit", "qa3/blocks.zst"], 518729, "6ee6b87b62bba0672b32afb61bdc0c801bb5dde9174e395af006ec27ed1e2d84"),
+            ]:
+                code, output, error = run(binary, flags, root)
+                ok = code == 2 and len(output) == size and hashlib.sha256(output).hexdigest() == digest
+                if rg and os.name != "nt":
                     refcode, reference, _ = run(rg, flags, root)
                     ok = ok and refcode == code and reference == output
                 reports.append(dict(name=name, passed=ok))

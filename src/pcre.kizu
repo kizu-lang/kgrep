@@ -9,6 +9,7 @@ const px_f_dotall = 8;
 const px_f_multi = 16;
 const px_f_ext = 32;
 const px_f_crlf = 64;
+const px_f_nul = 128;
 
 const px_n_empty = 0;
 const px_n_lit = 1;
@@ -51,9 +52,9 @@ struct Px {
     names: array::Array<PxName>, name_text: string::String,
     groups: i64, regs: i64, active: bool,
     first: [4]u64, prefilter: bool,
-    sensitive: bool, can_nl: bool, can_nul: bool, fancy: bool, uni: bool, required: i64,
+    sensitive: bool, can_nl: bool, can_nul: bool, eats_nul: bool, fancy: bool, uni: bool, required: i64,
 }
-struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64 }
+struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64, chunk0: i64, chunk1: i64 }
 struct PxParser {
     at: i64, flags: i64, pcre: bool, allow_fancy: bool, fixed: bool,
     nodes: array::Array<PxNode>, depth: i64, groups: i64, fancy: bool, max_ref: i64,
@@ -71,11 +72,11 @@ fn px_new(a: Allocator) -> Px {
         code: array::new_alloc<PxInst>(a), items: array::new_alloc<PxItem>(a),
         names: array::new_alloc<PxName>(a), name_text: string::new_alloc(a),
         groups: 1, regs: 0, active: false, first: [4]u64{}, prefilter: false,
-        sensitive: false, can_nl: false, can_nul: false, fancy: false, uni: true, required: -1,
+        sensitive: false, can_nl: false, can_nul: false, eats_nul: false, fancy: false, uni: true, required: -1,
     };
 }
 fn px_state_new(a: Allocator) -> PxState {
-    return PxState { slots: array::new_alloc<i64>(a), stack: array::new_alloc<PxFrame>(a), steps: 0 };
+    return PxState { slots: array::new_alloc<i64>(a), stack: array::new_alloc<PxFrame>(a), steps: 0, chunk0: -1, chunk1: -1 };
 }
 
 fn px_node(a: Allocator, var p: PxParser, kind: i64, left: i64, right: i64, lo: i64, hi: i64, flags: i64) -> Failure!i64 {
@@ -229,6 +230,16 @@ fn px_class_escape(a: Allocator, var p: PxParser, src: []u8, var px: Px, in_clas
     if b == 'x' { return px_hex_escape(var p, src, 2); }
     if b == 'u' and !p.pcre { return px_hex_escape(var p, src, 4); }
     if b == 'b' and in_class and p.pcre { return 8; }
+    if b == '0' and p.pcre {
+        var octal: i64 = 0;
+        var digits = 0;
+        while digits < 2 and p.at < mem::len(src) and src[p.at] >= '0' and src[p.at] <= '7' {
+            octal = octal * 8 + cast<i64>(src[p.at] - '0');
+            p.at = p.at + 1;
+            digits = digits + 1;
+        }
+        return octal;
+    }
     let value = px_simple_escape(b, p.pcre);
     if value < 0 { return AppError::InvalidRegex; }
     return value;
@@ -901,7 +912,7 @@ fn px_exec(a: Allocator, px: Px, var st: PxState, s: []u8, pc0: i64, pos0: i64, 
                 if d.cp != cast<u32>(px_invalid_cp) and ((d.cp != 10 and (d.cp != 13 or (inst.y & px_f_crlf) == 0)) or (inst.y & px_f_dotall) != 0) { ok = true; pos = pos + d.len; pc = pc + 1; }
             }
         } else if op == px_op_assert {
-            ok = px_assert(s, pos, inst.x, inst.y);
+            ok = px_assert(s, pos, inst.x, inst.y) or ((inst.y & px_f_nul) != 0 and (pos == st.chunk0 or pos == st.chunk1));
             pc = pc + 1;
         } else if op == px_op_split {
             try st.stack.push_alloc(a, PxFrame { kind: 0, pc: inst.y, pos: pos });
@@ -1033,12 +1044,12 @@ fn px_analyze(var px: Px, nodes: array::Array<PxNode>, fixed: bool) -> void {
         let fold = (node.flags & px_f_fold) != 0;
         if node.kind == px_n_lit {
             if node.a == 10 { px.can_nl = true; }
-            if node.a == 0 { px.can_nul = true; }
+            if node.a == 0 { px.can_nul = true; px.eats_nul = true; }
             if uni and ((node.a >= 128 and (fold or !fixed)) or (fold and px_has_k_or_s(node.a, node.a))) { px.sensitive = true; }
         } else if node.kind == px_n_class {
             let items = px.items.as_slice();
             if px_class_has(items, node.a, node.b, node.flags, 10) { px.can_nl = true; }
-            if px_class_has(items, node.a, node.b, node.flags, 0) { px.can_nul = true; }
+            if px_class_has(items, node.a, node.b, node.flags, 0) { px.can_nul = true; px.eats_nul = true; }
             if uni {
                 if (node.flags & px_f_neg) != 0 { px.sensitive = true; }
                 for node.a..node.a + node.b |k| {
@@ -1049,6 +1060,7 @@ fn px_analyze(var px: Px, nodes: array::Array<PxNode>, fixed: bool) -> void {
         } else if node.kind == px_n_any {
             if (node.flags & px_f_dotall) != 0 { px.can_nl = true; }
             px.can_nul = true;
+            px.eats_nul = true;
             if uni { px.sensitive = true; }
         } else if node.kind == px_n_assert {
             if node.a == 0 or node.a == 1 or node.a == 2 or node.a == 3 or node.a == 8 { px.can_nl = true; px.can_nul = true; }
@@ -1160,6 +1172,16 @@ fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure
         else { at = at + 1; }
     }
     return null;
+}
+fn px_nul_lines(var px: Px) -> Failure!void {
+    for 0..px.code.len() |i| {
+        var inst = px.code.get_or_panic(i);
+        if inst.op == px_op_assert and (inst.x == 0 or inst.x == 2) {
+            inst.y = inst.y | px_f_nul;
+            try px.code.set(i, inst);
+        }
+    }
+    return;
 }
 fn px_group(px: Px, st: PxState, group: i64) -> Span {
     if group < 0 or group >= px.groups or group * 2 + 1 >= st.slots.len() { return Span { start: -1, end: -1 }; }

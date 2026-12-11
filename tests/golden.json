@@ -2282,5 +2282,89 @@
   "qa2-p1-type-add-accented": {
     "code": 0,
     "stdout": "cWEvd2Fsay94LnJzCg=="
+  },
+  "qa3-p0-nul-ml-caret-tail": {
+    "code": 0,
+    "stdout": "MzoxNTp0YWlsAA=="
+  },
+  "qa3-p0-nul-ml-caret-two": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa3-p0-nul-ml-dollar-two": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa3-p0-nul-ml-dollar-middle": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa3-p0-nul-ml-dollar-one": {
+    "code": 0,
+    "stdout": "MTowOm9uZQA="
+  },
+  "qa3-p0-nul-ml-start-tail": {
+    "code": 0,
+    "stdout": "MzoxNTp0YWlsAA=="
+  },
+  "qa3-p0-nul-ml-caret-short": {
+    "code": 0,
+    "stdout": "MwA="
+  },
+  "qa3-p1-ml-only-omit": {
+    "code": 0,
+    "stdout": "W09taXR0ZWQgbG9uZyBtYXRjaGluZyBsaW5lXQpbT21pdHRlZCBsb25nIG1hdGNoaW5nIGxpbmVdCg=="
+  },
+  "qa3-p1-ml-only-preview": {
+    "code": 0,
+    "stdout": "YWJjIFsuLi4gMCBtb3JlIG1hdGNoZXNdCmFiYyBbLi4uIDAgbW9yZSBtYXRjaGVzXQo="
+  },
+  "qa3-p1-ml-only-omit-n": {
+    "code": 0,
+    "stdout": "MTpbT21pdHRlZCBsb25nIG1hdGNoaW5nIGxpbmVdCjI6W09taXR0ZWQgbG9uZyBtYXRjaGluZyBsaW5lXQo="
+  },
+  "qa3-p1-ml-only-preview-color": {
+    "code": 0,
+    "stdout": "G1swbRtbMW0bWzMxbWFiYxtbMG0gWy4uLiAwIG1vcmUgbWF0Y2hlc10KG1swbRtbMW0bWzMxbWFiYxtbMG0gWy4uLiAwIG1vcmUgbWF0Y2hlc10K"
+  },
+  "qa3-p1-ml-only-fits": {
+    "code": 0,
+    "stdout": "YWJjZGVmCmFiY2RlZgo="
+  },
+  "qa3-p2-ml-list-stats": {
+    "code": 0,
+    "stdout": "cWEzL211bHQKCjMgbWF0Y2hlcwoyIG1hdGNoZWQgbGluZXMKMSBmaWxlcyBjb250YWluZWQgbWF0Y2hlcwoxIGZpbGVzIHNlYXJjaGVkCjAgYnl0ZXMgcHJpbnRlZAoyMyBieXRlcyBzZWFyY2hlZAo8VD4gc2Vjb25kcyBzcGVudCBzZWFyY2hpbmcKPFQ+IHNlY29uZHMgdG90YWwK"
+  },
+  "qa3-p2-ml-quiet-stats": {
+    "code": 0,
+    "stdout": "CjMgbWF0Y2hlcwoyIG1hdGNoZWQgbGluZXMKMSBmaWxlcyBjb250YWluZWQgbWF0Y2hlcwoxIGZpbGVzIHNlYXJjaGVkCjAgYnl0ZXMgcHJpbnRlZAoyMyBieXRlcyBzZWFyY2hlZAo8VD4gc2Vjb25kcyBzcGVudCBzZWFyY2hpbmcKPFQ+IHNlY29uZHMgdG90YWwK"
+  },
+  "qa3-p2-ml-without-stats": {
+    "code": 1,
+    "stdout": "CjMgbWF0Y2hlcwoyIG1hdGNoZWQgbGluZXMKMSBmaWxlcyBjb250YWluZWQgbWF0Y2hlcwoxIGZpbGVzIHNlYXJjaGVkCjAgYnl0ZXMgcHJpbnRlZAoyMyBieXRlcyBzZWFyY2hlZAo8VD4gc2Vjb25kcyBzcGVudCBzZWFyY2hpbmcKPFQ+IHNlY29uZHMgdG90YWwK"
+  },
+  "qa3-p2-ml-count-stats": {
+    "code": 0,
+    "stdout": "MwoKMyBtYXRjaGVzCjIgbWF0Y2hlZCBsaW5lcwoxIGZpbGVzIGNvbnRhaW5lZCBtYXRjaGVzCjEgZmlsZXMgc2VhcmNoZWQKMCBieXRlcyBwcmludGVkCjIzIGJ5dGVzIHNlYXJjaGVkCjxUPiBzZWNvbmRzIHNwZW50IHNlYXJjaGluZwo8VD4gc2Vjb25kcyB0b3RhbAo="
+  },
+  "qa3-p2-ml-list-invert-stats": {
+    "code": 0,
+    "stdout": "cWEzL3R3bwoKMSBtYXRjaGVzCjEgbWF0Y2hlZCBsaW5lcwoxIGZpbGVzIGNvbnRhaW5lZCBtYXRjaGVzCjEgZmlsZXMgc2VhcmNoZWQKMCBieXRlcyBwcmludGVkCjEyIGJ5dGVzIHNlYXJjaGVkCjxUPiBzZWNvbmRzIHNwZW50IHNlYXJjaGluZwo8VD4gc2Vjb25kcyB0b3RhbAo="
+  },
+  "qa3-p2-pcre-nul-escape": {
+    "code": 1,
+    "stdout": ""
+  },
+  "qa3-p2-pcre-nul-escape-match": {
+    "code": 0,
+    "stdout": "MjoxMTp0d28A"
+  },
+  "qa3-p2-pcre-octal-escape": {
+    "code": 0,
+    "stdout": "MQo="
+  },
+  "qa3-p2-pcre-octal-class": {
+    "code": 0,
+    "stdout": "NToACjk6AQoxMzoHCg=="
   }
 }

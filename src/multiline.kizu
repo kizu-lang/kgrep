@@ -288,9 +288,16 @@ fn ml_piece_out(a: Allocator, shared: Shared, var scan: Scan, var so: MlOnly, pa
             var ps = s0;
             if shared.options.trim { ps = s0 + trim_start(p[s0..pe], pe - s0); }
             try format_prefix(a, var scan.output, shared.options, shared.show_filename, path, ln, ms + 1, so.bs + ms, true);
-            if color { try scan.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
-            try ml_put(a, var scan.output, p[ps..pe], shared.options.null_data);
-            if color { try scan.output.append_bytes_alloc(a, "\x1b[0m"); }
+            let over = shared.options.max_columns > 0 and pe - ps > shared.options.max_columns;
+            if over and !shared.options.max_columns_preview { try scan.output.append_bytes_alloc(a, "[Omitted long matching line]"); }
+            else {
+                var cut = pe;
+                if over { cut = ps + shared.options.max_columns; }
+                if color { try scan.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m"); }
+                try ml_put(a, var scan.output, p[ps..cut], shared.options.null_data);
+                if color { try scan.output.append_bytes_alloc(a, "\x1b[0m"); }
+                if over { try more_matches(a, var scan.output, 0); }
+            }
             try append_term(a, var scan.output, shared.options);
         }
         if last { break; }
@@ -318,7 +325,10 @@ fn ml_unit(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var state: 
     state.selected = state.selected + lines;
     state.matches = state.matches + count;
     if shared.options.mode != Mode::Count and shared.options.mode != Mode::CountMatches and shared.options.mode != Mode::FilesWithout { record_match_scan(shared, var scan); }
-    if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout { state.stopped = true; return; }
+    if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout {
+        if !shared.options.stats { state.stopped = true; }
+        return;
+    }
     if shared.options.mode != Mode::Lines { return; }
     if state.binary and !shared.options.json { state.stopped = true; return; }
     try ml_begin(a, shared, var scan, var state, path);
@@ -345,7 +355,7 @@ fn ml_inverted(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var sta
         state.selected = state.selected + 1;
         state.matches = state.matches + 1;
         if shared.options.mode != Mode::Count and shared.options.mode != Mode::CountMatches and shared.options.mode != Mode::FilesWithout { record_match_scan(shared, var scan); }
-        if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout { state.stopped = true; return; }
+        if (shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout) and !shared.options.stats { state.stopped = true; return; }
         if shared.options.mode == Mode::Lines {
             if state.binary and !shared.options.json { state.stopped = true; return; }
             try ml_begin(a, shared, var scan, var state, path);
@@ -370,6 +380,14 @@ fn search_multiline(handle: Io, a: Allocator, shared: Shared, var scan: Scan, va
             state.binary_offset = nul;
             if !(explicit or shared.options.binary) { state.bytes = 0; state.quit = true; return; }
         }
+    }
+    scan.px.chunk0 = -1;
+    scan.px.chunk1 = -1;
+    if shared.options.null_data and n > 0 {
+        let head = rfind1(bytes, 0, minimum(3, n), 0);
+        if head > 0 { scan.px.chunk0 = head; }
+        let tail = rfind1(bytes, 0, n, 0);
+        if tail > 0 and tail < n { scan.px.chunk1 = tail; }
     }
     var ctx = MlCtx { cur_off: 0, cur_line: 1, printed_end: 0, after_off: 0, after_line: 1, after_left: 0, any_printed: false, term: (if shared.options.null_data { 0 } else { '\n' }) };
     var pos = 0;
@@ -494,7 +512,6 @@ fn search_multiline(handle: Io, a: Allocator, shared: Shared, var scan: Scan, va
     if shared.options.mode == Mode::Lines and !(state.binary and !shared.options.json and state.stopped) {
         try ml_flush_after(a, shared, var scan, var state, var ctx, path, bytes, n);
     }
-    if shared.options.mode == Mode::Count { state.selected = state.matches; }
     if shared.options.invert and shared.options.mode == Mode::CountMatches { state.matches = state.selected; }
     if scan.output.len() >= 131072 { try output_flush(handle, a, shared, var scan, false); }
     return;
