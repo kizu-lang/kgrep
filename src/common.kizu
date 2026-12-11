@@ -31,14 +31,34 @@ fn number(bytes: []u8) -> AppError!i64 {
     return result;
 }
 fn append_number(allocator: Allocator, var out: string::String, value: i64) -> mem::Error!void {
+    if value >= 0 and value < 10 {
+        try out.append_byte_alloc(allocator, cast<u8>(value) + '0');
+        return;
+    }
+    let digits = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    if value >= 10 and value < 100 {
+        let idx = value * 2;
+        try out.append_bytes_alloc(allocator, digits[idx..idx + 2]);
+        return;
+    }
     var bytes = [24]u8{};
     var n = value;
     var at = 24;
-    while true {
+    while n >= 100 {
+        let pair = (n % 100) * 2;
+        n = n / 100;
+        at = at - 2;
+        bytes[at] = digits[pair];
+        bytes[at + 1] = digits[pair + 1];
+    }
+    if n >= 10 {
+        let pair = n * 2;
+        at = at - 2;
+        bytes[at] = digits[pair];
+        bytes[at + 1] = digits[pair + 1];
+    } else {
         at = at - 1;
-        bytes[at] = cast<u8>(n % 10) + '0';
-        n = n / 10;
-        if n == 0 { break; }
+        bytes[at] = cast<u8>(n) + '0';
     }
     let view = bytes.as_bytes();
     try out.append_bytes_alloc(allocator, view[at..24]);

@@ -88,7 +88,7 @@ fn collect_alt_prefixes(a: Allocator, nodes: array::Array<RNode>, node: i64, var
         if !(try collect_alt_prefixes(a, nodes, value.left, var alts, var any_fold)) { return false; }
         return collect_alt_prefixes(a, nodes, value.right, var alts, var any_fold);
     }
-    if alts.len() >= 4 { return false; }
+    if alts.len() >= 64 { return false; }
     var p = string::new_alloc(a); defer p.deinit(a);
     var p_fold = false;
     var open = true;
@@ -134,11 +134,15 @@ fn extract_literals(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, 
                 var alts = array::new_alloc<string::String>(a); defer alts.deinit(a);
                 var alt_fold = false;
                 if try collect_alt_prefixes(a, nodes, head, var alts, var alt_fold) {
-                    if alts.len() >= 2 and alts.len() <= 4 {
+                    if alts.len() >= 2 and alts.len() <= 64 {
                         for 0..alts.len() |i| {
                             if alts.at(i) |item| { try add_text(a, var regex.prefix_alts, item.as_bytes()); }
                         }
-                        regex.prefix_multi = build_multi_pair_strings(regex.prefix_alts, alt_fold);
+                        if alts.len() <= 4 {
+                            regex.prefix_multi = build_multi_pair_strings(regex.prefix_alts, alt_fold);
+                        } else {
+                            regex.prefix_teddy = build_teddy_strings(a, regex.prefix_alts, alt_fold);
+                        }
                     }
                 }
             }
@@ -162,6 +166,7 @@ fn extract_literals(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, 
         }
         regex.prefix_alts.clear(a);
         regex.prefix_multi = multi_pair_empty();
+        regex.prefix_teddy = teddy_empty();
     }
     regex.prefix_pair = prefilter_pair(regex.prefix.as_bytes());
     regex.required_pair = prefilter_pair(regex.required.as_bytes());
@@ -172,10 +177,10 @@ fn finalize_regex_prefilter(var regex: Regex) -> void {
     let plen = regex.prefix.len();
     let rlen = regex.required.len();
     if plen >= 2 { regex.chunk_prefilter = 1; }
-    else if regex.prefix_multi.count >= 2 and regex.prefix_multi.min_len >= 2 { regex.chunk_prefilter = 2; }
+    else if (regex.prefix_multi.count >= 2 and regex.prefix_multi.min_len >= 2) or (regex.prefix_teddy.active and regex.prefix_teddy.min_len >= 2) { regex.chunk_prefilter = 2; }
     else if rlen >= 2 { regex.chunk_prefilter = 3; }
     else if plen == 1 { regex.chunk_prefilter = 1; }
-    else if regex.prefix_multi.count >= 2 { regex.chunk_prefilter = 2; }
+    else if regex.prefix_multi.count >= 2 or regex.prefix_teddy.active { regex.chunk_prefilter = 2; }
     else if rlen == 1 { regex.chunk_prefilter = 3; }
     else { regex.chunk_prefilter = 0; }
     return;
@@ -203,6 +208,7 @@ fn regex_candidate(regex: Regex, bytes: []u8, from: i64) -> i64 {
     let prefix = regex.prefix.as_bytes();
     if mem::len(prefix) > 0 { return scan_literal_prefilter(bytes, from, prefix, regex.prefix_pair, regex.prefix_fold); }
     if regex.prefix_multi.count >= 2 { return multi_pair_scan_strings(regex.prefix_multi, regex.prefix_alts, bytes, from); }
+    if regex.prefix_teddy.active { return teddy_scan_strings(regex.prefix_teddy, regex.prefix_alts, bytes, from); }
     if regex.first_count == 1 { return scan1(bytes, from, regex.first[0]); }
     if regex.first_count == 2 { return scan2(bytes, from, regex.first[0], regex.first[1]); }
     if regex.first_count == 3 { return scan3(bytes, from, regex.first[0], regex.first[1], regex.first[2]); }
@@ -214,6 +220,7 @@ fn regex_chunk_hit(regex: Regex, bytes: []u8, from: i64) -> i64 {
         return scan_literal_prefilter(bytes, from, regex.prefix.as_bytes(), regex.prefix_pair, regex.prefix_fold);
     }
     if regex.chunk_prefilter == 2 {
+        if regex.prefix_teddy.active { return teddy_scan_strings(regex.prefix_teddy, regex.prefix_alts, bytes, from); }
         return multi_pair_scan_strings(regex.prefix_multi, regex.prefix_alts, bytes, from);
     }
     if regex.chunk_prefilter == 3 {
