@@ -57,11 +57,19 @@ fn absolute_path(path: []u8) -> bool {
     return false;
 }
 fn load_repo_exclude(handle: Io, a: Allocator, var context: IgContext, path: []u8) -> Failure!void {
+    return load_repo_exclude_kind(handle, a, var context, path, fs::EntryKind::Unknown);
+}
+fn load_repo_exclude_kind(handle: Io, a: Allocator, var context: IgContext, path: []u8, git_kind: fs::EntryKind) -> Failure!void {
     var gitdir = string::new_alloc(a); defer gitdir.deinit(a);
     var scratch = string::new_alloc(a); defer scratch.deinit(a);
     try join_path(a, var gitdir, path, ".git");
-    let metadata = try fs::file_metadata(handle, gitdir.as_bytes());
-    if metadata.kind == fs::EntryKind::File {
+    var is_file = false;
+    if git_kind == fs::EntryKind::File { is_file = true; }
+    else if git_kind != fs::EntryKind::Directory {
+        let metadata = try fs::file_metadata(handle, gitdir.as_bytes());
+        is_file = metadata.kind == fs::EntryKind::File;
+    }
+    if is_file {
         let text = try fs::read_file_alloc(handle, a, gitdir.as_bytes(), mem::Limit::Bytes(4194304));
         defer text.deinit(a);
         let bytes = text.as_bytes(); let line = trim_ascii(bytes[0..scan1(bytes, 0, '\n')]);
@@ -81,6 +89,6 @@ fn load_repo_exclude(handle: Io, a: Allocator, var context: IgContext, path: []u
         gitdir.clear(); try gitdir.append_bytes_alloc(a, scratch.as_bytes());
     } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory { return failure; } }
     try join_path(a, var scratch, gitdir.as_bytes(), "info/exclude");
-    try load_ignore(handle, a, var context, path, scratch.as_bytes(), 0);
+    try load_ignore(handle, a, var context, path, scratch.as_bytes(), 1);
     return;
 }

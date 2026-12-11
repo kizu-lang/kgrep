@@ -4,17 +4,18 @@ import std::mem;
 import std::string;
 
 enum GKind { Byte, Any, Star, Globstar, Globdir, Class }
+enum GlobFast { General, Exact, Suffix, Prefix }
 struct GToken { kind: GKind, byte: u8, bits: [4]u64 }
-struct Glob { tokens: array::Array<GToken>, slash: bool, anchored: bool, directory: bool }
+struct Glob { tokens: array::Array<GToken>, literal: string::String, fast: GlobFast, slash: bool, anchored: bool, directory: bool }
 struct Rule { glob: Glob, base: string::String, prefix: string::String, include: bool, priority: i64 }
 struct IgContext { rules: array::Array<Rule>, repo: bool, global_loaded: bool }
 
-pub fn (move self: Glob) deinit(a: Allocator) -> void { self.tokens.deinit(a); return; }
+pub fn (move self: Glob) deinit(a: Allocator) -> void { self.tokens.deinit(a); self.literal.deinit(a); return; }
 pub fn (move self: Rule) deinit(a: Allocator) -> void { self.glob.deinit(a); self.base.deinit(a); self.prefix.deinit(a); return; }
 pub fn (move self: IgContext) deinit(a: Allocator) -> void { self.rules.deinit(a); return; }
 fn ignore_new(a: Allocator) -> IgContext { return IgContext { rules: array::new_alloc<Rule>(a), repo: false, global_loaded: false }; }
 fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
-    var out = Glob { tokens: array::new_alloc<GToken>(a), slash: false, anchored: false, directory: false };
+    var out = Glob { tokens: array::new_alloc<GToken>(a), literal: string::new_alloc(a), fast: GlobFast::General, slash: false, anchored: false, directory: false };
     errdefer out.deinit(a);
     var at = 0;
     var end = mem::len(bytes);
@@ -52,10 +53,104 @@ fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
         if token.kind == GKind::Byte and token.byte == '/' { out.slash = true; }
         try out.tokens.push_alloc(a, token);
     }
+    let tlen = out.tokens.len();
+    var all_bytes = true;
+    for 0..tlen |i| { if out.tokens.get_or_panic(i).kind != GKind::Byte { all_bytes = false; break; } }
+    if all_bytes {
+        out.fast = GlobFast::Exact;
+        for 0..tlen |i| { try out.literal.append_byte_alloc(a, out.tokens.get_or_panic(i).byte); }
+    } else if !out.slash and !out.anchored and tlen >= 1 {
+        if out.tokens.get_or_panic(0).kind == GKind::Star {
+            var rest_bytes = true;
+            for 1..tlen |i| { if out.tokens.get_or_panic(i).kind != GKind::Byte { rest_bytes = false; break; } }
+            if rest_bytes {
+                out.fast = GlobFast::Suffix;
+                for 1..tlen |i| { try out.literal.append_byte_alloc(a, out.tokens.get_or_panic(i).byte); }
+            }
+        } else if out.tokens.get_or_panic(tlen - 1).kind == GKind::Star {
+            var head_bytes = true;
+            for 0..tlen - 1 |i| { if out.tokens.get_or_panic(i).kind != GKind::Byte { head_bytes = false; break; } }
+            if head_bytes {
+                out.fast = GlobFast::Prefix;
+                for 0..tlen - 1 |i| { try out.literal.append_byte_alloc(a, out.tokens.get_or_panic(i).byte); }
+            }
+        }
+    }
     return move out;
 }
+fn bytes_equal_norm(prefix: []u8, bytes: []u8, target: []u8, fold: bool) -> bool {
+    let plen = mem::len(prefix);
+    let total = plen + mem::len(bytes);
+    if total != mem::len(target) { return false; }
+    if !fold and plen == 0 {
+        comptime if !std::target::is_windows() { return equal(bytes, target); }
+    }
+    for 0..total |i| {
+        var b: u8 = 0;
+        if i < plen { b = prefix[i]; } else { b = bytes[i - plen]; }
+        if path_separator(b) { b = '/'; }
+        if fold { if lower(b) != lower(target[i]) { return false; } }
+        else { if b != target[i] { return false; } }
+    }
+    return true;
+}
 fn glob_match(glob: Glob, bytes: []u8, fold: bool) -> bool { return glob_match_parts(glob, "", bytes, fold); }
+fn glob_match_parts_small(glob: Glob, prefix: []u8, bytes: []u8, fold: bool) -> bool {
+    let length = glob.tokens.len();
+    var current: u64 = 1;
+    let total = mem::len(prefix) + mem::len(bytes);
+    var boundary = true;
+    for 0..total + 1 |at| {
+        for 0..length |i| {
+            let bit = cast<u64>(1) << cast<u64>(i);
+            if (current & bit) != 0 {
+                let token = glob.tokens.get_or_panic(i);
+                if token.kind == GKind::Star or token.kind == GKind::Globstar or (token.kind == GKind::Globdir and boundary) {
+                    current = current | (bit << 1);
+                }
+            }
+        }
+        if at == total { return (current & (cast<u64>(1) << cast<u64>(length))) != 0; }
+        if current == 0 { return false; }
+        var next: u64 = 0;
+        var b: u8 = 0;
+        if at < mem::len(prefix) { b = prefix[at]; } else { b = bytes[at - mem::len(prefix)]; }
+        boundary = path_separator(b);
+        if boundary { b = '/'; }
+        for 0..length |i| {
+            let bit = cast<u64>(1) << cast<u64>(i);
+            if (current & bit) == 0 { continue; }
+            let token = glob.tokens.get_or_panic(i);
+            if token.kind == GKind::Star { if b != '/' { next = next | bit; } }
+            else if token.kind == GKind::Globstar or token.kind == GKind::Globdir { next = next | bit; }
+            else if token.kind == GKind::Any { if b != '/' { next = next | (bit << 1); } }
+            else if token.kind == GKind::Class { if b != '/' and (has_bit(token.bits, b) or (fold and (has_bit(token.bits, lower(b)) or has_bit(token.bits, upper(b))))) { next = next | (bit << 1); } }
+            else if (fold and lower(b) == lower(token.byte)) or (!fold and b == token.byte) { next = next | (bit << 1); }
+        }
+        current = next;
+    }
+    return false;
+}
 fn glob_match_parts(glob: Glob, prefix: []u8, bytes: []u8, fold: bool) -> bool {
+    if glob.fast == GlobFast::Exact {
+        return bytes_equal_norm(prefix, bytes, glob.literal.as_bytes(), fold);
+    }
+    if glob.fast == GlobFast::Suffix and mem::len(prefix) == 0 {
+        let lit = glob.literal.as_bytes();
+        let n = mem::len(bytes);
+        let m = mem::len(lit);
+        if n < m { return false; }
+        if !fold { return equal(bytes[n - m..n], lit); }
+        return literal_equal(bytes, n - m, lit, true);
+    }
+    if glob.fast == GlobFast::Prefix and mem::len(prefix) == 0 {
+        let lit = glob.literal.as_bytes();
+        let m = mem::len(lit);
+        if mem::len(bytes) < m { return false; }
+        if !fold { return equal(bytes[0..m], lit); }
+        return literal_equal(bytes, 0, lit, true);
+    }
+    if glob.tokens.len() <= 63 { return glob_match_parts_small(glob, prefix, bytes, fold); }
     var current = [1025]bool{};
     var next = [1025]bool{};
     current[0] = true;
@@ -92,6 +187,9 @@ fn basename(bytes: []u8) -> []u8 {
     return bytes;
 }
 fn rule_matches(rule: Rule, path: []u8, is_dir: bool, fold: bool) -> bool {
+    return rule_matches_named(rule, path, "", is_dir, fold);
+}
+fn rule_matches_named(rule: Rule, path: []u8, known_name: []u8, is_dir: bool, fold: bool) -> bool {
     if rule.glob.directory and !is_dir { return false; }
     let base = rule.base.as_bytes();
     var at = 0;
@@ -102,6 +200,7 @@ fn rule_matches(rule: Rule, path: []u8, is_dir: bool, fold: bool) -> bool {
     }
     let relative = path[at..mem::len(path)];
     if rule.glob.slash or rule.glob.anchored { return glob_match_parts(rule.glob, rule.prefix.as_bytes(), relative, fold); }
+    if mem::len(known_name) > 0 { return glob_match(rule.glob, known_name, fold); }
     return glob_match(rule.glob, basename(relative), fold);
 }
 fn add_rule(a: Allocator, var context: IgContext, base: []u8, raw: []u8, priority: i64) -> Failure!void {
@@ -132,14 +231,48 @@ fn load_ignore(handle: Io, a: Allocator, var context: IgContext, base: []u8, pat
     } else |failure| { if failure != fs::Error::NotFound and failure != fs::Error::NotDirectory and failure != fs::Error::IsDirectory { return failure; } }
     return;
 }
+fn enter_directory_observed(handle: Io, a: Allocator, options: Options, var context: IgContext, path: []u8, has_git: bool, git_kind: fs::EntryKind, has_gitignore: bool, has_ignore: bool, has_rgignore: bool) -> Failure!bool {
+    if options.no_ignore { return false; }
+    let repo_after = context.repo or has_git;
+    let need_global = repo_after and !context.global_loaded and !options.no_vcs and !options.no_global;
+    let need_gitignore = repo_after and !options.no_vcs and has_gitignore;
+    let need_dot = !options.no_dot and (has_ignore or has_rgignore);
+    if !has_git and !need_global and !need_gitignore and !need_dot { return false; }
+    var scratch = string::new_alloc(a); defer scratch.deinit(a);
+    if has_git {
+        context.repo = true;
+        for 0..context.rules.len() |i| { if context.rules.at_mut(i) |rule| { if rule.priority == 1 or rule.priority == 2 { rule.priority = -1; } } }
+    }
+    if context.repo and !context.global_loaded and !options.no_vcs and !options.no_global {
+        try load_globals(handle, a, var context); context.global_loaded = true;
+    }
+    if context.repo and !options.no_vcs {
+        if has_git { try load_repo_exclude_kind(handle, a, var context, path, git_kind); }
+        if has_gitignore {
+            try join_path(a, var scratch, path, ".gitignore");
+            try load_ignore(handle, a, var context, path, scratch.as_bytes(), 2);
+        }
+    }
+    if !options.no_dot {
+        if has_ignore {
+            try join_path(a, var scratch, path, ".ignore");
+            try load_ignore(handle, a, var context, path, scratch.as_bytes(), 3);
+        }
+        if has_rgignore {
+            try join_path(a, var scratch, path, ".rgignore");
+            try load_ignore(handle, a, var context, path, scratch.as_bytes(), 4);
+        }
+    }
+    return true;
+}
 fn enter_directory(handle: Io, a: Allocator, options: Options, var context: IgContext, path: []u8) -> Failure!void {
     if options.no_ignore { return; }
     var scratch = string::new_alloc(a); defer scratch.deinit(a);
     try join_path(a, var scratch, path, ".git");
     let new_repo = try fs::exists(handle, scratch.as_bytes());
     if new_repo {
-        context.repo = true; context.global_loaded = false;
-        for 0..context.rules.len() |i| { if context.rules.at_mut(i) |rule| { if rule.priority <= 1 { rule.priority = -1; } } }
+        context.repo = true;
+        for 0..context.rules.len() |i| { if context.rules.at_mut(i) |rule| { if rule.priority == 1 or rule.priority == 2 { rule.priority = -1; } } }
     }
     if context.repo and !context.global_loaded and !options.no_vcs and !options.no_global {
         try load_globals(handle, a, var context); context.global_loaded = true;
@@ -147,22 +280,25 @@ fn enter_directory(handle: Io, a: Allocator, options: Options, var context: IgCo
     if context.repo and !options.no_vcs {
         if new_repo { try load_repo_exclude(handle, a, var context, path); }
         try join_path(a, var scratch, path, ".gitignore");
-        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 1);
+        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 2);
     }
     if !options.no_dot {
         try join_path(a, var scratch, path, ".ignore");
-        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 2);
-        try join_path(a, var scratch, path, ".rgignore");
         try load_ignore(handle, a, var context, path, scratch.as_bytes(), 3);
+        try join_path(a, var scratch, path, ".rgignore");
+        try load_ignore(handle, a, var context, path, scratch.as_bytes(), 4);
     }
     return;
 }
 fn ignored(context: IgContext, path: []u8, is_dir: bool) -> bool {
+    return ignored_named(context, path, "", is_dir);
+}
+fn ignored_named(context: IgContext, path: []u8, known_name: []u8, is_dir: bool) -> bool {
     var result = false;
     var priority = -1;
     for 0..context.rules.len() |i| {
         if context.rules.at(i) |rule| {
-            if rule.priority >= 0 and rule.priority >= priority and rule_matches(rule, path, is_dir, false) { result = !rule.include; priority = rule.priority; }
+            if rule.priority >= 0 and rule.priority >= priority and rule_matches_named(rule, path, known_name, is_dir, false) { result = !rule.include; priority = rule.priority; }
         }
     }
     return result;
@@ -173,7 +309,8 @@ fn clone_ignore(a: Allocator, context: IgContext) -> Failure!IgContext {
         let base = try string::from_bytes_alloc(a, rule.base.as_bytes()); errdefer base.deinit(a);
         let prefix = try string::from_bytes_alloc(a, rule.prefix.as_bytes()); errdefer prefix.deinit(a);
         let tokens = try rule.glob.tokens.clone_alloc(a); errdefer tokens.deinit(a);
-        let glob = Glob { tokens: move tokens, slash: rule.glob.slash, anchored: rule.glob.anchored, directory: rule.glob.directory };
+        let literal = try string::from_bytes_alloc(a, rule.glob.literal.as_bytes()); errdefer literal.deinit(a);
+        let glob = Glob { tokens: move tokens, literal: move literal, fast: rule.glob.fast, slash: rule.glob.slash, anchored: rule.glob.anchored, directory: rule.glob.directory };
         errdefer glob.deinit(a);
         try result.rules.push_alloc(a, Rule { base: move base, prefix: move prefix, glob: move glob, include: rule.include, priority: rule.priority });
     } }

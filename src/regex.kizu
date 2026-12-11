@@ -7,7 +7,12 @@ struct RNode { kind: RKind, left: i64, right: i64, lo: i64, hi: i64, lazy: bool,
 struct Parser { source: []u8, at: i64, fold: bool, nodes: array::Array<RNode>, depth: i64 }
 enum Op { Class, Split, Begin, End, Boundary, NotBoundary, WordStart, WordEnd, Accept }
 struct Inst { op: Op, x: i64, y: i64, bits: [4]u64 }
-struct Regex { code: array::Array<Inst>, start: i64, first: [3]u8, first_count: i64, assertions: bool, prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span }
+struct Regex {
+    code: array::Array<Inst>, start: i64, first: [3]u8, first_count: i64, assertions: bool, dfa_ok: bool,
+    prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span,
+    prefix_fold: bool, required_fold: bool,
+    prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, chunk_prefilter: i64,
+}
 struct Span { start: i64, end: i64 }
 struct ThreadState { pc: i64, start: i64 }
 struct Vm {
@@ -16,7 +21,7 @@ struct Vm {
 }
 
 pub fn (move self: Parser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
-pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); self.prefix.deinit(a); self.required.deinit(a); return; }
+pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); self.prefix.deinit(a); self.required.deinit(a); self.prefix_alts.deinit(a); return; }
 pub fn (move self: Vm) deinit(a: Allocator) -> void { self.active.deinit(a); self.next.deinit(a); self.stack.deinit(a); self.seen.deinit(a); return; }
 fn vm_new(a: Allocator) -> Vm {
     return Vm { active: array::new_alloc<ThreadState>(a), next: array::new_alloc<ThreadState>(a), stack: array::new_alloc<ThreadState>(a), seen: array::new_alloc<i64>(a), generation: 0 };
@@ -209,7 +214,14 @@ fn compile_node(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, at: 
     if n.kind == RKind::NotBoundary { op = Op::NotBoundary; regex.assertions = true; }
     return emit(a, var regex, op, next, 0, n.bits);
 }
-fn regex_new(a: Allocator) -> Regex { return Regex { code: array::new_alloc<Inst>(a), start: -1, first: [3]u8{}, first_count: 0, assertions: false, prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 } }; }
+fn regex_new(a: Allocator) -> Regex {
+    return Regex {
+        code: array::new_alloc<Inst>(a), start: -1, first: [3]u8{}, first_count: 0, assertions: false, dfa_ok: false,
+        prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 },
+        prefix_fold: false, required_fold: false,
+        prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), chunk_prefilter: 0,
+    };
+}
 fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: bool, words: bool) -> Failure!void {
     var p = Parser { source: pattern, at: 0, fold: fold, nodes: array::new_alloc<RNode>(a), depth: 0 };
     defer p.deinit(a);
@@ -224,10 +236,12 @@ fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: b
     if whole { start = try emit(a, var regex, Op::Begin, start, 0, [4]u64{}); }
     if regex.start < 0 { regex.start = start; }
     else { let previous = regex.start; regex.start = try emit(a, var regex, Op::Split, previous, start, [4]u64{}); }
+    regex.dfa_ok = dfa_eligible(regex);
     return;
 }
 fn extract_first(a: Allocator, var regex: Regex) -> Failure!void {
     if regex.start < 0 { return; }
+    finalize_regex_prefilter(var regex);
     var pending = array::new_alloc<i64>(a); defer pending.deinit(a);
     var visited = array::new_alloc<bool>(a); defer visited.deinit(a);
     for 0..regex.code.len() |_| { try visited.push_alloc(a, false); }

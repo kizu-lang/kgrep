@@ -117,6 +117,20 @@ case("nested-repo", "--files", "nested")
 case("nested-explicit", "--files", "nested/child")
 case("worktree-exclude", "--files", "worktree")
 case("repo-exclude", "--files", "excluded")
+case("multi-four", "-n", "fn |struct |enum |foo", "tree")
+case("multi-three-fold", "-in", "fn |struct |foo", "tree")
+case("multi-overlap", "-o", "foo|foobar|oo", "tree")
+case("regex-prefix-lines", r"fn [a-z_]+\(", "tree")
+case("regex-prefix-count", "-c", r"fn [a-z_]+\(", "tree")
+case("regex-prefix-list", "-l", r"fn [a-z_]+\(", "tree")
+case("regex-prefix-only", "-o", r"fn [a-z_]+\(", "tree")
+case("regex-prefix-fold", "-in", r"fn [a-z_]+\(", "tree")
+case("regex-alt-prefix", "-n", r"(?:fn |struct |enum )[A-Za-z_]+", "tree")
+case("chunk256k-literal", "-n", "-b", "fn ", "chunk256k")
+case("chunk256k-multi3", "-n", "-b", "fn |struct |enum ", "chunk256k")
+case("chunk256k-regex", "-n", "-b", r"fn [a-z_]+\(", "chunk256k")
+case("chunk256k-regex-count", "-c", r"fn [a-z_]+\(", "chunk256k")
+case("chunk256k-word", "-w", "-n", "foo", "chunk256k")
 
 
 def fixture(root):
@@ -149,6 +163,11 @@ def fixture(root):
     write("compressed.gz", gzip.compress(b"foo\nbar\nfoo foo\n", mtime=0))
     write("huge", "x" * 131070 + "needle" + "x" * 131070 + "\n")
     write("stream", "blank\n" * 21844 + "needle\n" + "after\n" * 4 + "blank\n" * 21844 + "needle\n")
+    pad_a = "filler line padding 0123456789\n" * 8456
+    pad_b = "x" * (262144 - len(pad_a) - 3) + "fn edge_256k(x)\n"
+    pad_c = "y" * (266240 - len(pad_a) - len(pad_b) - 4) + "struct Edge266k {\n"
+    pad_d = "z" * 4090 + "enum EdgeEnd\nfoo foobar foo\n"
+    write("chunk256k", pad_a + pad_b + pad_c + pad_d)
     write("links/plain", "foo\n")
     (root / "parent/.git").mkdir(parents=True)
     write("parent/.gitignore", "/nest/drop.txt\n/nest/deep/drop.*\n")
@@ -303,7 +322,7 @@ def main():
                 path = root / f"blocks/f{i}.txt"
                 path.parent.mkdir(exist_ok=True)
                 path.write_bytes(b"needle payload\n" * 4096)
-            for jobs in (1, 4, 8):
+            for jobs in (1, 4, 8, 16):
                 for mode, flags in [("files", ["--files"]), ("search", ["-l", "needle"])]:
                     code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), *flags, "stress"], root)
                     ok = code == 0 and sorted(output.splitlines()) == sorted(expected_paths)

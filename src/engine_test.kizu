@@ -10,21 +10,68 @@ test "SIMD masks and tails find every byte position" {
         testing::expect(scan1(bytes, 0, 'x') == position);
         testing::expect(scan2(bytes, 0, 'a', 'x') == position);
         testing::expect(scan3(bytes, 0, 'a', 'b', 'x') == position);
+        testing::expect(scan4(bytes, 0, 'a', 'b', 'c', 'x') == position);
+        testing::expect(rfind1(bytes, 0, 193, 'x') == position + 1);
         }
         data[position] = 0;
     }
+    testing::expect(rfind1(data.as_bytes(), 0, 193, 'x') == 0);
 }
 
-test "packed pair verifies candidates and final valid position" {
+test "packed pair and folded pair verify candidates and final valid position" {
     var data = [193]u8{};
     for 0..190 |position| {
         data[position] = 'a'; data[position + 1] = 'b'; data[position + 2] = 'c';
         {
         let bytes = data.as_bytes();
         testing::expect(packed_pair(bytes, 0, "abc", 0, 2) == position);
+        testing::expect(packed_pair_fold(bytes, 0, "AbC", 0, 2) == position);
         }
         data[position] = 0; data[position + 1] = 0; data[position + 2] = 0;
     }
+}
+
+test "multi literal 2 3 4 way SIMD matches every position and respects priority" {
+    let a = mem::page_allocator();
+    var options = options_new(a); defer options.deinit(a);
+    try add_patterns(a, var options, "fn |struct |enum |let ", false);
+    let matcher = try make_matcher(a, options); defer matcher.deinit(a);
+    var vm = vm_new(a); defer vm.deinit(a);
+    var data = [193]u8{};
+    for 0..193 |i| { data[i] = 'x'; }
+    for 0..186 |pos| {
+        data[pos] = 's'; data[pos + 1] = 't'; data[pos + 2] = 'r'; data[pos + 3] = 'u'; data[pos + 4] = 'c'; data[pos + 5] = 't'; data[pos + 6] = ' ';
+        {
+            let bytes = data.as_bytes();
+            if try matcher_find(a, matcher, var vm, bytes, 0) |span| { testing::expect(span.start == pos and span.end == pos + 7); }
+            else { testing::fail("missing 4-way match"); }
+        }
+        for 0..7 |k| { data[pos + k] = 'x'; }
+    }
+    var opt_fold = options_new(a); defer opt_fold.deinit(a);
+    opt_fold.case_mode = 1;
+    try add_patterns(a, var opt_fold, "fn |struct |enum ", false);
+    let fold_matcher = try make_matcher(a, opt_fold); defer fold_matcher.deinit(a);
+    if try matcher_find(a, fold_matcher, var vm, "xx RETURN xx EnUm y", 0) |span| { testing::expect(span.start == 13 and span.end == 18); }
+    else { testing::fail("missing folded 3-way match"); }
+}
+
+test "glob fast paths match general NFA semantics" {
+    let a = mem::page_allocator();
+    let exact = try glob_compile(a, "Cargo.lock"); defer exact.deinit(a);
+    testing::expect(glob_match(exact, "Cargo.lock", false));
+    testing::expect(!glob_match(exact, "cargo.lock", false));
+    testing::expect(glob_match(exact, "cargo.lock", true));
+    let suffix = try glob_compile(a, "*.log"); defer suffix.deinit(a);
+    testing::expect(glob_match(suffix, "app.log", false));
+    testing::expect(glob_match(suffix, ".log", false));
+    testing::expect(!glob_match(suffix, "app.LOG", false));
+    testing::expect(glob_match(suffix, "app.LOG", true));
+    let prefix = try glob_compile(a, "tmp_*"); defer prefix.deinit(a);
+    testing::expect(glob_match(prefix, "tmp_123", false));
+    testing::expect(glob_match(prefix, "tmp_", false));
+    testing::expect(!glob_match(prefix, "xtmp_1", false));
+    testing::expect(glob_match(prefix, "TMP_1", true));
 }
 
 test "newline popcount crosses SIMD blocks" {
@@ -152,7 +199,7 @@ fn check_prefilter_equivalence(pattern: []u8) -> Failure!void {
     var cache = dfa_new(a); defer cache.deinit(a);
     try regex_add(a, var fast, pattern, false, false, false); try extract_first(a, var fast);
     try regex_add(a, var plain, pattern, false, false, false);
-    plain.prefix.clear(); plain.required.clear();
+    plain.prefix.clear(); plain.required.clear(); plain.prefix_alts.clear(a); plain.prefix_multi = multi_pair_empty(); plain.chunk_prefilter = 0;
     var storage = [9]u8{};
     for 0..10 |width| {
         let limit = cast<i64>(cast<u64>(1) << cast<u64>(width));
@@ -176,4 +223,6 @@ test "literal prefilters preserve VM and DFA results over exhaustive inputs" {
     try check_prefilter_equivalence("a?ba");
     try check_prefilter_equivalence("(?:ab){0,2}ba");
     try check_prefilter_equivalence("^ab.*ba$");
+    try check_prefilter_equivalence("(?:ab|ba)[ab]+");
+    try check_prefilter_equivalence("(?i)ab[ab]+");
 }

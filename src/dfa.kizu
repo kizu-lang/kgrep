@@ -41,8 +41,12 @@ fn intern_dfa(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache) -> Fa
     try cache.slots.set(slot, id); return id;
 }
 fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes: []u8) -> Failure!bool {
-    if regex.start < 0 or !required_present(regex, bytes, 0) { return false; }
-    if cache.disabled or !dfa_eligible(regex) { return (try regex_find(a, regex, var vm, bytes, 0)) != null; }
+    return regex_has_from(a, regex, var vm, var cache, bytes, 0, false);
+}
+fn regex_has_from(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes: []u8, start_at: i64, skip_req: bool) -> Failure!bool {
+    if regex.start < 0 { return false; }
+    if !skip_req and !required_present(regex, bytes, start_at) { return false; }
+    if cache.disabled or !regex.dfa_ok { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
     while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
     if cache.states.len() == 0 {
         vm.generation = vm.generation + 1; vm.next.clear(a);
@@ -51,9 +55,14 @@ fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes:
     }
     var state = 0;
     if cache.states.get_or_panic(state).accept { return true; }
-    var at = 0;
-    while at < mem::len(bytes) {
-        if state == 0 { at = regex_candidate(regex, bytes, at); if at >= mem::len(bytes) { return false; } }
+    let length = mem::len(bytes);
+    var at = start_at;
+    var prefiltered = start_at > 0;
+    while at < length {
+        if state == 0 {
+            if prefiltered { prefiltered = false; }
+            else { at = regex_candidate(regex, bytes, at); if at >= length { return false; } }
+        }
         let edge = state * 256 + cast<i64>(bytes[at]);
         var next = cache.edges.get_or_panic(edge);
         if next < 0 {
@@ -67,7 +76,7 @@ fn regex_has(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, bytes:
             }
             try closure(a, regex, var vm, ThreadState { pc: regex.start, start: 0 }, bytes, at + 1, true);
             next = try intern_dfa(a, regex, var vm, var cache);
-            if next < 0 { return (try regex_find(a, regex, var vm, bytes, 0)) != null; }
+            if next < 0 { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
             try cache.edges.set(edge, next);
         }
         state = next;
