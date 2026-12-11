@@ -589,7 +589,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
     var disp_start: i64 = 0;
     if options.implicit_path and mem::len(path) > 1 and path[0] == '.' and path_separator(path[1]) { disp_start = 2; }
     let disp = try string::from_bytes_alloc(a, path[disp_start..mem::len(path)]); errdefer disp.deinit(a);
-    let need_line_num = options.line_number or options.column or options.vimgrep;
+    let need_line_num = options.line_number;
     let need_spans = options.only or options.vimgrep or options.column or options.color == 1 or options.mode == Mode::CountMatches;
     var slots = array::new_alloc<PfSlot>(qalloc); errdefer slots.deinit(qalloc);
     for 0..workers |_| { try slots.push_alloc(qalloc, pf_slot_new(qalloc)); }

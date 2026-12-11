@@ -411,6 +411,7 @@ def main():
                 ("normal", ["fn "]),
                 ("line-num", ["-n", "fn "]),
                 ("offset-col", ["-n", "-b", "--column", "fn "]),
+                ("col-no-linenum", ["--column", "-N", "fn "]),
                 ("count", ["-c", "fn "]),
                 ("count-matches", ["--count-matches", "PyObject|PyDict|PyList|PyTuple|PyLong"]),
                 ("list-hit", ["-l", "PyTuple"]),
