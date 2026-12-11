@@ -1,0 +1,1612 @@
+import std::array;
+import std::compress;
+import std::crypto;
+import std::mem;
+import std::string;
+
+pub enum CompressionKind { None, Gzip, Bzip2, Xz, Zstd, Lz4 }
+pub error DecompressError { Malformed, Truncated, ChecksumMismatch, LimitExceeded, Unsupported }
+pub error DecompressFailure = DecompressError or mem::Error or compress::Failure;
+
+pub fn detect_compression(header: []u8) -> CompressionKind {
+    let n = mem::len(header);
+    if n >= 2 and header[0] == 0x1F and header[1] == 0x8B { return CompressionKind::Gzip; }
+    if n >= 4 and header[0] == 'B' and header[1] == 'Z' and header[2] == 'h' and header[3] >= '1' and header[3] <= '9' { return CompressionKind::Bzip2; }
+    if n >= 6 and header[0] == 0xFD and header[1] == '7' and header[2] == 'z' and header[3] == 'X' and header[4] == 'Z' and header[5] == 0 { return CompressionKind::Xz; }
+    if n >= 4 and header[0] == 0x28 and header[1] == 0xB5 and header[2] == 0x2F and header[3] == 0xFD { return CompressionKind::Zstd; }
+    if n >= 4 and header[0] == 0x04 and header[1] == 0x22 and header[2] == 0x4D and header[3] == 0x18 { return CompressionKind::Lz4; }
+    if n >= 4 and header[0] == 0x02 and header[1] == 0x21 and header[2] == 0x4C and header[3] == 0x18 { return CompressionKind::Lz4; }
+    return CompressionKind::None;
+}
+
+pub fn decompress_bytes(a: Allocator, kind: CompressionKind, input: []u8, var out: string::String, limit: i64) -> DecompressFailure!void {
+    let base = out.len();
+    if kind == CompressionKind::None {
+        if limit >= 0 and mem::len(input) > limit { return DecompressError::LimitExceeded; }
+        try out.append_bytes_alloc(a, input);
+        return;
+    }
+    if kind == CompressionKind::Gzip {
+        if limit >= 0 { try compress::gunzip_into(a, input, var out, mem::Limit::Bytes(limit)); }
+        else { try compress::gunzip_into(a, input, var out, mem::Limit::Unlimited); }
+        return;
+    }
+    if kind == CompressionKind::Lz4 { try dz_lz4(a, input, var out, base, limit); return; }
+    if kind == CompressionKind::Zstd { try dz_zstd(a, input, var out, base, limit); return; }
+    if kind == CompressionKind::Bzip2 { try dz_bzip2(a, input, var out, base, limit); return; }
+    try dz_xz(a, input, var out, base, limit);
+    return;
+}
+
+pub fn decompress_auto(a: Allocator, input: []u8, var out: string::String, limit: i64) -> DecompressFailure!CompressionKind {
+    let kind = detect_compression(input);
+    try decompress_bytes(a, kind, input, var out, limit);
+    return kind;
+}
+
+fn dz_limit(out: string::String, base: i64, limit: i64) -> DecompressError!void {
+    if limit >= 0 and out.len() - base > limit { return DecompressError::LimitExceeded; }
+    return;
+}
+
+fn dz_need(input: []u8, at: i64, count: i64) -> DecompressError!void {
+    if count < 0 or at < 0 or at + count > mem::len(input) { return DecompressError::Truncated; }
+    return;
+}
+
+fn dz_le16(input: []u8, at: i64) -> i64 { return cast<i64>(input[at]) | (cast<i64>(input[at + 1]) << 8); }
+fn dz_le24(input: []u8, at: i64) -> i64 { return dz_le16(input, at) | (cast<i64>(input[at + 2]) << 16); }
+fn dz_le32(input: []u8, at: i64) -> i64 { return dz_le16(input, at) | (dz_le16(input, at + 2) << 16); }
+fn dz_le64(input: []u8, at: i64) -> u64 { return cast<u64>(dz_le32(input, at)) | (cast<u64>(dz_le32(input, at + 4)) << 32); }
+fn dz_be16(input: []u8, at: i64) -> i64 { return (cast<i64>(input[at]) << 8) | cast<i64>(input[at + 1]); }
+
+fn dz_high_bit(value: i64) -> i64 {
+    var v = value;
+    var bit = -1;
+    while v > 0 { v = v >> 1; bit = bit + 1; }
+    return bit;
+}
+
+fn dz_copy_back(a: Allocator, var out: string::String, distance: i64, length: i64) -> mem::Error!void {
+    var buf = [1024]u8{};
+    let src = out.len() - distance;
+    var copied = 0;
+    while copied < length {
+        let from = src + (copied % distance);
+        var chunk = length - copied;
+        if chunk > 1024 { chunk = 1024; }
+        let available = out.len() - from;
+        if chunk > available { chunk = available; }
+        {
+            let view = out.as_bytes();
+            for 0..chunk |i| { buf[i] = view[from + i]; }
+        }
+        let bytes = buf.as_bytes();
+        try out.append_bytes_alloc(a, bytes[0..chunk]);
+        copied = copied + chunk;
+    }
+    return;
+}
+
+fn dz_rotl32(x: u32, r: u32) -> u32 { return (x << r) | (x >> (32 - r)); }
+fn dz_rotl64(x: u64, r: u64) -> u64 { return (x << r) | (x >> (64 - r)); }
+fn dz_lane32(data: []u8, at: i64) -> u32 { return cast<u32>(dz_le32(data, at)); }
+
+fn dz_xxh32(data: []u8, seed: u32) -> u32 {
+    let p1: u32 = 2654435761;
+    let p2: u32 = 2246822519;
+    let p3: u32 = 3266489917;
+    let p4: u32 = 668265263;
+    let p5: u32 = 374761393;
+    let n = mem::len(data);
+    var at = 0;
+    var h: u32 = 0;
+    if n >= 16 {
+        var v1: u32 = seed + p1 + p2;
+        var v2: u32 = seed + p2;
+        var v3: u32 = seed;
+        var v4: u32 = seed - p1;
+        while at + 16 <= n {
+            v1 = dz_rotl32(v1 + dz_lane32(data, at) * p2, 13) * p1;
+            v2 = dz_rotl32(v2 + dz_lane32(data, at + 4) * p2, 13) * p1;
+            v3 = dz_rotl32(v3 + dz_lane32(data, at + 8) * p2, 13) * p1;
+            v4 = dz_rotl32(v4 + dz_lane32(data, at + 12) * p2, 13) * p1;
+            at = at + 16;
+        }
+        h = dz_rotl32(v1, 1) + dz_rotl32(v2, 7) + dz_rotl32(v3, 12) + dz_rotl32(v4, 18);
+    } else {
+        h = seed + p5;
+    }
+    h = h + cast<u32>(n & 0xFFFFFFFF);
+    while at + 4 <= n {
+        h = dz_rotl32(h + dz_lane32(data, at) * p3, 17) * p4;
+        at = at + 4;
+    }
+    while at < n {
+        h = dz_rotl32(h + cast<u32>(data[at]) * p5, 11) * p1;
+        at = at + 1;
+    }
+    h = h ^ (h >> 15);
+    h = h * p2;
+    h = h ^ (h >> 13);
+    h = h * p3;
+    h = h ^ (h >> 16);
+    return h;
+}
+
+fn dz_xxh64_round(acc: u64, lane: u64) -> u64 {
+    let p1: u64 = 11400714785074694791;
+    let p2: u64 = 14029467366897019727;
+    return dz_rotl64(acc + lane * p2, 31) * p1;
+}
+
+fn dz_xxh64_merge(acc: u64, value: u64) -> u64 {
+    let p1: u64 = 11400714785074694791;
+    let p4: u64 = 9650029242287828579;
+    return (acc ^ dz_xxh64_round(0, value)) * p1 + p4;
+}
+
+fn dz_xxh64(data: []u8) -> u64 {
+    let p1: u64 = 11400714785074694791;
+    let p2: u64 = 14029467366897019727;
+    let p3: u64 = 1609587929392839161;
+    let p4: u64 = 9650029242287828579;
+    let p5: u64 = 2870177450012600261;
+    let n = mem::len(data);
+    var at = 0;
+    var h: u64 = 0;
+    if n >= 32 {
+        var v1: u64 = p1 + p2;
+        var v2: u64 = p2;
+        var v3: u64 = 0;
+        var v4: u64 = 0 - p1;
+        while at + 32 <= n {
+            v1 = dz_xxh64_round(v1, dz_le64(data, at));
+            v2 = dz_xxh64_round(v2, dz_le64(data, at + 8));
+            v3 = dz_xxh64_round(v3, dz_le64(data, at + 16));
+            v4 = dz_xxh64_round(v4, dz_le64(data, at + 24));
+            at = at + 32;
+        }
+        h = dz_rotl64(v1, 1) + dz_rotl64(v2, 7) + dz_rotl64(v3, 12) + dz_rotl64(v4, 18);
+        h = dz_xxh64_merge(h, v1);
+        h = dz_xxh64_merge(h, v2);
+        h = dz_xxh64_merge(h, v3);
+        h = dz_xxh64_merge(h, v4);
+    } else {
+        h = p5;
+    }
+    h = h + cast<u64>(n);
+    while at + 8 <= n {
+        h = h ^ dz_xxh64_round(0, dz_le64(data, at));
+        h = dz_rotl64(h, 27) * p1 + p4;
+        at = at + 8;
+    }
+    if at + 4 <= n {
+        h = h ^ (cast<u64>(dz_le32(data, at)) * p1);
+        h = dz_rotl64(h, 23) * p2 + p3;
+        at = at + 4;
+    }
+    while at < n {
+        h = h ^ (cast<u64>(data[at]) * p5);
+        h = dz_rotl64(h, 11) * p1;
+        at = at + 1;
+    }
+    h = h ^ (h >> 33);
+    h = h * p2;
+    h = h ^ (h >> 29);
+    h = h * p3;
+    h = h ^ (h >> 32);
+    return h;
+}
+
+fn dz_out_xxh32(out: string::String, from: i64) -> i64 {
+    let view = out.as_bytes();
+    return cast<i64>(dz_xxh32(view[from..out.len()], 0));
+}
+
+fn dz_out_xxh64(out: string::String, from: i64) -> u64 {
+    let view = out.as_bytes();
+    return dz_xxh64(view[from..out.len()]);
+}
+
+fn dz_lz4_block(a: Allocator, input: []u8, start: i64, end: i64, var out: string::String, window: i64) -> DecompressFailure!void {
+    var p = start;
+    if p >= end { return DecompressError::Malformed; }
+    while true {
+        if p >= end { return DecompressError::Malformed; }
+        let token = cast<i64>(input[p]);
+        p = p + 1;
+        var lit = token >> 4;
+        if lit == 15 {
+            var more = 255;
+            while more == 255 {
+                if p >= end { return DecompressError::Malformed; }
+                more = cast<i64>(input[p]);
+                p = p + 1;
+                lit = lit + more;
+            }
+        }
+        if p + lit > end { return DecompressError::Malformed; }
+        if lit > 0 { try out.append_bytes_alloc(a, input[p..p + lit]); }
+        p = p + lit;
+        if p == end { break; }
+        if p + 2 > end { return DecompressError::Malformed; }
+        let offset = dz_le16(input, p);
+        p = p + 2;
+        if offset == 0 or offset > out.len() - window { return DecompressError::Malformed; }
+        var length = token & 15;
+        if length == 15 {
+            var more = 255;
+            while more == 255 {
+                if p >= end { return DecompressError::Malformed; }
+                more = cast<i64>(input[p]);
+                p = p + 1;
+                length = length + more;
+            }
+        }
+        try dz_copy_back(a, var out, offset, length + 4);
+    }
+    return;
+}
+
+fn dz_lz4_frame(a: Allocator, input: []u8, start: i64, var out: string::String, base: i64, limit: i64) -> DecompressFailure!i64 {
+    try dz_need(input, start, 7);
+    let flg = cast<i64>(input[start + 4]);
+    let bd = cast<i64>(input[start + 5]);
+    if (flg >> 6) != 1 or (flg & 2) != 0 or (bd & 0x8F) != 0 { return DecompressError::Malformed; }
+    let independent = (flg & 0x20) != 0;
+    let block_checksum = (flg & 0x10) != 0;
+    let has_size = (flg & 0x08) != 0;
+    let content_checksum = (flg & 0x04) != 0;
+    if (flg & 1) != 0 { return DecompressError::Unsupported; }
+    let size_id = (bd >> 4) & 7;
+    if size_id < 4 { return DecompressError::Malformed; }
+    let block_max = 1 << (8 + 2 * size_id);
+    var p = start + 6;
+    var content_size = -1;
+    if has_size {
+        try dz_need(input, p, 9);
+        let declared = dz_le64(input, p);
+        if declared > 0x7FFFFFFFFFFFFFFF { return DecompressError::Unsupported; }
+        content_size = cast<i64>(declared);
+        p = p + 8;
+    }
+    try dz_need(input, p, 1);
+    let hc = (dz_xxh32(input[start + 4..p], 0) >> 8) & 0xFF;
+    if cast<i64>(hc) != cast<i64>(input[p]) { return DecompressError::ChecksumMismatch; }
+    p = p + 1;
+    let frame_base = out.len();
+    while true {
+        try dz_need(input, p, 4);
+        let word = dz_le32(input, p);
+        p = p + 4;
+        if word == 0 { break; }
+        let raw = (word & 0x80000000) != 0;
+        let size = word & 0x7FFFFFFF;
+        if size > block_max { return DecompressError::Malformed; }
+        try dz_need(input, p, size);
+        if block_checksum {
+            try dz_need(input, p + size, 4);
+            if cast<i64>(dz_xxh32(input[p..p + size], 0)) != dz_le32(input, p + size) { return DecompressError::ChecksumMismatch; }
+        }
+        let before = out.len();
+        if raw { try out.append_bytes_alloc(a, input[p..p + size]); }
+        else {
+            var window = frame_base;
+            if independent { window = before; }
+            try dz_lz4_block(a, input, p, p + size, var out, window);
+        }
+        if out.len() - before > block_max { return DecompressError::Malformed; }
+        try dz_limit(out, base, limit);
+        p = p + size;
+        if block_checksum { p = p + 4; }
+    }
+    if content_checksum {
+        try dz_need(input, p, 4);
+        if dz_out_xxh32(out, frame_base) != dz_le32(input, p) { return DecompressError::ChecksumMismatch; }
+        p = p + 4;
+    }
+    if content_size >= 0 and out.len() - frame_base != content_size { return DecompressError::Malformed; }
+    return p;
+}
+
+fn dz_lz4_legacy(a: Allocator, input: []u8, start: i64, var out: string::String, base: i64, limit: i64) -> DecompressFailure!i64 {
+    var p = start + 4;
+    let n = mem::len(input);
+    while p + 4 <= n {
+        let size = dz_le32(input, p);
+        if size == 0x184C2102 or size == 0x184D2204 or (size >= 0x184D2A50 and size <= 0x184D2A5F) { break; }
+        p = p + 4;
+        try dz_need(input, p, size);
+        let before = out.len();
+        try dz_lz4_block(a, input, p, p + size, var out, before);
+        if out.len() - before > 8388608 { return DecompressError::Malformed; }
+        try dz_limit(out, base, limit);
+        p = p + size;
+    }
+    if p != n and p + 4 > n { return DecompressError::Truncated; }
+    return p;
+}
+
+fn dz_lz4(a: Allocator, input: []u8, var out: string::String, base: i64, limit: i64) -> DecompressFailure!void {
+    let n = mem::len(input);
+    var p = 0;
+    if n == 0 { return DecompressError::Truncated; }
+    while p < n {
+        try dz_need(input, p, 4);
+        let magic = dz_le32(input, p);
+        if magic == 0x184D2204 { p = try dz_lz4_frame(a, input, p, var out, base, limit); }
+        else if magic == 0x184C2102 { p = try dz_lz4_legacy(a, input, p, var out, base, limit); }
+        else if magic >= 0x184D2A50 and magic <= 0x184D2A5F {
+            try dz_need(input, p, 8);
+            let size = dz_le32(input, p + 4);
+            try dz_need(input, p + 8, size);
+            p = p + 8 + size;
+        } else { return DecompressError::Malformed; }
+    }
+    return;
+}
+
+struct DzFse { log: i64, sym: [512]u8, nb: [512]u8, base: [512]u16 }
+struct DzHuf { max_bits: i64, sym: [2048]u8, nb: [2048]u8 }
+struct DzBack { start: i64, len: i64, pos: i64 }
+struct DzZstd {
+    huf: DzHuf, ll: DzFse, of: DzFse, ml: DzFse,
+    has_huf: bool, has_ll: bool, has_of: bool, has_ml: bool,
+    rep: [3]i64, ll_base: [36]i64, ml_base: [53]i64,
+}
+
+const dz_ll_extra = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x01\x02\x02\x03\x03\x04\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10";
+const dz_ml_extra = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x01\x02\x02\x03\x03\x04\x04\x05\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10";
+const dz_ll_default = "\x04\x03\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x01\x01\x01\x02\x02\x02\x02\x02\x02\x02\x02\x02\x03\x02\x01\x01\x01\x01\x01\xff\xff\xff\xff";
+const dz_ml_default = "\x01\x04\x03\x02\x02\x02\x02\x02\x02\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\xff\xff\xff\xff\xff\xff\xff";
+const dz_of_default = "\x01\x01\x01\x01\x01\x01\x02\x02\x02\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\xff\xff\xff\xff\xff";
+
+fn dz_fse_new() -> DzFse { return DzFse { log: 0, sym: [512]u8{}, nb: [512]u8{}, base: [512]u16{} }; }
+
+fn dz_zstd_new() -> DzZstd {
+    var z = DzZstd {
+        huf: DzHuf { max_bits: 0, sym: [2048]u8{}, nb: [2048]u8{} },
+        ll: dz_fse_new(), of: dz_fse_new(), ml: dz_fse_new(),
+        has_huf: false, has_ll: false, has_of: false, has_ml: false,
+        rep: [3]i64{}, ll_base: [36]i64{}, ml_base: [53]i64{},
+    };
+    let lle = dz_ll_extra;
+    let mle = dz_ml_extra;
+    var acc = 0;
+    for 0..36 |c| { z.ll_base[c] = acc; acc = acc + (1 << cast<i64>(lle[c])); }
+    acc = 3;
+    for 0..53 |c| { z.ml_base[c] = acc; acc = acc + (1 << cast<i64>(mle[c])); }
+    return z;
+}
+
+fn dz_bits_at(input: []u8, start: i64, bitpos: i64, n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    var lo = bitpos;
+    var count = n;
+    var shift = 0;
+    if lo < 0 {
+        count = n + lo;
+        if count <= 0 { return 0; }
+        shift = 0 - lo;
+        lo = 0;
+    }
+    let first = lo >> 3;
+    let last = (lo + count - 1) >> 3;
+    var value = 0;
+    for first..last + 1 |k| { value = value | (cast<i64>(input[start + k]) << ((k - first) * 8)); }
+    value = (value >> (lo & 7)) & ((1 << count) - 1);
+    return value << shift;
+}
+
+fn dz_back_new(input: []u8, start: i64, len: i64) -> DecompressError!DzBack {
+    if len <= 0 { return DecompressError::Malformed; }
+    let last = cast<i64>(input[start + len - 1]);
+    if last == 0 { return DecompressError::Malformed; }
+    return DzBack { start: start, len: len, pos: (len - 1) * 8 + dz_high_bit(last) };
+}
+
+fn dz_back_read(input: []u8, var r: DzBack, n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    r.pos = r.pos - n;
+    return dz_bits_at(input, r.start, r.pos, n);
+}
+
+fn dz_fse_build(var t: DzFse, norm: [256]i64, count: i64, log: i64) -> DecompressError!void {
+    let size = 1 << log;
+    var high = size - 1;
+    var next = [256]i64{};
+    for 0..count |s| {
+        if norm[s] == -1 {
+            t.sym[high] = cast<u8>(s);
+            high = high - 1;
+            next[s] = 1;
+        } else { next[s] = norm[s]; }
+    }
+    let step = (size >> 1) + (size >> 3) + 3;
+    let mask = size - 1;
+    var pos = 0;
+    for 0..count |s| {
+        if norm[s] > 0 {
+            for 0..norm[s] |_| {
+                t.sym[pos] = cast<u8>(s);
+                pos = (pos + step) & mask;
+                while pos > high { pos = (pos + step) & mask; }
+            }
+        }
+    }
+    if pos != 0 { return DecompressError::Malformed; }
+    for 0..size |i| {
+        let s = cast<i64>(t.sym[i]);
+        let state = next[s];
+        next[s] = state + 1;
+        let nb = log - dz_high_bit(state);
+        t.nb[i] = cast<u8>(nb);
+        t.base[i] = cast<u16>((state << nb) - size);
+    }
+    t.log = log;
+    return;
+}
+
+fn dz_fse_default(var t: DzFse, table: []u8, log: i64) -> DecompressError!void {
+    var norm = [256]i64{};
+    let count = mem::len(table);
+    for 0..count |s| {
+        let v = cast<i64>(table[s]);
+        if v == 255 { norm[s] = -1; } else { norm[s] = v; }
+    }
+    try dz_fse_build(var t, norm, count, log);
+    return;
+}
+
+fn dz_fwd_bits(input: []u8, p: i64, end: i64, bitpos: i64, n: i64) -> DecompressError!i64 {
+    if p * 8 + bitpos + n > end * 8 { return DecompressError::Truncated; }
+    return dz_bits_at(input, p, bitpos, n);
+}
+
+fn dz_fse_read(input: []u8, p: i64, end: i64, max_log: i64, max_sym: i64, var t: DzFse) -> DecompressError!i64 {
+    var bitpos = 0;
+    let log = (try dz_fwd_bits(input, p, end, 0, 4)) + 5;
+    bitpos = 4;
+    if log > max_log { return DecompressError::Malformed; }
+    var remaining = 1 << log;
+    var norm = [256]i64{};
+    var sym = 0;
+    while remaining > 0 and sym <= max_sym {
+        let bits = dz_high_bit(remaining + 1) + 1;
+        var value = try dz_fwd_bits(input, p, end, bitpos, bits);
+        let lower_mask = (1 << (bits - 1)) - 1;
+        let threshold = (1 << bits) - 1 - (remaining + 1);
+        if (value & lower_mask) < threshold {
+            value = value & lower_mask;
+            bitpos = bitpos + bits - 1;
+        } else {
+            if value > lower_mask { value = value - threshold; }
+            bitpos = bitpos + bits;
+        }
+        let proba = value - 1;
+        if proba < 0 { remaining = remaining + proba; } else { remaining = remaining - proba; }
+        norm[sym] = proba;
+        sym = sym + 1;
+        if proba == 0 {
+            var repeat = try dz_fwd_bits(input, p, end, bitpos, 2);
+            bitpos = bitpos + 2;
+            while true {
+                for 0..repeat |_| {
+                    if sym <= max_sym { norm[sym] = 0; sym = sym + 1; }
+                }
+                if repeat != 3 { break; }
+                repeat = try dz_fwd_bits(input, p, end, bitpos, 2);
+                bitpos = bitpos + 2;
+            }
+        }
+    }
+    if remaining != 0 or sym > max_sym + 1 { return DecompressError::Malformed; }
+    try dz_fse_build(var t, norm, sym, log);
+    return (bitpos + 7) >> 3;
+}
+
+fn dz_fse_update(input: []u8, t: DzFse, var r: DzBack, state: i64) -> i64 {
+    return cast<i64>(t.base[state]) + dz_back_read(input, var r, cast<i64>(t.nb[state]));
+}
+
+fn dz_huf_read(input: []u8, p: i64, end: i64, var huf: DzHuf) -> DecompressError!i64 {
+    try dz_need(input, p, 1);
+    if p >= end { return DecompressError::Malformed; }
+    let header = cast<i64>(input[p]);
+    var weights = [256]i64{};
+    var nw = 0;
+    var used = 0;
+    if header < 128 {
+        if p + 1 + header > end { return DecompressError::Malformed; }
+        var t = dz_fse_new();
+        let hdr = try dz_fse_read(input, p + 1, p + 1 + header, 6, 255, var t);
+        var r = try dz_back_new(input, p + 1 + hdr, header - hdr);
+        var s1 = dz_back_read(input, var r, t.log);
+        var s2 = dz_back_read(input, var r, t.log);
+        while true {
+            if nw >= 255 { return DecompressError::Malformed; }
+            weights[nw] = cast<i64>(t.sym[s1]); nw = nw + 1;
+            s1 = dz_fse_update(input, t, var r, s1);
+            if r.pos < 0 {
+                if nw >= 255 { return DecompressError::Malformed; }
+                weights[nw] = cast<i64>(t.sym[s2]); nw = nw + 1;
+                break;
+            }
+            if nw >= 255 { return DecompressError::Malformed; }
+            weights[nw] = cast<i64>(t.sym[s2]); nw = nw + 1;
+            s2 = dz_fse_update(input, t, var r, s2);
+            if r.pos < 0 {
+                if nw >= 255 { return DecompressError::Malformed; }
+                weights[nw] = cast<i64>(t.sym[s1]); nw = nw + 1;
+                break;
+            }
+        }
+        used = 1 + header;
+    } else {
+        nw = header - 127;
+        let bytes = (nw + 1) / 2;
+        if p + 1 + bytes > end { return DecompressError::Malformed; }
+        for 0..nw |i| {
+            let b = cast<i64>(input[p + 1 + i / 2]);
+            if (i & 1) == 0 { weights[i] = b >> 4; } else { weights[i] = b & 15; }
+        }
+        used = 1 + bytes;
+    }
+    var sum = 0;
+    for 0..nw |i| {
+        if weights[i] > 11 { return DecompressError::Malformed; }
+        if weights[i] > 0 { sum = sum + (1 << (weights[i] - 1)); }
+    }
+    if sum == 0 { return DecompressError::Malformed; }
+    let max_bits = dz_high_bit(sum) + 1;
+    if max_bits > 11 { return DecompressError::Malformed; }
+    let left = (1 << max_bits) - sum;
+    if (left & (left - 1)) != 0 { return DecompressError::Malformed; }
+    weights[nw] = dz_high_bit(left) + 1;
+    let nsym = nw + 1;
+    var bits = [256]i64{};
+    var rank_count = [16]i64{};
+    for 0..nsym |i| {
+        if weights[i] > 0 { bits[i] = max_bits + 1 - weights[i]; } else { bits[i] = 0; }
+        rank_count[bits[i]] = rank_count[bits[i]] + 1;
+    }
+    var rank_idx = [16]i64{};
+    rank_idx[max_bits] = 0;
+    var i = max_bits;
+    while i >= 1 {
+        rank_idx[i - 1] = rank_idx[i] + rank_count[i] * (1 << (max_bits - i));
+        for rank_idx[i]..rank_idx[i - 1] |k| { huf.nb[k] = cast<u8>(i); }
+        i = i - 1;
+    }
+    if rank_idx[0] != (1 << max_bits) { return DecompressError::Malformed; }
+    for 0..nsym |s| {
+        if bits[s] != 0 {
+            let code = rank_idx[bits[s]];
+            let width = 1 << (max_bits - bits[s]);
+            for code..code + width |k| { huf.sym[k] = cast<u8>(s); }
+            rank_idx[bits[s]] = code + width;
+        }
+    }
+    huf.max_bits = max_bits;
+    return used;
+}
+
+fn dz_huf_stream(a: Allocator, input: []u8, start: i64, len: i64, huf: DzHuf, count: i64, var lits: string::String) -> DecompressFailure!void {
+    var r = try dz_back_new(input, start, len);
+    let max_bits = huf.max_bits;
+    let mask = (1 << max_bits) - 1;
+    var state = dz_back_read(input, var r, max_bits);
+    var buf = [256]u8{};
+    var filled = 0;
+    for 0..count |_| {
+        buf[filled] = huf.sym[state];
+        filled = filled + 1;
+        if filled == 256 { try lits.append_bytes_alloc(a, buf.as_bytes()); filled = 0; }
+        let nb = cast<i64>(huf.nb[state]);
+        state = ((state << nb) + dz_back_read(input, var r, nb)) & mask;
+    }
+    if filled > 0 {
+        let bytes = buf.as_bytes();
+        try lits.append_bytes_alloc(a, bytes[0..filled]);
+    }
+    if r.pos != 0 - max_bits { return DecompressError::Malformed; }
+    return;
+}
+
+fn dz_literals(a: Allocator, input: []u8, start: i64, end: i64, var z: DzZstd, var lits: string::String) -> DecompressFailure!i64 {
+    var p = start;
+    if p >= end { return DecompressError::Malformed; }
+    let b0 = cast<i64>(input[p]);
+    let kind = b0 & 3;
+    let sf = (b0 >> 2) & 3;
+    lits.clear();
+    if kind == 0 or kind == 1 {
+        var regen = 0;
+        if sf == 0 or sf == 2 { regen = b0 >> 3; p = p + 1; }
+        else if sf == 1 {
+            if p + 2 > end { return DecompressError::Malformed; }
+            regen = (b0 >> 4) + (cast<i64>(input[p + 1]) << 4); p = p + 2;
+        } else {
+            if p + 3 > end { return DecompressError::Malformed; }
+            regen = (b0 >> 4) + (cast<i64>(input[p + 1]) << 4) + (cast<i64>(input[p + 2]) << 12); p = p + 3;
+        }
+        if regen > 131072 { return DecompressError::Malformed; }
+        if kind == 0 {
+            if p + regen > end { return DecompressError::Malformed; }
+            try lits.append_bytes_alloc(a, input[p..p + regen]);
+            return p + regen;
+        }
+        if p + 1 > end { return DecompressError::Malformed; }
+        var fill = [256]u8{};
+        for 0..256 |k| { fill[k] = input[p]; }
+        var left = regen;
+        while left > 0 {
+            var chunk = left;
+            if chunk > 256 { chunk = 256; }
+            let bytes = fill.as_bytes();
+            try lits.append_bytes_alloc(a, bytes[0..chunk]);
+            left = left - chunk;
+        }
+        return p + 1;
+    }
+    var regen = 0;
+    var comp = 0;
+    var streams = 4;
+    if sf == 0 or sf == 1 {
+        if p + 3 > end { return DecompressError::Malformed; }
+        let v = dz_le24(input, p);
+        regen = (v >> 4) & 0x3FF; comp = (v >> 14) & 0x3FF; p = p + 3;
+        if sf == 0 { streams = 1; }
+    } else if sf == 2 {
+        if p + 4 > end { return DecompressError::Malformed; }
+        let v = dz_le32(input, p);
+        regen = (v >> 4) & 0x3FFF; comp = (v >> 18) & 0x3FFF; p = p + 4;
+    } else {
+        if p + 5 > end { return DecompressError::Malformed; }
+        let v = dz_le32(input, p) | (cast<i64>(input[p + 4]) << 32);
+        regen = (v >> 4) & 0x3FFFF; comp = (v >> 22) & 0x3FFFF; p = p + 5;
+    }
+    if regen > 131072 or p + comp > end { return DecompressError::Malformed; }
+    let send = p + comp;
+    var q = p;
+    if kind == 2 {
+        q = p + (try dz_huf_read(input, p, send, var z.huf));
+        z.has_huf = true;
+    } else if !z.has_huf { return DecompressError::Malformed; }
+    if streams == 1 {
+        try dz_huf_stream(a, input, q, send - q, z.huf, regen, var lits);
+    } else {
+        if q + 6 > send { return DecompressError::Malformed; }
+        let s1 = dz_le16(input, q);
+        let s2 = dz_le16(input, q + 2);
+        let s3 = dz_le16(input, q + 4);
+        let s4 = send - q - 6 - s1 - s2 - s3;
+        if s4 < 0 { return DecompressError::Malformed; }
+        let seg = (regen + 3) / 4;
+        let last = regen - 3 * seg;
+        if last < 0 { return DecompressError::Malformed; }
+        var at = q + 6;
+        try dz_huf_stream(a, input, at, s1, z.huf, seg, var lits); at = at + s1;
+        try dz_huf_stream(a, input, at, s2, z.huf, seg, var lits); at = at + s2;
+        try dz_huf_stream(a, input, at, s3, z.huf, seg, var lits); at = at + s3;
+        try dz_huf_stream(a, input, at, s4, z.huf, last, var lits);
+    }
+    return send;
+}
+
+fn dz_seq_table(input: []u8, p: i64, end: i64, mode: i64, var t: DzFse, has: bool, max_sym: i64, max_log: i64, defaults: []u8, default_log: i64) -> DecompressError!i64 {
+    if mode == 0 { try dz_fse_default(var t, defaults, default_log); return p; }
+    if mode == 1 {
+        if p >= end { return DecompressError::Malformed; }
+        let s = cast<i64>(input[p]);
+        if s > max_sym { return DecompressError::Malformed; }
+        t.log = 0; t.sym[0] = cast<u8>(s); t.nb[0] = 0; t.base[0] = 0;
+        return p + 1;
+    }
+    if mode == 2 { return p + (try dz_fse_read(input, p, end, max_log, max_sym, var t)); }
+    if !has { return DecompressError::Malformed; }
+    return p;
+}
+
+fn dz_sequences(a: Allocator, input: []u8, start: i64, end: i64, var z: DzZstd, lits: string::String, var out: string::String, frame_base: i64) -> DecompressFailure!void {
+    var p = start;
+    if p >= end { return DecompressError::Malformed; }
+    let b0 = cast<i64>(input[p]);
+    var nseq = 0;
+    if b0 < 128 { nseq = b0; p = p + 1; }
+    else if b0 < 255 {
+        if p + 2 > end { return DecompressError::Malformed; }
+        nseq = ((b0 - 128) << 8) + cast<i64>(input[p + 1]); p = p + 2;
+    } else {
+        if p + 3 > end { return DecompressError::Malformed; }
+        nseq = cast<i64>(input[p + 1]) + (cast<i64>(input[p + 2]) << 8) + 0x7F00; p = p + 3;
+    }
+    let lit_bytes = lits.as_bytes();
+    let lit_total = lits.len();
+    if nseq == 0 {
+        if p != end { return DecompressError::Malformed; }
+        try out.append_bytes_alloc(a, lit_bytes);
+        return;
+    }
+    if p >= end { return DecompressError::Malformed; }
+    let modes = cast<i64>(input[p]);
+    p = p + 1;
+    if (modes & 3) != 0 { return DecompressError::Malformed; }
+    p = try dz_seq_table(input, p, end, modes >> 6, var z.ll, z.has_ll, 35, 9, dz_ll_default, 6);
+    z.has_ll = true;
+    p = try dz_seq_table(input, p, end, (modes >> 4) & 3, var z.of, z.has_of, 31, 8, dz_of_default, 5);
+    z.has_of = true;
+    p = try dz_seq_table(input, p, end, (modes >> 2) & 3, var z.ml, z.has_ml, 52, 9, dz_ml_default, 6);
+    z.has_ml = true;
+    var r = try dz_back_new(input, p, end - p);
+    var ll_state = dz_back_read(input, var r, z.ll.log);
+    var of_state = dz_back_read(input, var r, z.of.log);
+    var ml_state = dz_back_read(input, var r, z.ml.log);
+    let lle = dz_ll_extra;
+    let mle = dz_ml_extra;
+    var lit_pos = 0;
+    for 0..nseq |i| {
+        let of_code = cast<i64>(z.of.sym[of_state]);
+        let ll_code = cast<i64>(z.ll.sym[ll_state]);
+        let ml_code = cast<i64>(z.ml.sym[ml_state]);
+        if ll_code > 35 or ml_code > 52 or of_code > 31 { return DecompressError::Malformed; }
+        let offset_value = (1 << of_code) + dz_back_read(input, var r, of_code);
+        let match_len = z.ml_base[ml_code] + dz_back_read(input, var r, cast<i64>(mle[ml_code]));
+        let lit_len = z.ll_base[ll_code] + dz_back_read(input, var r, cast<i64>(lle[ll_code]));
+        if i != nseq - 1 {
+            ll_state = dz_fse_update(input, z.ll, var r, ll_state);
+            ml_state = dz_fse_update(input, z.ml, var r, ml_state);
+            of_state = dz_fse_update(input, z.of, var r, of_state);
+        }
+        if lit_pos + lit_len > lit_total { return DecompressError::Malformed; }
+        if lit_len > 0 { try out.append_bytes_alloc(a, lit_bytes[lit_pos..lit_pos + lit_len]); }
+        lit_pos = lit_pos + lit_len;
+        var offset = 0;
+        if offset_value > 3 {
+            offset = offset_value - 3;
+            z.rep[2] = z.rep[1]; z.rep[1] = z.rep[0]; z.rep[0] = offset;
+        } else {
+            var index = offset_value - 1;
+            if lit_len == 0 { index = index + 1; }
+            if index == 0 { offset = z.rep[0]; }
+            else {
+                if index < 3 { offset = z.rep[index]; } else { offset = z.rep[0] - 1; }
+                if index > 1 { z.rep[2] = z.rep[1]; }
+                z.rep[1] = z.rep[0];
+                z.rep[0] = offset;
+            }
+        }
+        if offset <= 0 or offset > out.len() - frame_base { return DecompressError::Malformed; }
+        try dz_copy_back(a, var out, offset, match_len);
+    }
+    if r.pos != 0 { return DecompressError::Malformed; }
+    if lit_pos < lit_total { try out.append_bytes_alloc(a, lit_bytes[lit_pos..lit_total]); }
+    return;
+}
+
+fn dz_append_repeat(a: Allocator, var out: string::String, value: u8, count: i64) -> mem::Error!void {
+    var fill = [1024]u8{};
+    for 0..1024 |k| { fill[k] = value; }
+    var left = count;
+    while left > 0 {
+        var chunk = left;
+        if chunk > 1024 { chunk = 1024; }
+        let bytes = fill.as_bytes();
+        try out.append_bytes_alloc(a, bytes[0..chunk]);
+        left = left - chunk;
+    }
+    return;
+}
+
+fn dz_zstd_frame(a: Allocator, input: []u8, start: i64, var out: string::String, base: i64, limit: i64, var z: DzZstd, var lits: string::String) -> DecompressFailure!i64 {
+    try dz_need(input, start, 6);
+    let fhd = cast<i64>(input[start + 4]);
+    let fcs_flag = fhd >> 6;
+    let single = (fhd & 0x20) != 0;
+    let checksum = (fhd & 0x04) != 0;
+    let dict_flag = fhd & 3;
+    if (fhd & 0x08) != 0 { return DecompressError::Malformed; }
+    var q = start + 5;
+    if !single { q = q + 1; }
+    var dict_bytes = dict_flag;
+    if dict_flag == 3 { dict_bytes = 4; }
+    try dz_need(input, q, dict_bytes);
+    var dict_id = 0;
+    for 0..dict_bytes |k| { dict_id = dict_id | (cast<i64>(input[q + k]) << (8 * k)); }
+    if dict_id != 0 { return DecompressError::Unsupported; }
+    q = q + dict_bytes;
+    var fcs_bytes = 0;
+    if fcs_flag == 0 { if single { fcs_bytes = 1; } }
+    else if fcs_flag == 1 { fcs_bytes = 2; }
+    else if fcs_flag == 2 { fcs_bytes = 4; }
+    else { fcs_bytes = 8; }
+    try dz_need(input, q, fcs_bytes);
+    var content_size = -1;
+    if fcs_bytes == 1 { content_size = cast<i64>(input[q]); }
+    else if fcs_bytes == 2 { content_size = dz_le16(input, q) + 256; }
+    else if fcs_bytes == 4 { content_size = dz_le32(input, q); }
+    else if fcs_bytes == 8 {
+        let declared = dz_le64(input, q);
+        if declared <= 0x7FFFFFFFFFFFFFFF { content_size = cast<i64>(declared); }
+    }
+    q = q + fcs_bytes;
+    let frame_base = out.len();
+    z.rep[0] = 1; z.rep[1] = 4; z.rep[2] = 8;
+    z.has_huf = false; z.has_ll = false; z.has_of = false; z.has_ml = false;
+    while true {
+        try dz_need(input, q, 3);
+        let h = dz_le24(input, q);
+        q = q + 3;
+        let last = (h & 1) != 0;
+        let btype = (h >> 1) & 3;
+        let size = h >> 3;
+        if size > 131072 { return DecompressError::Malformed; }
+        if btype == 0 {
+            try dz_need(input, q, size);
+            try out.append_bytes_alloc(a, input[q..q + size]);
+            q = q + size;
+        } else if btype == 1 {
+            try dz_need(input, q, 1);
+            try dz_append_repeat(a, var out, input[q], size);
+            q = q + 1;
+        } else if btype == 2 {
+            try dz_need(input, q, size);
+            let lend = try dz_literals(a, input, q, q + size, var z, var lits);
+            try dz_sequences(a, input, lend, q + size, var z, lits, var out, frame_base);
+            q = q + size;
+        } else { return DecompressError::Malformed; }
+        try dz_limit(out, base, limit);
+        if last { break; }
+    }
+    if checksum {
+        try dz_need(input, q, 4);
+        let digest = dz_out_xxh64(out, frame_base);
+        if cast<i64>(digest & 0xFFFFFFFF) != dz_le32(input, q) { return DecompressError::ChecksumMismatch; }
+        q = q + 4;
+    }
+    if content_size >= 0 and out.len() - frame_base != content_size { return DecompressError::Malformed; }
+    return q;
+}
+
+fn dz_zstd(a: Allocator, input: []u8, var out: string::String, base: i64, limit: i64) -> DecompressFailure!void {
+    let n = mem::len(input);
+    if n == 0 { return DecompressError::Truncated; }
+    var z = dz_zstd_new();
+    var lits = string::new_alloc(a);
+    defer lits.deinit(a);
+    var p = 0;
+    while p < n {
+        try dz_need(input, p, 4);
+        let magic = dz_le32(input, p);
+        if magic == 0xFD2FB528 { p = try dz_zstd_frame(a, input, p, var out, base, limit, var z, var lits); }
+        else if magic >= 0x184D2A50 and magic <= 0x184D2A5F {
+            try dz_need(input, p, 8);
+            let size = dz_le32(input, p + 4);
+            try dz_need(input, p + 8, size);
+            p = p + 8 + size;
+        } else { return DecompressError::Malformed; }
+    }
+    return;
+}
+
+struct DzBits { pos: i64, end: i64 }
+struct DzBzTable { min_len: i64, max_len: i64, count: [24]i64, first: [24]i64, index: [24]i64, perm: [258]i64 }
+
+fn dz_be_bits(input: []u8, var r: DzBits, n: i64) -> DecompressError!i64 {
+    if r.pos + n > r.end * 8 { return DecompressError::Truncated; }
+    var value = 0;
+    var left = n;
+    while left > 0 {
+        let byte = cast<i64>(input[r.pos >> 3]);
+        let offset = r.pos & 7;
+        var take = 8 - offset;
+        if take > left { take = left; }
+        let part = (byte >> (8 - offset - take)) & ((1 << take) - 1);
+        value = (value << take) | part;
+        r.pos = r.pos + take;
+        left = left - take;
+    }
+    return value;
+}
+
+fn dz_crc32_be_table(var table: [256]u32) -> void {
+    for 0..256 |i| {
+        var c = cast<u32>(i) << 24;
+        for 0..8 |_| {
+            if (c & 0x80000000) != 0 { c = (c << 1) ^ 0x04C11DB7; } else { c = c << 1; }
+        }
+        table[i] = c;
+    }
+    return;
+}
+
+fn dz_bz_table_new() -> DzBzTable {
+    return DzBzTable { min_len: 0, max_len: 0, count: [24]i64{}, first: [24]i64{}, index: [24]i64{}, perm: [258]i64{} };
+}
+
+fn dz_bz_build(var t: DzBzTable, lengths: [258]i64, alpha: i64) -> DecompressError!void {
+    var min_len = 32;
+    var max_len = 0;
+    for 0..24 |l| { t.count[l] = 0; }
+    for 0..alpha |s| {
+        let l = lengths[s];
+        if l < min_len { min_len = l; }
+        if l > max_len { max_len = l; }
+        t.count[l] = t.count[l] + 1;
+    }
+    var pp = 0;
+    var code = 0;
+    for min_len..max_len + 1 |l| {
+        t.first[l] = code;
+        t.index[l] = pp;
+        for 0..alpha |s| { if lengths[s] == l { t.perm[pp] = s; pp = pp + 1; } }
+        code = (code + t.count[l]) << 1;
+    }
+    t.min_len = min_len;
+    t.max_len = max_len;
+    return;
+}
+
+fn dz_bz_symbol(input: []u8, var r: DzBits, t: DzBzTable) -> DecompressError!i64 {
+    var len = t.min_len;
+    var code = try dz_be_bits(input, var r, len);
+    while true {
+        let delta = code - t.first[len];
+        if delta >= 0 and delta < t.count[len] { return t.perm[t.index[len] + delta]; }
+        len = len + 1;
+        if len > t.max_len { return DecompressError::Malformed; }
+        code = (code << 1) | (try dz_be_bits(input, var r, 1));
+    }
+    return DecompressError::Malformed;
+}
+
+fn dz_bz_block(a: Allocator, input: []u8, var r: DzBits, var out: string::String, var tt: []u32, block_max: i64, crc_table: [256]u32, base: i64, limit: i64) -> DecompressFailure!u32 {
+    let want = cast<u32>(try dz_be_bits(input, var r, 32));
+    if (try dz_be_bits(input, var r, 1)) != 0 { return DecompressError::Unsupported; }
+    let orig = try dz_be_bits(input, var r, 24);
+    let used16 = try dz_be_bits(input, var r, 16);
+    var seq = [256]u8{};
+    var in_use = 0;
+    for 0..16 |i| {
+        if (used16 & (0x8000 >> i)) != 0 {
+            let bits = try dz_be_bits(input, var r, 16);
+            for 0..16 |j| {
+                if (bits & (0x8000 >> j)) != 0 { seq[in_use] = cast<u8>(i * 16 + j); in_use = in_use + 1; }
+            }
+        }
+    }
+    if in_use == 0 { return DecompressError::Malformed; }
+    let alpha = in_use + 2;
+    let groups = try dz_be_bits(input, var r, 3);
+    if groups < 2 or groups > 6 { return DecompressError::Malformed; }
+    let selectors = try dz_be_bits(input, var r, 15);
+    if selectors < 1 { return DecompressError::Malformed; }
+    var selector = [18002]u8{};
+    var mtf_groups = [6]u8{};
+    for 0..groups |g| { mtf_groups[g] = cast<u8>(g); }
+    for 0..selectors |i| {
+        var j = 0;
+        while (try dz_be_bits(input, var r, 1)) == 1 {
+            j = j + 1;
+            if j >= groups { return DecompressError::Malformed; }
+        }
+        let v = mtf_groups[j];
+        var k = j;
+        while k > 0 { mtf_groups[k] = mtf_groups[k - 1]; k = k - 1; }
+        mtf_groups[0] = v;
+        if i < 18002 { selector[i] = v; }
+    }
+    var used_selectors = selectors;
+    if used_selectors > 18001 { used_selectors = 18001; }
+    var tables = [6]DzBzTable{ dz_bz_table_new(), dz_bz_table_new(), dz_bz_table_new(), dz_bz_table_new(), dz_bz_table_new(), dz_bz_table_new() };
+    for 0..groups |g| {
+        var lengths = [258]i64{};
+        var cur = try dz_be_bits(input, var r, 5);
+        for 0..alpha |s| {
+            while true {
+                if cur < 1 or cur > 20 { return DecompressError::Malformed; }
+                if (try dz_be_bits(input, var r, 1)) == 0 { break; }
+                if (try dz_be_bits(input, var r, 1)) == 0 { cur = cur + 1; } else { cur = cur - 1; }
+            }
+            lengths[s] = cur;
+        }
+        var built = dz_bz_table_new();
+        try dz_bz_build(var built, lengths, alpha);
+        tables[g] = built;
+    }
+    var mtf = [256]u8{};
+    for 0..256 |i| { mtf[i] = cast<u8>(i); }
+    var counts = [256]i64{};
+    let eob = in_use + 1;
+    var group = -1;
+    var group_left = 0;
+    var table_id = 0;
+    var nblock = 0;
+    var run = 0;
+    var run_weight = 1;
+    while true {
+        if group_left == 0 {
+            group = group + 1;
+            if group >= used_selectors { return DecompressError::Malformed; }
+            group_left = 50;
+            table_id = cast<i64>(selector[group]);
+        }
+        group_left = group_left - 1;
+        let sym = try dz_bz_symbol(input, var r, tables[table_id]);
+        if sym <= 1 {
+            if run_weight >= 0x200000 { return DecompressError::Malformed; }
+            run = run + (sym + 1) * run_weight;
+            run_weight = run_weight << 1;
+            continue;
+        }
+        if run > 0 {
+            let value = cast<i64>(seq[cast<i64>(mtf[0])]);
+            if nblock + run > block_max { return DecompressError::Malformed; }
+            counts[value] = counts[value] + run;
+            for 0..run |_| { tt[nblock] = cast<u32>(value); nblock = nblock + 1; }
+            run = 0;
+            run_weight = 1;
+        }
+        if sym == eob { break; }
+        let index = sym - 1;
+        let v = mtf[index];
+        var k = index;
+        while k > 0 { mtf[k] = mtf[k - 1]; k = k - 1; }
+        mtf[0] = v;
+        let value = cast<i64>(seq[cast<i64>(v)]);
+        if nblock >= block_max { return DecompressError::Malformed; }
+        counts[value] = counts[value] + 1;
+        tt[nblock] = cast<u32>(value);
+        nblock = nblock + 1;
+    }
+    if orig >= nblock { return DecompressError::Malformed; }
+    var cf = [256]i64{};
+    var sum = 0;
+    for 0..256 |i| { cf[i] = sum; sum = sum + counts[i]; }
+    for 0..nblock |i| {
+        let uc = cast<i64>(tt[i] & 0xFF);
+        let slot = cf[uc];
+        tt[slot] = tt[slot] | (cast<u32>(i) << 8);
+        cf[uc] = slot + 1;
+    }
+    var pos = cast<i64>(tt[orig] >> 8);
+    var crc: u32 = 0xFFFFFFFF;
+    var buf = [4096]u8{};
+    var filled = 0;
+    var last = -1;
+    var same = 0;
+    for 0..nblock |_| {
+        let entry = tt[pos];
+        let ch = cast<i64>(entry & 0xFF);
+        pos = cast<i64>(entry >> 8);
+        var copies = 1;
+        var value = ch;
+        if same == 4 {
+            copies = ch;
+            value = last;
+            same = 0;
+        } else {
+            if ch == last { same = same + 1; } else { same = 1; last = ch; }
+        }
+        for 0..copies |_| {
+            buf[filled] = cast<u8>(value);
+            crc = (crc << 8) ^ crc_table[cast<i64>((crc >> 24) ^ cast<u32>(value))];
+            filled = filled + 1;
+            if filled == 4096 {
+                try out.append_bytes_alloc(a, buf.as_bytes());
+                filled = 0;
+                try dz_limit(out, base, limit);
+            }
+        }
+    }
+    if filled > 0 {
+        let bytes = buf.as_bytes();
+        try out.append_bytes_alloc(a, bytes[0..filled]);
+    }
+    try dz_limit(out, base, limit);
+    crc = crc ^ 0xFFFFFFFF;
+    if crc != want { return DecompressError::ChecksumMismatch; }
+    return crc;
+}
+
+fn dz_bzip2(a: Allocator, input: []u8, var out: string::String, base: i64, limit: i64) -> DecompressFailure!void {
+    let n = mem::len(input);
+    if n == 0 { return DecompressError::Truncated; }
+    var crc_table = [256]u32{};
+    dz_crc32_be_table(var crc_table);
+    var store = array::new_alloc<u32>(a);
+    defer store.deinit(a);
+    var p = 0;
+    while p < n {
+        try dz_need(input, p, 4);
+        if input[p] != 'B' or input[p + 1] != 'Z' or input[p + 2] != 'h' or input[p + 3] < '1' or input[p + 3] > '9' { return DecompressError::Malformed; }
+        let block_max = cast<i64>(input[p + 3] - '0') * 100000;
+        while store.len() < block_max { try store.push_alloc(a, 0); }
+        var r = DzBits { pos: (p + 4) * 8, end: n };
+        var combined: u32 = 0;
+        while true {
+            let hi = try dz_be_bits(input, var r, 24);
+            let lo = try dz_be_bits(input, var r, 24);
+            if hi == 0x314159 and lo == 0x265359 {
+                var tt = store.as_mut_slice();
+                let crc = try dz_bz_block(a, input, var r, var out, var tt, block_max, crc_table, base, limit);
+                combined = ((combined << 1) | (combined >> 31)) ^ crc;
+            } else if hi == 0x177245 and lo == 0x385090 {
+                let want = cast<u32>(try dz_be_bits(input, var r, 32));
+                if want != combined { return DecompressError::ChecksumMismatch; }
+                break;
+            } else { return DecompressError::Malformed; }
+        }
+        p = (r.pos + 7) >> 3;
+    }
+    return;
+}
+
+struct DzLzma {
+    probs: [14400]u16, lc: i64, lp: i64, pb: i64, state: i64,
+    rep0: i64, rep1: i64, rep2: i64, rep3: i64,
+    range: i64, code: i64, at: i64, end: i64, dict_start: i64,
+}
+
+const dz_lz_is_match = 0;
+const dz_lz_is_rep = 192;
+const dz_lz_is_rep_g0 = 204;
+const dz_lz_is_rep_g1 = 216;
+const dz_lz_is_rep_g2 = 228;
+const dz_lz_is_rep0_long = 240;
+const dz_lz_pos_slot = 432;
+const dz_lz_spec_pos = 688;
+const dz_lz_align = 802;
+const dz_lz_len = 818;
+const dz_lz_rep_len = 1332;
+const dz_lz_literal = 1846;
+
+fn dz_lzma_new() -> DzLzma {
+    return DzLzma {
+        probs: [14400]u16{}, lc: 0, lp: 0, pb: 0, state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0,
+        range: 0, code: 0, at: 0, end: 0, dict_start: 0,
+    };
+}
+
+fn dz_lzma_reset(var z: DzLzma) -> void {
+    let count = dz_lz_literal + (0x300 << (z.lc + z.lp));
+    for 0..count |i| { z.probs[i] = 1024; }
+    z.state = 0; z.rep0 = 0; z.rep1 = 0; z.rep2 = 0; z.rep3 = 0;
+    return;
+}
+
+fn dz_rc_init(input: []u8, var z: DzLzma, start: i64, end: i64) -> DecompressError!void {
+    if start + 5 > end { return DecompressError::Malformed; }
+    if input[start] != 0 { return DecompressError::Malformed; }
+    z.code = (cast<i64>(input[start + 1]) << 24) | (cast<i64>(input[start + 2]) << 16) | (cast<i64>(input[start + 3]) << 8) | cast<i64>(input[start + 4]);
+    z.range = 0xFFFFFFFF;
+    z.at = start + 5;
+    z.end = end;
+    if z.code == z.range { return DecompressError::Malformed; }
+    return;
+}
+
+fn dz_rc_norm(input: []u8, var z: DzLzma) -> DecompressError!void {
+    if z.range < 0x1000000 {
+        if z.at >= z.end { return DecompressError::Malformed; }
+        z.range = (z.range << 8) & 0xFFFFFFFF;
+        z.code = ((z.code << 8) & 0xFFFFFFFF) | cast<i64>(input[z.at]);
+        z.at = z.at + 1;
+    }
+    return;
+}
+
+fn dz_rc_bit(input: []u8, var z: DzLzma, index: i64) -> DecompressError!i64 {
+    let prob = cast<i64>(z.probs[index]);
+    let bound = (z.range >> 11) * prob;
+    var bit = 0;
+    if z.code < bound {
+        z.range = bound;
+        z.probs[index] = cast<u16>(prob + ((2048 - prob) >> 5));
+    } else {
+        z.range = z.range - bound;
+        z.code = z.code - bound;
+        z.probs[index] = cast<u16>(prob - (prob >> 5));
+        bit = 1;
+    }
+    try dz_rc_norm(input, var z);
+    return bit;
+}
+
+fn dz_rc_direct(input: []u8, var z: DzLzma, count: i64) -> DecompressError!i64 {
+    var result = 0;
+    for 0..count |_| {
+        z.range = z.range >> 1;
+        var bit = 0;
+        if z.code >= z.range { z.code = z.code - z.range; bit = 1; }
+        result = (result << 1) | bit;
+        try dz_rc_norm(input, var z);
+    }
+    return result;
+}
+
+fn dz_rc_tree(input: []u8, var z: DzLzma, base: i64, bits: i64) -> DecompressError!i64 {
+    var m = 1;
+    for 0..bits |_| { m = (m << 1) + (try dz_rc_bit(input, var z, base + m)); }
+    return m - (1 << bits);
+}
+
+fn dz_rc_reverse(input: []u8, var z: DzLzma, base: i64, bits: i64) -> DecompressError!i64 {
+    var m = 1;
+    var symbol = 0;
+    for 0..bits |i| {
+        let bit = try dz_rc_bit(input, var z, base + m);
+        m = (m << 1) + bit;
+        symbol = symbol | (bit << i);
+    }
+    return symbol;
+}
+
+fn dz_lzma_len(input: []u8, var z: DzLzma, base: i64, pos_state: i64) -> DecompressError!i64 {
+    if (try dz_rc_bit(input, var z, base)) == 0 { return dz_rc_tree(input, var z, base + 2 + pos_state * 8, 3); }
+    if (try dz_rc_bit(input, var z, base + 1)) == 0 { return 8 + (try dz_rc_tree(input, var z, base + 130 + pos_state * 8, 3)); }
+    return 16 + (try dz_rc_tree(input, var z, base + 258, 8));
+}
+
+fn dz_lzma_distance(input: []u8, var z: DzLzma, len: i64) -> DecompressError!i64 {
+    var len_state = len;
+    if len_state > 3 { len_state = 3; }
+    let slot = try dz_rc_tree(input, var z, dz_lz_pos_slot + len_state * 64, 6);
+    if slot < 4 { return slot; }
+    let direct = (slot >> 1) - 1;
+    var dist = (2 | (slot & 1)) << direct;
+    if slot < 14 { return dist + (try dz_rc_reverse(input, var z, dz_lz_spec_pos + dist - slot, direct)); }
+    dist = dist + ((try dz_rc_direct(input, var z, direct - 4)) << 4);
+    return dist + (try dz_rc_reverse(input, var z, dz_lz_align, 4));
+}
+
+fn dz_out_byte(out: string::String, at: i64) -> i64 {
+    let view = out.as_bytes();
+    return cast<i64>(view[at]);
+}
+
+fn dz_lzma_chunk(a: Allocator, input: []u8, var z: DzLzma, var out: string::String, unpacked: i64) -> DecompressFailure!void {
+    let target = out.len() + unpacked;
+    let pb_mask = (1 << z.pb) - 1;
+    let lp_mask = (1 << z.lp) - 1;
+    while out.len() < target {
+        let pos = out.len() - z.dict_start;
+        let pos_state = pos & pb_mask;
+        let state = z.state;
+        if (try dz_rc_bit(input, var z, dz_lz_is_match + (state << 4) + pos_state)) == 0 {
+            var prev = 0;
+            if pos > 0 { prev = dz_out_byte(out, out.len() - 1); }
+            let lit = dz_lz_literal + 0x300 * (((pos & lp_mask) << z.lc) + (prev >> (8 - z.lc)));
+            var symbol = 1;
+            if state >= 7 {
+                if z.rep0 >= pos { return DecompressError::Malformed; }
+                var match_byte = dz_out_byte(out, out.len() - z.rep0 - 1);
+                while symbol < 0x100 {
+                    let match_bit = (match_byte >> 7) & 1;
+                    match_byte = match_byte << 1;
+                    let bit = try dz_rc_bit(input, var z, lit + ((1 + match_bit) << 8) + symbol);
+                    symbol = (symbol << 1) | bit;
+                    if match_bit != bit { break; }
+                }
+            }
+            while symbol < 0x100 { symbol = (symbol << 1) | (try dz_rc_bit(input, var z, lit + symbol)); }
+            try out.append_byte_alloc(a, cast<u8>(symbol - 0x100));
+            if state < 4 { z.state = 0; } else if state < 10 { z.state = state - 3; } else { z.state = state - 6; }
+            continue;
+        }
+        var len = 0;
+        if (try dz_rc_bit(input, var z, dz_lz_is_rep + state)) == 1 {
+            if pos == 0 { return DecompressError::Malformed; }
+            if (try dz_rc_bit(input, var z, dz_lz_is_rep_g0 + state)) == 0 {
+                if (try dz_rc_bit(input, var z, dz_lz_is_rep0_long + (state << 4) + pos_state)) == 0 {
+                    if state < 7 { z.state = 9; } else { z.state = 11; }
+                    if z.rep0 >= pos { return DecompressError::Malformed; }
+                    try out.append_byte_alloc(a, cast<u8>(dz_out_byte(out, out.len() - z.rep0 - 1)));
+                    continue;
+                }
+            } else {
+                var dist = 0;
+                if (try dz_rc_bit(input, var z, dz_lz_is_rep_g1 + state)) == 0 { dist = z.rep1; }
+                else {
+                    if (try dz_rc_bit(input, var z, dz_lz_is_rep_g2 + state)) == 0 { dist = z.rep2; }
+                    else { dist = z.rep3; z.rep3 = z.rep2; }
+                    z.rep2 = z.rep1;
+                }
+                z.rep1 = z.rep0;
+                z.rep0 = dist;
+            }
+            len = try dz_lzma_len(input, var z, dz_lz_rep_len, pos_state);
+            if state < 7 { z.state = 8; } else { z.state = 11; }
+        } else {
+            z.rep3 = z.rep2; z.rep2 = z.rep1; z.rep1 = z.rep0;
+            len = try dz_lzma_len(input, var z, dz_lz_len, pos_state);
+            if state < 7 { z.state = 7; } else { z.state = 10; }
+            z.rep0 = try dz_lzma_distance(input, var z, len);
+            if z.rep0 == 0xFFFFFFFF { return DecompressError::Malformed; }
+        }
+        let length = len + 2;
+        if z.rep0 >= pos or out.len() + length > target { return DecompressError::Malformed; }
+        try dz_copy_back(a, var out, z.rep0 + 1, length);
+    }
+    return;
+}
+
+fn dz_lzma2(a: Allocator, input: []u8, start: i64, end: i64, var out: string::String, base: i64, limit: i64) -> DecompressFailure!i64 {
+    var z = dz_lzma_new();
+    var p = start;
+    var need_dict = true;
+    var need_props = true;
+    while true {
+        if p >= end { return DecompressError::Truncated; }
+        let control = cast<i64>(input[p]);
+        p = p + 1;
+        if control == 0 { break; }
+        if control == 1 or control == 2 {
+            if control == 1 { z.dict_start = out.len(); need_dict = false; } else if need_dict { return DecompressError::Malformed; }
+            if p + 2 > end { return DecompressError::Truncated; }
+            let size = dz_be16(input, p) + 1;
+            p = p + 2;
+            if p + size > end { return DecompressError::Truncated; }
+            try out.append_bytes_alloc(a, input[p..p + size]);
+            p = p + size;
+            try dz_limit(out, base, limit);
+            continue;
+        }
+        if control < 0x80 { return DecompressError::Malformed; }
+        if p + 4 > end { return DecompressError::Truncated; }
+        let unpacked = ((control & 0x1F) << 16) + dz_be16(input, p) + 1;
+        let packed = dz_be16(input, p + 2) + 1;
+        p = p + 4;
+        let mode = (control >> 5) & 3;
+        if mode == 3 { z.dict_start = out.len(); need_dict = false; } else if need_dict { return DecompressError::Malformed; }
+        if mode >= 2 {
+            if p >= end { return DecompressError::Truncated; }
+            var props = cast<i64>(input[p]);
+            p = p + 1;
+            if props > 224 { return DecompressError::Malformed; }
+            z.lc = props % 9; props = props / 9;
+            z.lp = props % 5; z.pb = props / 5;
+            if z.lc + z.lp > 4 { return DecompressError::Malformed; }
+            need_props = false;
+        } else if need_props { return DecompressError::Malformed; }
+        if mode >= 1 { dz_lzma_reset(var z); }
+        if p + packed > end { return DecompressError::Truncated; }
+        try dz_rc_init(input, var z, p, p + packed);
+        try dz_lzma_chunk(a, input, var z, var out, unpacked);
+        if z.at != p + packed or z.code != 0 { return DecompressError::Malformed; }
+        p = p + packed;
+        try dz_limit(out, base, limit);
+    }
+    return p;
+}
+
+fn dz_crc32_table(var table: [256]u32) -> void {
+    for 0..256 |i| {
+        var c = cast<u32>(i);
+        for 0..8 |_| {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320; } else { c = c >> 1; }
+        }
+        table[i] = c;
+    }
+    return;
+}
+
+fn dz_crc32(table: [256]u32, data: []u8) -> i64 {
+    var c: u32 = 0xFFFFFFFF;
+    for 0..mem::len(data) |i| { c = table[cast<i64>((c ^ cast<u32>(data[i])) & 0xFF)] ^ (c >> 8); }
+    return cast<i64>(c ^ 0xFFFFFFFF);
+}
+
+fn dz_crc64(data: []u8) -> u64 {
+    var table = [256]u64{};
+    for 0..256 |i| {
+        var c = cast<u64>(i);
+        for 0..8 |_| {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xC96C5795D7870F42; } else { c = c >> 1; }
+        }
+        table[i] = c;
+    }
+    var c: u64 = 0xFFFFFFFFFFFFFFFF;
+    for 0..mem::len(data) |i| { c = table[cast<i64>((c ^ cast<u64>(data[i])) & 0xFF)] ^ (c >> 8); }
+    return c ^ 0xFFFFFFFFFFFFFFFF;
+}
+
+fn dz_vli(input: []u8, var p: i64, end: i64) -> DecompressError!i64 {
+    var value = 0;
+    for 0..9 |i| {
+        if p >= end { return DecompressError::Truncated; }
+        let b = cast<i64>(input[p]);
+        p = p + 1;
+        if i > 0 and b == 0 { return DecompressError::Malformed; }
+        value = value | ((b & 0x7F) << (7 * i));
+        if (b & 0x80) == 0 { return value; }
+    }
+    return DecompressError::Malformed;
+}
+
+fn dz_bcj_x86(var buf: []u8, origin: i64, size: i64) -> void {
+    if size < 5 { return; }
+    let allowed = "\x01\x01\x01\x00\x01\x00\x00\x00";
+    let bit_number = "\x00\x01\x02\x02\x03\x03\x03\x03";
+    var prev_mask: u32 = 0;
+    var prev_pos: u32 = 0xFFFFFFFB;
+    var at = 0;
+    while at <= size - 5 {
+        var b = buf[origin + at];
+        if b != 0xE8 and b != 0xE9 { at = at + 1; continue; }
+        let offset = cast<u32>(at) - prev_pos;
+        prev_pos = cast<u32>(at);
+        if offset > 5 { prev_mask = 0; }
+        else { for 0..cast<i64>(offset) |_| { prev_mask = (prev_mask & 0x77) << 1; } }
+        b = buf[origin + at + 4];
+        if (b == 0 or b == 0xFF) and allowed[cast<i64>((prev_mask >> 1) & 7)] == 1 and (prev_mask >> 1) < 0x10 {
+            var src = (cast<u32>(b) << 24) | (cast<u32>(buf[origin + at + 3]) << 16) | (cast<u32>(buf[origin + at + 2]) << 8) | cast<u32>(buf[origin + at + 1]);
+            var dest: u32 = 0;
+            while true {
+                dest = src - (cast<u32>(at) + 5);
+                if prev_mask == 0 { break; }
+                let i = cast<u32>(bit_number[cast<i64>(prev_mask >> 1)]);
+                let top = cast<u8>((dest >> (24 - i * 8)) & 0xFF);
+                if top != 0 and top != 0xFF { break; }
+                src = dest ^ ((cast<u32>(1) << (32 - i * 8)) - 1);
+            }
+            var high: u8 = 0;
+            if ((dest >> 24) & 1) != 0 { high = 0xFF; }
+            buf[origin + at + 4] = high;
+            buf[origin + at + 3] = cast<u8>((dest >> 16) & 0xFF);
+            buf[origin + at + 2] = cast<u8>((dest >> 8) & 0xFF);
+            buf[origin + at + 1] = cast<u8>(dest & 0xFF);
+            at = at + 5;
+            prev_mask = 0;
+        } else {
+            at = at + 1;
+            prev_mask = prev_mask | 1;
+            if b == 0 or b == 0xFF { prev_mask = prev_mask | 0x10; }
+        }
+    }
+    return;
+}
+
+fn dz_delta(var buf: []u8, origin: i64, size: i64, distance: i64) -> void {
+    for distance..size |i| { buf[origin + i] = buf[origin + i] + buf[origin + i - distance]; }
+    return;
+}
+
+fn dz_xz_block(a: Allocator, input: []u8, start: i64, n: i64, var out: string::String, base: i64, limit: i64, check: i64, crc_table: [256]u32, var records: array::Array<i64>) -> DecompressFailure!i64 {
+    let header_size = (cast<i64>(input[start]) + 1) * 4;
+    try dz_need(input, start, header_size);
+    let header_end = start + header_size - 4;
+    if dz_crc32(crc_table, input[start..header_end]) != dz_le32(input, header_end) { return DecompressError::ChecksumMismatch; }
+    let flags = cast<i64>(input[start + 1]);
+    if (flags & 0x3C) != 0 { return DecompressError::Unsupported; }
+    var p = start + 2;
+    var compressed_size = -1;
+    var uncompressed_size = -1;
+    if (flags & 0x40) != 0 { compressed_size = try dz_vli(input, var p, header_end); }
+    if (flags & 0x80) != 0 { uncompressed_size = try dz_vli(input, var p, header_end); }
+    let filters = (flags & 3) + 1;
+    var kinds = [4]i64{};
+    var params = [4]i64{};
+    for 0..filters |f| {
+        let id = try dz_vli(input, var p, header_end);
+        let size = try dz_vli(input, var p, header_end);
+        if p + size > header_end { return DecompressError::Malformed; }
+        kinds[f] = id;
+        if id == 0x21 {
+            if f != filters - 1 or size != 1 { return DecompressError::Malformed; }
+            if input[p] > 40 { return DecompressError::Malformed; }
+        } else if id == 0x03 {
+            if f == filters - 1 or size != 1 { return DecompressError::Malformed; }
+            params[f] = cast<i64>(input[p]) + 1;
+        } else if id == 0x04 {
+            if f == filters - 1 { return DecompressError::Malformed; }
+            if size != 0 { if size != 4 or dz_le32(input, p) != 0 { return DecompressError::Unsupported; } }
+        } else { return DecompressError::Unsupported; }
+        p = p + size;
+    }
+    if kinds[filters - 1] != 0x21 { return DecompressError::Malformed; }
+    while p < header_end {
+        if input[p] != 0 { return DecompressError::Malformed; }
+        p = p + 1;
+    }
+    let data_start = start + header_size;
+    let block_base = out.len();
+    let data_end = try dz_lzma2(a, input, data_start, n, var out, base, limit);
+    let unpadded_data = data_end - data_start;
+    if compressed_size >= 0 and compressed_size != unpadded_data { return DecompressError::Malformed; }
+    let produced = out.len() - block_base;
+    if uncompressed_size >= 0 and uncompressed_size != produced { return DecompressError::Malformed; }
+    if filters > 1 {
+        var view = out.as_mut_bytes();
+        var f = filters - 2;
+        while f >= 0 {
+            if kinds[f] == 0x04 { dz_bcj_x86(var view, block_base, produced); } else { dz_delta(var view, block_base, produced, params[f]); }
+            f = f - 1;
+        }
+    }
+    var q = data_end;
+    while ((q - start) & 3) != 0 {
+        try dz_need(input, q, 1);
+        if input[q] != 0 { return DecompressError::Malformed; }
+        q = q + 1;
+    }
+    var check_size = 0;
+    if check == 1 { check_size = 4; } else if check == 4 { check_size = 8; } else if check == 10 { check_size = 32; }
+    try dz_need(input, q, check_size);
+    {
+        let view = out.as_bytes();
+        let produced_bytes = view[block_base..out.len()];
+        if check == 1 {
+            if dz_crc32(crc_table, produced_bytes) != dz_le32(input, q) { return DecompressError::ChecksumMismatch; }
+        } else if check == 4 {
+            if dz_crc64(produced_bytes) != dz_le64(input, q) { return DecompressError::ChecksumMismatch; }
+        } else if check == 10 {
+            var digest = [32]u8{};
+            var digest_view = digest.as_mut_bytes();
+            crypto::sha256(produced_bytes, var digest_view);
+            if !mem::equal_bytes(digest_view, input[q..q + 32]) { return DecompressError::ChecksumMismatch; }
+        }
+    }
+    try records.push_alloc(a, header_size + unpadded_data + check_size);
+    try records.push_alloc(a, produced);
+    return q + check_size;
+}
+
+fn dz_xz_stream(a: Allocator, input: []u8, start: i64, var out: string::String, base: i64, limit: i64, crc_table: [256]u32) -> DecompressFailure!i64 {
+    let n = mem::len(input);
+    try dz_need(input, start, 12);
+    if input[start] != 0xFD or input[start + 1] != '7' or input[start + 2] != 'z' or input[start + 3] != 'X' or input[start + 4] != 'Z' or input[start + 5] != 0 {
+        return DecompressError::Malformed;
+    }
+    if dz_crc32(crc_table, input[start + 6..start + 8]) != dz_le32(input, start + 8) { return DecompressError::ChecksumMismatch; }
+    if input[start + 6] != 0 or (input[start + 7] & 0xF0) != 0 { return DecompressError::Malformed; }
+    let check = cast<i64>(input[start + 7]);
+    if check != 0 and check != 1 and check != 4 and check != 10 { return DecompressError::Unsupported; }
+    var records = array::new_alloc<i64>(a);
+    defer records.deinit(a);
+    var p = start + 12;
+    while true {
+        try dz_need(input, p, 1);
+        if input[p] == 0 { break; }
+        p = try dz_xz_block(a, input, p, n, var out, base, limit, check, crc_table, var records);
+    }
+    let index_start = p;
+    p = p + 1;
+    let count = try dz_vli(input, var p, n);
+    if count * 2 != records.len() { return DecompressError::Malformed; }
+    for 0..count |i| {
+        let unpadded = try dz_vli(input, var p, n);
+        let size = try dz_vli(input, var p, n);
+        if unpadded != records.get_or_panic(i * 2) or size != records.get_or_panic(i * 2 + 1) { return DecompressError::Malformed; }
+    }
+    while ((p - index_start) & 3) != 0 {
+        try dz_need(input, p, 1);
+        if input[p] != 0 { return DecompressError::Malformed; }
+        p = p + 1;
+    }
+    try dz_need(input, p, 4);
+    if dz_crc32(crc_table, input[index_start..p]) != dz_le32(input, p) { return DecompressError::ChecksumMismatch; }
+    p = p + 4;
+    let index_size = p - index_start;
+    try dz_need(input, p, 12);
+    if dz_crc32(crc_table, input[p + 4..p + 10]) != dz_le32(input, p) { return DecompressError::ChecksumMismatch; }
+    if (dz_le32(input, p + 4) + 1) * 4 != index_size { return DecompressError::Malformed; }
+    if input[p + 8] != input[start + 6] or input[p + 9] != input[start + 7] or input[p + 10] != 'Y' or input[p + 11] != 'Z' { return DecompressError::Malformed; }
+    return p + 12;
+}
+
+fn dz_xz(a: Allocator, input: []u8, var out: string::String, base: i64, limit: i64) -> DecompressFailure!void {
+    let n = mem::len(input);
+    if n == 0 { return DecompressError::Truncated; }
+    var crc_table = [256]u32{};
+    dz_crc32_table(var crc_table);
+    var p = 0;
+    while p < n {
+        p = try dz_xz_stream(a, input, p, var out, base, limit, crc_table);
+        let padding_start = p;
+        while p < n and input[p] == 0 { p = p + 1; }
+        if ((p - padding_start) & 3) != 0 { return DecompressError::Malformed; }
+    }
+    return;
+}

@@ -1,0 +1,261 @@
+import std::mem;
+import std::string;
+
+pub enum Encoding { Auto, None, Utf8, Utf16, Utf16Le, Utf16Be, Latin1, Windows1252 }
+pub enum DetectedBom { None, Utf8, Utf16Le, Utf16Be }
+pub struct BomInfo { pub kind: DetectedBom, pub skip: i64 }
+pub struct Transcoder { enc: Encoding, mode: i64, head: [3]u8, head_len: i64, odd: i64, high: i64, need: i64, seen: i64, cp: i64, lower: i64, upper: i64 }
+
+const enc_mode_sniff = 0;
+const enc_mode_pass = 1;
+const enc_mode_le = 2;
+const enc_mode_be = 3;
+const enc_mode_latin1 = 4;
+const enc_mode_cp1252 = 5;
+const enc_mode_utf8 = 6;
+const enc_cp1252_high = "\x20\xac\x00\x81\x20\x1a\x01\x92\x20\x1e\x20\x26\x20\x20\x20\x21\x02\xc6\x20\x30\x01\x60\x20\x39\x01\x52\x00\x8d\x01\x7d\x00\x8f\x00\x90\x20\x18\x20\x19\x20\x1c\x20\x1d\x20\x22\x20\x13\x20\x14\x02\xdc\x21\x22\x01\x61\x20\x3a\x01\x53\x00\x9d\x01\x7e\x01\x78";
+
+pub fn detect_bom(bytes: []u8) -> BomInfo {
+    let n = mem::len(bytes);
+    if n >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF { return BomInfo { kind: DetectedBom::Utf8, skip: 3 }; }
+    if n >= 2 and bytes[0] == 0xFF and bytes[1] == 0xFE { return BomInfo { kind: DetectedBom::Utf16Le, skip: 2 }; }
+    if n >= 2 and bytes[0] == 0xFE and bytes[1] == 0xFF { return BomInfo { kind: DetectedBom::Utf16Be, skip: 2 }; }
+    return BomInfo { kind: DetectedBom::None, skip: 0 };
+}
+
+fn enc_label_is(key: []u8, label: []u8) -> bool { return mem::equal_bytes(key, label); }
+
+pub fn parse_encoding(name: []u8) -> ?Encoding {
+    var buf = [40]u8{};
+    var start = 0;
+    var end = mem::len(name);
+    while start < end and (name[start] == ' ' or name[start] == '\t' or name[start] == '\n' or name[start] == '\r') { start = start + 1; }
+    while end > start and (name[end - 1] == ' ' or name[end - 1] == '\t' or name[end - 1] == '\n' or name[end - 1] == '\r') { end = end - 1; }
+    if end - start > 40 or end == start { return null; }
+    for start..end |i| {
+        var b = name[i];
+        if b >= 'A' and b <= 'Z' { b = b + 32; }
+        buf[i - start] = b;
+    }
+    let all = buf.as_bytes();
+    let key = all[0..end - start];
+    if enc_label_is(key, "auto") { return Encoding::Auto; }
+    if enc_label_is(key, "none") { return Encoding::None; }
+    if enc_label_is(key, "utf-8") or enc_label_is(key, "utf8") or enc_label_is(key, "unicode-1-1-utf-8") or enc_label_is(key, "unicode11utf8") or enc_label_is(key, "unicode20utf8") or enc_label_is(key, "x-unicode20utf8") {
+        return Encoding::Utf8;
+    }
+    if enc_label_is(key, "utf-16") or enc_label_is(key, "utf16") { return Encoding::Utf16; }
+    if enc_label_is(key, "utf-16le") or enc_label_is(key, "utf16le") or enc_label_is(key, "unicodefeff") or enc_label_is(key, "ucs-2") or enc_label_is(key, "csunicode") or enc_label_is(key, "iso-10646-ucs-2") or enc_label_is(key, "unicode") {
+        return Encoding::Utf16Le;
+    }
+    if enc_label_is(key, "utf-16be") or enc_label_is(key, "utf16be") or enc_label_is(key, "unicodefffe") { return Encoding::Utf16Be; }
+    if enc_label_is(key, "latin1") or enc_label_is(key, "latin-1") or enc_label_is(key, "iso-8859-1") or enc_label_is(key, "iso8859-1") or enc_label_is(key, "iso88591") or enc_label_is(key, "iso_8859-1") or enc_label_is(key, "iso_8859-1:1987") or enc_label_is(key, "l1") {
+        return Encoding::Latin1;
+    }
+    if enc_label_is(key, "windows-1252") or enc_label_is(key, "cp1252") or enc_label_is(key, "x-cp1252") or enc_label_is(key, "ascii") or enc_label_is(key, "us-ascii") or enc_label_is(key, "cp819") or enc_label_is(key, "ibm819") or enc_label_is(key, "iso-ir-100") or enc_label_is(key, "csisolatin1") {
+        return Encoding::Windows1252;
+    }
+    return null;
+}
+
+pub fn transcoder_new(enc: Encoding) -> Transcoder {
+    var mode = enc_mode_sniff;
+    if enc == Encoding::None { mode = enc_mode_pass; }
+    return Transcoder { enc: enc, mode: mode, head: [3]u8{}, head_len: 0, odd: -1, high: -1, need: 0, seen: 0, cp: 0, lower: 0x80, upper: 0xBF };
+}
+
+fn enc_push_cp(a: Allocator, var out: string::String, cp: i64) -> mem::Error!void {
+    if cp < 0x80 { try out.append_byte_alloc(a, cast<u8>(cp)); return; }
+    if cp < 0x800 {
+        try out.append_byte_alloc(a, cast<u8>(0xC0 | (cp >> 6)));
+    } else {
+        if cp < 0x10000 {
+            try out.append_byte_alloc(a, cast<u8>(0xE0 | (cp >> 12)));
+        } else {
+            try out.append_byte_alloc(a, cast<u8>(0xF0 | (cp >> 18)));
+            try out.append_byte_alloc(a, cast<u8>(0x80 | ((cp >> 12) & 0x3F)));
+        }
+        try out.append_byte_alloc(a, cast<u8>(0x80 | ((cp >> 6) & 0x3F)));
+    }
+    try out.append_byte_alloc(a, cast<u8>(0x80 | (cp & 0x3F)));
+    return;
+}
+
+fn enc_resolve(var t: Transcoder, head: []u8) -> i64 {
+    let bom = detect_bom(head);
+    if bom.kind == DetectedBom::Utf16Le { t.mode = enc_mode_le; return 2; }
+    if bom.kind == DetectedBom::Utf16Be { t.mode = enc_mode_be; return 2; }
+    let e = t.enc;
+    if e == Encoding::Utf8 { t.mode = enc_mode_utf8; }
+    else if e == Encoding::Utf16 or e == Encoding::Utf16Le { t.mode = enc_mode_le; }
+    else if e == Encoding::Utf16Be { t.mode = enc_mode_be; }
+    else if e == Encoding::Latin1 { t.mode = enc_mode_latin1; }
+    else if e == Encoding::Windows1252 { t.mode = enc_mode_cp1252; }
+    else { t.mode = enc_mode_pass; }
+    return bom.skip;
+}
+
+fn enc_utf8_lossy(a: Allocator, var t: Transcoder, input: []u8, var out: string::String) -> mem::Error!void {
+    let n = mem::len(input);
+    var at = 0;
+    while at < n {
+        let b = cast<i64>(input[at]);
+        if t.need == 0 {
+            if b < 0x80 {
+                var run = at + 1;
+                while run < n and input[run] < 0x80 { run = run + 1; }
+                try out.append_bytes_alloc(a, input[at..run]);
+                at = run;
+                continue;
+            }
+            if b >= 0xC2 and b <= 0xDF { t.need = 1; t.cp = b & 0x1F; }
+            else if b >= 0xE0 and b <= 0xEF {
+                if b == 0xE0 { t.lower = 0xA0; }
+                if b == 0xED { t.upper = 0x9F; }
+                t.need = 2; t.cp = b & 0x0F;
+            } else if b >= 0xF0 and b <= 0xF4 {
+                if b == 0xF0 { t.lower = 0x90; }
+                if b == 0xF4 { t.upper = 0x8F; }
+                t.need = 3; t.cp = b & 0x07;
+            } else { try enc_push_cp(a, var out, 0xFFFD); }
+            at = at + 1;
+            continue;
+        }
+        if b < t.lower or b > t.upper {
+            t.need = 0; t.seen = 0; t.cp = 0; t.lower = 0x80; t.upper = 0xBF;
+            try enc_push_cp(a, var out, 0xFFFD);
+            continue;
+        }
+        t.lower = 0x80; t.upper = 0xBF;
+        t.cp = (t.cp << 6) | (b & 0x3F);
+        t.seen = t.seen + 1;
+        at = at + 1;
+        if t.seen == t.need {
+            let cp = t.cp;
+            t.need = 0; t.seen = 0; t.cp = 0;
+            try enc_push_cp(a, var out, cp);
+        }
+    }
+    return;
+}
+
+fn enc_utf16_unit(a: Allocator, var t: Transcoder, var out: string::String, unit: i64) -> mem::Error!void {
+    if t.high >= 0 {
+        if unit >= 0xDC00 and unit <= 0xDFFF {
+            let cp = 0x10000 + ((t.high - 0xD800) << 10) + (unit - 0xDC00);
+            t.high = -1;
+            try enc_push_cp(a, var out, cp);
+            return;
+        }
+        t.high = -1;
+        try enc_push_cp(a, var out, 0xFFFD);
+    }
+    if unit >= 0xD800 and unit <= 0xDBFF { t.high = unit; return; }
+    if unit >= 0xDC00 and unit <= 0xDFFF { try enc_push_cp(a, var out, 0xFFFD); return; }
+    try enc_push_cp(a, var out, unit);
+    return;
+}
+
+fn enc_utf16(a: Allocator, var t: Transcoder, input: []u8, var out: string::String) -> mem::Error!void {
+    let n = mem::len(input);
+    var at = 0;
+    if at < n and t.odd >= 0 {
+        var unit = 0;
+        if t.mode == enc_mode_le { unit = t.odd | (cast<i64>(input[0]) << 8); } else { unit = (t.odd << 8) | cast<i64>(input[0]); }
+        t.odd = -1;
+        at = 1;
+        try enc_utf16_unit(a, var t, var out, unit);
+    }
+    let le = t.mode == enc_mode_le;
+    while at + 1 < n {
+        var unit = 0;
+        if le { unit = cast<i64>(input[at]) | (cast<i64>(input[at + 1]) << 8); } else { unit = (cast<i64>(input[at]) << 8) | cast<i64>(input[at + 1]); }
+        if unit < 0x80 and t.high < 0 { try out.append_byte_alloc(a, cast<u8>(unit)); }
+        else { try enc_utf16_unit(a, var t, var out, unit); }
+        at = at + 2;
+    }
+    if at < n { t.odd = cast<i64>(input[at]); }
+    return;
+}
+
+fn enc_single(a: Allocator, mode: i64, input: []u8, var out: string::String) -> mem::Error!void {
+    let n = mem::len(input);
+    var at = 0;
+    while at < n {
+        var run = at;
+        while run < n and input[run] < 0x80 { run = run + 1; }
+        if run > at { try out.append_bytes_alloc(a, input[at..run]); }
+        if run >= n { break; }
+        let b = cast<i64>(input[run]);
+        var cp = b;
+        if mode == enc_mode_cp1252 and b < 0xA0 {
+            let table = enc_cp1252_high;
+            let k = (b - 0x80) * 2;
+            cp = (cast<i64>(table[k]) << 8) | cast<i64>(table[k + 1]);
+        }
+        try enc_push_cp(a, var out, cp);
+        at = run + 1;
+    }
+    return;
+}
+
+fn enc_body(a: Allocator, var t: Transcoder, input: []u8, var out: string::String) -> mem::Error!void {
+    if mem::len(input) == 0 { return; }
+    if t.mode == enc_mode_pass { try out.append_bytes_alloc(a, input); return; }
+    if t.mode == enc_mode_le or t.mode == enc_mode_be { try enc_utf16(a, var t, input, var out); return; }
+    if t.mode == enc_mode_utf8 { try enc_utf8_lossy(a, var t, input, var out); return; }
+    try enc_single(a, t.mode, input, var out);
+    return;
+}
+
+fn enc_flush_head(a: Allocator, var t: Transcoder, var out: string::String) -> mem::Error!void {
+    var head = t.head;
+    let count = t.head_len;
+    let bytes = head.as_bytes();
+    let skip = enc_resolve(var t, bytes[0..count]);
+    t.head_len = 0;
+    try enc_body(a, var t, bytes[skip..count], var out);
+    return;
+}
+
+pub fn (var self: Transcoder) feed(a: Allocator, input: []u8, var out: string::String) -> mem::Error!void {
+    var at = 0;
+    if self.mode == enc_mode_sniff {
+        let n = mem::len(input);
+        if self.head_len == 0 and n >= 3 {
+            let skip = enc_resolve(var self, input[0..3]);
+            at = skip;
+        } else {
+            while self.head_len < 3 and at < n {
+                self.head[self.head_len] = input[at];
+                self.head_len = self.head_len + 1;
+                at = at + 1;
+            }
+            if self.head_len < 3 { return; }
+            try enc_flush_head(a, var self, var out);
+        }
+    }
+    try enc_body(a, var self, input[at..mem::len(input)], var out);
+    return;
+}
+
+pub fn (var self: Transcoder) finish(a: Allocator, var out: string::String) -> mem::Error!void {
+    if self.mode == enc_mode_sniff { try enc_flush_head(a, var self, var out); }
+    if self.high >= 0 or self.odd >= 0 or self.need > 0 {
+        self.high = -1;
+        self.odd = -1;
+        self.need = 0;
+        self.seen = 0;
+        self.lower = 0x80;
+        self.upper = 0xBF;
+        try enc_push_cp(a, var out, 0xFFFD);
+    }
+    return;
+}
+
+pub fn transcode_to_utf8(a: Allocator, enc: Encoding, input: []u8, var out: string::String) -> mem::Error!void {
+    var t = transcoder_new(enc);
+    try t.feed(a, input, var out);
+    try t.finish(a, var out);
+    return;
+}

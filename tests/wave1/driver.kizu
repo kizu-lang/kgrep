@@ -1,0 +1,184 @@
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+
+error DriverError { Usage, Failed }
+error DriverFailure = DriverError or io::Error or fs::Error or mem::Error or process::Error;
+
+fn main() -> io::Error!process::ExitStatus {
+    let h = io::blocking();
+    if run(h) |code| { return process::ExitStatus::Specific(code); }
+    else |failure| {
+        let text = match failure {
+            DriverError::Usage => "driver: usage: unicode-dump | unicode-props NAME... | script-names | utf8-walk FILE | transcode ENC CHUNK FILE | decompress FILE [LIMIT]",
+            fs::Error::NotFound => "driver: no such file",
+            _ => "driver: failed",
+        };
+        try io::write_stderr_line(h, text);
+        return process::ExitStatus::Specific(2);
+    }
+}
+
+fn hex(var w: io::StdoutWriter, h: Io, value: i64) -> io::Error!void {
+    let digits = "0123456789abcdef";
+    var buf = [16]u8{};
+    var n = 0;
+    var v = value;
+    if v == 0 { try w.write_byte(h, '0'); return; }
+    while v > 0 { buf[n] = digits[v & 15]; v = v >> 4; n = n + 1; }
+    while n > 0 { n = n - 1; try w.write_byte(h, buf[n]); }
+    return;
+}
+
+fn bit(var w: io::StdoutWriter, h: Io, value: bool) -> io::Error!void {
+    if value { try w.write_byte(h, '1'); } else { try w.write_byte(h, '0'); }
+    return;
+}
+
+fn unicode_dump(h: Io) -> DriverFailure!u8 {
+    var w = io::stdout_writer();
+    var eq = [4]u32{};
+    for 0..0x110000 |i| {
+        let cp = cast<u32>(i);
+        try hex(var w, h, general_category(cp)); try w.write_byte(h, ' ');
+        try hex(var w, h, script_of(cp)); try w.write_byte(h, ' ');
+        try bit(var w, h, is_word(cp)); try bit(var w, h, is_digit(cp)); try bit(var w, h, is_whitespace(cp));
+        try bit(var w, h, matches_property(40, cp)); try bit(var w, h, matches_property(47, cp)); try bit(var w, h, matches_property(48, cp));
+        try w.write_byte(h, ' ');
+        try hex(var w, h, cast<i64>(simple_case_fold(cp)));
+        let count = case_fold_equivalents(cp, var eq);
+        for 0..count |k| { try w.write_byte(h, ' '); try hex(var w, h, cast<i64>(eq[k])); }
+        try w.write_byte(h, '\n');
+    }
+    try w.flush(h);
+    return 0;
+}
+
+fn unicode_props(h: Io) -> DriverFailure!u8 {
+    var w = io::stdout_writer();
+    for 1..process::arg_count() |index| {
+        let name = try process::arg(index);
+        try w.write(h, name);
+        if parse_property_name(name) |id| {
+            try w.write_byte(h, ' ');
+            try hex(var w, h, cast<i64>(id));
+            var from: u32 = 0;
+            while true {
+                if property_next_range(id, from) |range| {
+                    try w.write_byte(h, ' ');
+                    try hex(var w, h, cast<i64>(range.lo)); try w.write_byte(h, '-'); try hex(var w, h, cast<i64>(range.hi));
+                    if range.hi >= 0x10FFFF { break; }
+                    from = range.hi + 1;
+                } else { break; }
+            }
+        } else { try w.write(h, " none"); }
+        try w.write_byte(h, '\n');
+    }
+    try w.flush(h);
+    return 0;
+}
+
+fn script_names(h: Io) -> DriverFailure!u8 {
+    var w = io::stdout_writer();
+    for 0..script_count() |i| { try w.write_line(h, script_name(i)); }
+    try w.flush(h);
+    return 0;
+}
+
+fn utf8_walk(h: Io, a: Allocator) -> DriverFailure!u8 {
+    let data = try fs::read_file_alloc(h, a, try process::arg(1), mem::Limit::Unlimited); defer data.deinit(a);
+    let bytes = data.as_bytes();
+    var w = io::stdout_writer();
+    try bit(var w, h, utf8_is_ascii_chunk(bytes)); try w.write_byte(h, '\n');
+    var at = 0;
+    while at < data.len() {
+        let d = utf8_decode_at(bytes, at);
+        try hex(var w, h, cast<i64>(d.cp)); try w.write_byte(h, ':'); try hex(var w, h, d.len); try w.write_byte(h, ' ');
+        at = at + d.len;
+    }
+    try w.write_byte(h, '\n');
+    var back = data.len();
+    while back > 0 {
+        back = utf8_prev_start(bytes, back);
+        try hex(var w, h, back); try w.write_byte(h, ' ');
+    }
+    try w.write_byte(h, '\n');
+    try w.flush(h);
+    return 0;
+}
+
+fn parse_int(text: []u8) -> i64 {
+    var v = 0;
+    var neg = false;
+    for 0..mem::len(text) |i| {
+        if text[i] == '-' { neg = true; } else { v = v * 10 + cast<i64>(text[i] - '0'); }
+    }
+    if neg { return 0 - v; }
+    return v;
+}
+
+fn transcode(h: Io, a: Allocator) -> DriverFailure!u8 {
+    let enc = parse_encoding(try process::arg(1)) orelse return DriverError::Usage;
+    let chunk = parse_int(try process::arg(2));
+    let data = try fs::read_file_alloc(h, a, try process::arg(3), mem::Limit::Unlimited); defer data.deinit(a);
+    let bytes = data.as_bytes();
+    var out = string::new_alloc(a); defer out.deinit(a);
+    if chunk <= 0 { try transcode_to_utf8(a, enc, bytes, var out); }
+    else {
+        var t = transcoder_new(enc);
+        var at = 0;
+        while at < data.len() {
+            var end = at + chunk;
+            if end > data.len() { end = data.len(); }
+            try t.feed(a, bytes[at..end], var out);
+            at = end;
+        }
+        try t.finish(a, var out);
+    }
+    var w = io::stdout_writer();
+    try w.write(h, out.as_bytes());
+    try w.flush(h);
+    return 0;
+}
+
+fn error_name(failure: DecompressFailure) -> []u8 {
+    return match failure {
+        DecompressError::Malformed => "Malformed",
+        DecompressError::Truncated => "Truncated",
+        DecompressError::ChecksumMismatch => "ChecksumMismatch",
+        DecompressError::LimitExceeded => "LimitExceeded",
+        DecompressError::Unsupported => "Unsupported",
+        _ => "Other",
+    };
+}
+
+fn decompress(h: Io, a: Allocator) -> DriverFailure!u8 {
+    let data = try fs::read_file_alloc(h, a, try process::arg(1), mem::Limit::Unlimited); defer data.deinit(a);
+    var limit = -1;
+    if process::arg_count() > 2 { limit = parse_int(try process::arg(2)); }
+    var out = string::new_alloc(a); defer out.deinit(a);
+    if decompress_auto(a, data.as_bytes(), var out, limit) |kind| {
+        var w = io::stdout_writer();
+        try w.write(h, out.as_bytes());
+        try w.flush(h);
+        return 0;
+    } else |failure| {
+        try io::write_stderr_line(h, error_name(failure));
+        return 3;
+    }
+}
+
+fn run(h: Io) -> DriverFailure!u8 {
+    let a = mem::page_allocator();
+    if process::arg_count() < 1 { return DriverError::Usage; }
+    let command = try process::arg(0);
+    if mem::equal_bytes(command, "unicode-dump") { return unicode_dump(h); }
+    if mem::equal_bytes(command, "unicode-props") { return unicode_props(h); }
+    if mem::equal_bytes(command, "script-names") { return script_names(h); }
+    if mem::equal_bytes(command, "utf8-walk") { return utf8_walk(h, a); }
+    if mem::equal_bytes(command, "transcode") { return transcode(h, a); }
+    if mem::equal_bytes(command, "decompress") { return decompress(h, a); }
+    return DriverError::Usage;
+}
