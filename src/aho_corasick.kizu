@@ -11,7 +11,7 @@ struct ReplTok { kind: i64, a: i64, b: i64 }
 struct Matcher {
     literals: array::Array<Literal>, regex: Regex, aho: Aho, multi: MultiPair, teddy: Teddy,
     literal: bool, fold: bool, words: bool, whole: bool, has_newline: bool,
-    px: Px, px_mode: i64, multiline: bool, repl: array::Array<ReplTok>, repl_caps: bool, repl_swap: bool,
+    px: Px, px_mode: i64, multiline: bool, ml_lines: bool, repl: array::Array<ReplTok>, repl_caps: bool, repl_swap: bool,
 }
 
 pub fn (move self: Literal) deinit(a: Allocator) -> void { self.text.deinit(a); return; }
@@ -249,7 +249,7 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
         aho: Aho { nodes: array::new_alloc<AcNode>(a), edges: array::new_alloc<AcEdge>(a), max_length: 0 },
         multi: multi_pair_empty(), teddy: teddy_empty(),
         literal: true, fold: options.case_mode != 0, words: options.word, whole: options.whole, has_newline: false,
-        px: px_new(a), px_mode: 0, multiline: false, repl: array::new_alloc<ReplTok>(a), repl_caps: false, repl_swap: false,
+        px: px_new(a), px_mode: 0, multiline: false, ml_lines: false, repl: array::new_alloc<ReplTok>(a), repl_caps: false, repl_swap: false,
     };
     errdefer out.deinit(a);
     if options.case_mode == 2 { out.fold = smart_fold(options); }
@@ -300,6 +300,10 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
     }
     if options.multiline and out.px.active and ((!options.null_data and out.px.can_nl) or (options.null_data and (engine == 1 or out.px.can_nul))) { out.multiline = true; }
     out.repl_swap = options.null_data and !options.json and !out.multiline;
+    if out.multiline and options.null_data and engine != 1 {
+        try px_nul_lines(var out.px);
+        out.ml_lines = !out.px.eats_nul;
+    }
     if out.literal {
         for 0..out.literals.len() |i| {
             if out.literals.at(i) |lit| {
