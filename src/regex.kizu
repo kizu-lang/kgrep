@@ -12,6 +12,7 @@ struct Regex {
     prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span,
     prefix_fold: bool, required_fold: bool,
     prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, prefix_teddy: Teddy, chunk_prefilter: i64,
+    class_run_min: i64, class_run_ascii_only: bool, class_run_lo: [16]u8, class_run_hi: [16]u8,
 }
 struct Span { start: i64, end: i64 }
 struct ThreadState { pc: i64, start: i64 }
@@ -220,7 +221,54 @@ fn regex_new(a: Allocator) -> Regex {
         prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 },
         prefix_fold: false, required_fold: false,
         prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), prefix_teddy: teddy_empty(), chunk_prefilter: 0,
+        class_run_min: 0, class_run_ascii_only: false, class_run_lo: [16]u8{}, class_run_hi: [16]u8{},
     };
+}
+fn unwrap_empty_concat(nodes: array::Array<RNode>, n: i64) -> i64 {
+    var cur = n;
+    var step = 0;
+    while step < 64 {
+        step = step + 1;
+        let v = nodes.get_or_panic(cur);
+        if v.kind == RKind::Concat {
+            let lk = nodes.get_or_panic(v.left).kind;
+            let rk = nodes.get_or_panic(v.right).kind;
+            if lk == RKind::Empty { cur = v.right; continue; }
+            if rk == RKind::Empty { cur = v.left; continue; }
+        }
+        return cur;
+    }
+    return cur;
+}
+fn detect_class_run(var regex: Regex, nodes: array::Array<RNode>, root: i64, whole: bool, words: bool) -> void {
+    if regex.start >= 0 or whole or words { regex.class_run_min = 0; return; }
+    let cur = unwrap_empty_concat(nodes, root);
+    let node = nodes.get_or_panic(cur);
+    var min_len: i64 = 0;
+    var bits = [4]u64{};
+    if node.kind == RKind::Repeat and node.lo >= 1 and (node.hi < 0 or node.hi >= node.lo) {
+        let inner = nodes.get_or_panic(unwrap_empty_concat(nodes, node.left));
+        if inner.kind != RKind::Class { return; }
+        min_len = node.lo;
+        bits = inner.bits;
+    } else if node.kind == RKind::Class {
+        min_len = 1;
+        bits = node.bits;
+    } else { return; }
+    bits[0] = bits[0] & ~(cast<u64>(1) << 10);
+    if (bits[0] | bits[1]) == 0 { return; }
+    regex.class_run_ascii_only = bits[2] != 0 or bits[3] != 0;
+    for 0..8 |h| { regex.class_run_hi[h] = cast<u8>(cast<u64>(1) << cast<u64>(h)); }
+    for 8..16 |h| { regex.class_run_hi[h] = 0; }
+    for 0..16 |l| {
+        var m: u8 = 0;
+        for 0..8 |h| {
+            if has_bit(bits, cast<u8>((h << 4) | l)) { m = m | cast<u8>(cast<u64>(1) << cast<u64>(h)); }
+        }
+        regex.class_run_lo[l] = m;
+    }
+    regex.class_run_min = min_len;
+    return;
 }
 fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: bool, words: bool) -> Failure!void {
     for 1..mem::len(pattern) |i| {
@@ -231,6 +279,7 @@ fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: b
     let root = try parse_alt(a, var p);
     if p.at != mem::len(pattern) { return AppError::InvalidRegex; }
     try extract_literals(a, var regex, p.nodes, root);
+    detect_class_run(var regex, p.nodes, root, whole, words);
     var next = try emit(a, var regex, Op::Accept, 0, 0, [4]u64{});
     if whole { next = try emit(a, var regex, Op::End, next, 0, [4]u64{}); }
     if words { next = try emit(a, var regex, Op::WordEnd, next, 0, [4]u64{}); regex.assertions = true; }

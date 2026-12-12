@@ -53,6 +53,14 @@ struct Px {
     groups: i64, regs: i64, active: bool,
     first: [4]u64, prefilter: bool,
     sensitive: bool, can_nl: bool, can_nul: bool, eats_nul: bool, fancy: bool, uni: bool, required: i64,
+    pref_prefix: string::String, pref_required: string::String,
+    pref_prefix_pair: Span, pref_required_pair: Span,
+    pref_prefix_fold: bool, pref_required_fold: bool,
+    pref_prefix_ascii: bool, pref_required_ascii: bool,
+    pref_alts: array::Array<string::String>, pref_multi: MultiPair, pref_teddy: Teddy,
+    pref_alts_ascii: bool,
+    chunk_prefilter: i64,
+    pref_needs_ascii: bool,
 }
 struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64, chunk0: i64, chunk1: i64 }
 struct PxParser {
@@ -62,7 +70,9 @@ struct PxParser {
 struct PxLen { lo: i64, hi: i64 }
 
 pub fn (move self: Px) deinit(a: Allocator) -> void {
-    self.code.deinit(a); self.items.deinit(a); self.names.deinit(a); self.name_text.deinit(a); return;
+    self.code.deinit(a); self.items.deinit(a); self.names.deinit(a); self.name_text.deinit(a);
+    self.pref_prefix.deinit(a); self.pref_required.deinit(a); self.pref_alts.deinit(a);
+    return;
 }
 pub fn (move self: PxState) deinit(a: Allocator) -> void { self.slots.deinit(a); self.stack.deinit(a); return; }
 pub fn (move self: PxParser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
@@ -73,6 +83,14 @@ fn px_new(a: Allocator) -> Px {
         names: array::new_alloc<PxName>(a), name_text: string::new_alloc(a),
         groups: 1, regs: 0, active: false, first: [4]u64{}, prefilter: false,
         sensitive: false, can_nl: false, can_nul: false, eats_nul: false, fancy: false, uni: true, required: -1,
+        pref_prefix: string::new_alloc(a), pref_required: string::new_alloc(a),
+        pref_prefix_pair: Span { start: 0, end: 0 }, pref_required_pair: Span { start: 0, end: 0 },
+        pref_prefix_fold: false, pref_required_fold: false,
+        pref_prefix_ascii: false, pref_required_ascii: false,
+        pref_alts: array::new_alloc<string::String>(a), pref_multi: multi_pair_empty(), pref_teddy: teddy_empty(),
+        pref_alts_ascii: false,
+        chunk_prefilter: 0,
+        pref_needs_ascii: false,
     };
 }
 fn px_state_new(a: Allocator) -> PxState {
@@ -1086,6 +1104,346 @@ fn px_required(nodes: array::Array<PxNode>, n: i64, depth: i64) -> i64 {
     if node.kind == px_n_repeat and node.lo >= 1 { return px_required(nodes, node.a, depth + 1); }
     return -1;
 }
+
+fn px_lit_pref_byte(node: PxNode, var folded: bool, var needs_ascii: bool) -> i64 {
+    folded = false;
+    needs_ascii = false;
+    if node.kind != px_n_lit { return -1; }
+    if node.a <= 0 or node.a >= 128 or node.a == 10 { return -1; }
+    if (node.flags & px_f_fold) != 0 {
+        let b = cast<u8>(node.a);
+        if is_ascii_letter(b) {
+            folded = true;
+            if (node.flags & px_f_uni) != 0 and px_has_k_or_s(node.a, node.a) { needs_ascii = true; }
+            return cast<i64>(lower(b));
+        }
+    }
+    return node.a;
+}
+
+fn px_better_lit(cand: []u8, cand_fold: bool, cand_ascii: bool, best: []u8, best_fold: bool, best_ascii: bool) -> bool {
+    let clen = mem::len(cand);
+    let blen = mem::len(best);
+    if clen != blen { return clen > blen; }
+    if clen == 0 { return false; }
+    if cand_ascii != best_ascii { return !cand_ascii; }
+    if cand_fold != best_fold { return !cand_fold; }
+    let cp = prefilter_pair(cand);
+    let bp = prefilter_pair(best);
+    return byte_frequency(cand[cp.start]) < byte_frequency(best[bp.start]);
+}
+
+fn px_update_best(a: Allocator, cand: []u8, cand_fold: bool, cand_ascii: bool, var best: string::String, var best_fold: bool, var best_ascii: bool) -> Failure!void {
+    if px_better_lit(cand, cand_fold, cand_ascii, best.as_bytes(), best_fold, best_ascii) {
+        best.clear();
+        try best.append_bytes_alloc(a, cand);
+        best_fold = cand_fold;
+        best_ascii = cand_ascii;
+    }
+    return;
+}
+
+fn px_save_cur(a: Allocator, var cur: string::String, var c_fold: bool, var c_ascii: bool, var best: string::String, var b_fold: bool, var b_ascii: bool) -> Failure!void {
+    try px_update_best(a, cur.as_bytes(), c_fold, c_ascii, var best, var b_fold, var b_ascii);
+    cur.clear();
+    c_fold = false;
+    c_ascii = false;
+    return;
+}
+
+fn px_pref_walk(a: Allocator, nodes: array::Array<PxNode>, n: i64, depth: i64, var prefix: string::String, var p_fold: bool, var p_ascii: bool, var open: bool, var cur: string::String, var c_fold: bool, var c_ascii: bool, var best: string::String, var b_fold: bool, var b_ascii: bool) -> Failure!void {
+    if depth > 256 {
+        try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        open = false;
+        return;
+    }
+    let node = nodes.get_or_panic(n);
+    let kind = node.kind;
+    if kind == px_n_empty { return; }
+    if kind == px_n_group or kind == px_n_atomic {
+        try px_pref_walk(a, nodes, node.a, depth + 1, var prefix, var p_fold, var p_ascii, var open, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        return;
+    }
+    if kind == px_n_concat {
+        try px_pref_walk(a, nodes, node.a, depth + 1, var prefix, var p_fold, var p_ascii, var open, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        try px_pref_walk(a, nodes, node.b, depth + 1, var prefix, var p_fold, var p_ascii, var open, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        return;
+    }
+    if kind == px_n_lit {
+        var f = false;
+        var na = false;
+        let code = px_lit_pref_byte(node, var f, var na);
+        if code >= 0 {
+            let b = cast<u8>(code);
+            if cur.len() < 64 {
+                try cur.append_byte_alloc(a, b);
+                if f { c_fold = true; }
+                if na { c_ascii = true; }
+            }
+            if open and prefix.len() < 64 {
+                try prefix.append_byte_alloc(a, b);
+                if f { p_fold = true; }
+                if na { p_ascii = true; }
+            }
+        } else {
+            try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+            open = false;
+        }
+        return;
+    }
+    if kind == px_n_assert {
+        try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        if prefix.len() > 0 { open = false; }
+        return;
+    }
+    if kind == px_n_repeat {
+        if node.lo <= 0 {
+            try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+            open = false;
+            return;
+        }
+        let child = nodes.get_or_panic(node.a);
+        var f = false;
+        var na = false;
+        let code = px_lit_pref_byte(child, var f, var na);
+        if code >= 0 {
+            let reps = minimum(node.lo, 16);
+            let b = cast<u8>(code);
+            for 0..reps |_| {
+                if cur.len() < 64 {
+                    try cur.append_byte_alloc(a, b);
+                    if f { c_fold = true; }
+                    if na { c_ascii = true; }
+                }
+                if open and prefix.len() < 64 {
+                    try prefix.append_byte_alloc(a, b);
+                    if f { p_fold = true; }
+                    if na { p_ascii = true; }
+                }
+            }
+            if node.hi != node.lo or node.lo > 16 {
+                try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+                open = false;
+            }
+            return;
+        }
+        try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        try px_pref_walk(a, nodes, node.a, depth + 1, var prefix, var p_fold, var p_ascii, var open, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+        open = false;
+        return;
+    }
+    if kind == px_n_look {
+        let neg = (node.flags & px_f_neg) != 0;
+        if neg {
+            try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+            if prefix.len() > 0 { open = false; }
+            return;
+        }
+        var sp = string::new_alloc(a); defer sp.deinit(a);
+        var sp_fold = false; var sp_ascii = false; var sp_open = true;
+        var sc = string::new_alloc(a); defer sc.deinit(a);
+        var sc_fold = false; var sc_ascii = false;
+        var sb = string::new_alloc(a); defer sb.deinit(a);
+        var sb_fold = false; var sb_ascii = false;
+        try px_pref_walk(a, nodes, node.a, depth + 1, var sp, var sp_fold, var sp_ascii, var sp_open, var sc, var sc_fold, var sc_ascii, var sb, var sb_fold, var sb_ascii);
+        try px_save_cur(a, var sc, var sc_fold, var sc_ascii, var sb, var sb_fold, var sb_ascii);
+        try px_update_best(a, sb.as_bytes(), sb_fold, sb_ascii, var best, var b_fold, var b_ascii);
+        if node.b == 0 {
+            if sp.len() > 0 {
+                var comb = string::new_alloc(a); defer comb.deinit(a);
+                try comb.append_bytes_alloc(a, cur.as_bytes());
+                let room = 64 - comb.len();
+                if room > 0 {
+                    let sbytes = sp.as_bytes();
+                    try comb.append_bytes_alloc(a, sbytes[0..minimum(room, mem::len(sbytes))]);
+                }
+                let comb_fold = c_fold or sp_fold;
+                let comb_ascii = c_ascii or sp_ascii;
+                try px_update_best(a, comb.as_bytes(), comb_fold, comb_ascii, var best, var b_fold, var b_ascii);
+                if open and cur.len() == prefix.len() {
+                    let proom = 64 - prefix.len();
+                    if proom > 0 {
+                        let sbytes = sp.as_bytes();
+                        try prefix.append_bytes_alloc(a, sbytes[0..minimum(proom, mem::len(sbytes))]);
+                        if sp_fold { p_fold = true; }
+                        if sp_ascii { p_ascii = true; }
+                    }
+                }
+            }
+            try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+            open = false;
+        } else {
+            try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+            if prefix.len() > 0 { open = false; }
+        }
+        return;
+    }
+    try px_save_cur(a, var cur, var c_fold, var c_ascii, var best, var b_fold, var b_ascii);
+    open = false;
+    return;
+}
+
+fn px_leftmost_meaningful(nodes: array::Array<PxNode>, n: i64, depth: i64) -> i64 {
+    if depth > 256 { return -1; }
+    let node = nodes.get_or_panic(n);
+    if node.kind == px_n_group or node.kind == px_n_atomic { return px_leftmost_meaningful(nodes, node.a, depth + 1); }
+    if node.kind == px_n_concat {
+        let left = px_leftmost_meaningful(nodes, node.a, depth + 1);
+        if left >= 0 { return left; }
+        return px_leftmost_meaningful(nodes, node.b, depth + 1);
+    }
+    if node.kind == px_n_empty or node.kind == px_n_assert { return -1; }
+    if node.kind == px_n_look and ((node.flags & px_f_neg) != 0 or node.b == 1) { return -1; }
+    return n;
+}
+
+fn px_collect_alts(a: Allocator, nodes: array::Array<PxNode>, n: i64, depth: i64, prefix_only: bool, var alts: array::Array<string::String>, var any_fold: bool, var any_ascii: bool) -> Failure!bool {
+    if depth > 256 { return false; }
+    let node = nodes.get_or_panic(n);
+    if node.kind == px_n_group or node.kind == px_n_atomic {
+        return px_collect_alts(a, nodes, node.a, depth + 1, prefix_only, var alts, var any_fold, var any_ascii);
+    }
+    if node.kind == px_n_alt {
+        if !(try px_collect_alts(a, nodes, node.a, depth + 1, prefix_only, var alts, var any_fold, var any_ascii)) { return false; }
+        return px_collect_alts(a, nodes, node.b, depth + 1, prefix_only, var alts, var any_fold, var any_ascii);
+    }
+    if alts.len() >= 64 { return false; }
+    var p = string::new_alloc(a); defer p.deinit(a);
+    var p_fold = false; var p_ascii = false; var open = true;
+    var cur = string::new_alloc(a); defer cur.deinit(a);
+    var cur_fold = false; var cur_ascii = false;
+    var best = string::new_alloc(a); defer best.deinit(a);
+    var best_fold = false; var best_ascii = false;
+    try px_pref_walk(a, nodes, n, 0, var p, var p_fold, var p_ascii, var open, var cur, var cur_fold, var cur_ascii, var best, var best_fold, var best_ascii);
+    try px_save_cur(a, var cur, var cur_fold, var cur_ascii, var best, var best_fold, var best_ascii);
+    if prefix_only {
+        if p.len() == 0 { return false; }
+        if p_fold { any_fold = true; }
+        if p_ascii { any_ascii = true; }
+        try add_text(a, var alts, p.as_bytes());
+        return true;
+    }
+    if best.len() < 2 { return false; }
+    if best_fold { any_fold = true; }
+    if best_ascii { any_ascii = true; }
+    try add_text(a, var alts, best.as_bytes());
+    return true;
+}
+
+fn px_extract_prefilter(a: Allocator, var px: Px, nodes: array::Array<PxNode>, root: i64) -> Failure!void {
+    var p = string::new_alloc(a); defer p.deinit(a);
+    var p_fold = false; var p_ascii = false; var open = true;
+    var cur = string::new_alloc(a); defer cur.deinit(a);
+    var cur_fold = false; var cur_ascii = false;
+    var best = string::new_alloc(a); defer best.deinit(a);
+    var best_fold = false; var best_ascii = false;
+    try px_pref_walk(a, nodes, root, 0, var p, var p_fold, var p_ascii, var open, var cur, var cur_fold, var cur_ascii, var best, var best_fold, var best_ascii);
+    try px_save_cur(a, var cur, var cur_fold, var cur_ascii, var best, var best_fold, var best_ascii);
+    try px.pref_prefix.append_bytes_alloc(a, p.as_bytes());
+    px.pref_prefix_fold = p_fold;
+    px.pref_prefix_ascii = p_ascii;
+    px.pref_prefix_pair = prefilter_pair(px.pref_prefix.as_bytes());
+    try px.pref_required.append_bytes_alloc(a, best.as_bytes());
+    px.pref_required_fold = best_fold;
+    px.pref_required_ascii = best_ascii;
+    px.pref_required_pair = prefilter_pair(px.pref_required.as_bytes());
+    var alt_is_prefix = false;
+    if px.pref_prefix.len() == 0 {
+        let head = px_leftmost_meaningful(nodes, root, 0);
+        if head >= 0 and nodes.get_or_panic(head).kind == px_n_alt {
+            var alts = array::new_alloc<string::String>(a); defer alts.deinit(a);
+            var alt_fold = false;
+            var alt_ascii = false;
+            if try px_collect_alts(a, nodes, head, 0, true, var alts, var alt_fold, var alt_ascii) {
+                if alts.len() >= 2 and alts.len() <= 64 {
+                    for 0..alts.len() |i| {
+                        if alts.at(i) |item| { try add_text(a, var px.pref_alts, item.as_bytes()); }
+                    }
+                    px.pref_alts_ascii = alt_ascii;
+                    alt_is_prefix = true;
+                    if alts.len() == 2 and !alt_fold { px.pref_multi = build_multi_pair_strings(px.pref_alts, alt_fold); }
+                    else { px.pref_teddy = build_teddy_strings(a, px.pref_alts, alt_fold); }
+                }
+            } else {
+                alts.clear(a);
+                alt_fold = false;
+                alt_ascii = false;
+                if try px_collect_alts(a, nodes, head, 0, false, var alts, var alt_fold, var alt_ascii) {
+                    if alts.len() >= 2 and alts.len() <= 64 {
+                        for 0..alts.len() |i| {
+                            if alts.at(i) |item| { try add_text(a, var px.pref_alts, item.as_bytes()); }
+                        }
+                        px.pref_alts_ascii = alt_ascii;
+                        if alts.len() == 2 and !alt_fold { px.pref_multi = build_multi_pair_strings(px.pref_alts, alt_fold); }
+                        else { px.pref_teddy = build_teddy_strings(a, px.pref_alts, alt_fold); }
+                    }
+                }
+            }
+        }
+    }
+    let plen = px.pref_prefix.len();
+    let rlen = px.pref_required.len();
+    var p1_better = plen == 1;
+    if p1_better and rlen == 1 {
+        let pb = px.pref_prefix.as_bytes();
+        let rb = px.pref_required.as_bytes();
+        if byte_frequency(rb[0]) < byte_frequency(pb[0]) { p1_better = false; }
+    }
+    let has_alt2 = (px.pref_multi.count >= 2 and px.pref_multi.min_len >= 2) or (px.pref_teddy.active and px.pref_teddy.min_len >= 2);
+    let has_alt1 = px.pref_multi.count >= 2 or px.pref_teddy.active;
+    if plen >= 2 and (rlen <= plen + 2 or (px.pref_required_ascii and !px.pref_prefix_ascii)) {
+        px.chunk_prefilter = 1;
+        px.pref_needs_ascii = px.pref_prefix_ascii;
+    } else if rlen >= 2 and rlen > plen {
+        px.chunk_prefilter = 3;
+        px.pref_needs_ascii = px.pref_required_ascii;
+    } else if has_alt2 {
+        px.chunk_prefilter = if alt_is_prefix { 2 } else { 4 };
+        px.pref_needs_ascii = px.pref_alts_ascii;
+    } else if p1_better {
+        px.chunk_prefilter = 1;
+        px.pref_needs_ascii = px.pref_prefix_ascii;
+    } else if has_alt1 {
+        px.chunk_prefilter = if alt_is_prefix { 2 } else { 4 };
+        px.pref_needs_ascii = px.pref_alts_ascii;
+    } else if rlen == 1 {
+        px.chunk_prefilter = 3;
+        px.pref_needs_ascii = px.pref_required_ascii;
+    } else {
+        px.chunk_prefilter = 0;
+        px.pref_needs_ascii = false;
+    }
+    return;
+}
+
+fn px_chunk_hit(px: Px, bytes: []u8, from: i64) -> i64 {
+    if px.chunk_prefilter == 1 {
+        return scan_literal_prefilter(bytes, from, px.pref_prefix.as_bytes(), px.pref_prefix_pair, px.pref_prefix_fold);
+    }
+    if px.chunk_prefilter == 2 or px.chunk_prefilter == 4 {
+        if px.pref_teddy.active { return teddy_scan_strings(px.pref_teddy, px.pref_alts, bytes, from); }
+        return multi_pair_scan_strings(px.pref_multi, px.pref_alts, bytes, from);
+    }
+    if px.chunk_prefilter == 3 {
+        return scan_literal_prefilter(bytes, from, px.pref_required.as_bytes(), px.pref_required_pair, px.pref_required_fold);
+    }
+    return from;
+}
+
+fn px_chunk_hit_fused(px: Px, bytes: []u8, from: i64) -> FusedResult {
+    if px.chunk_prefilter == 1 {
+        return scan_literal_fused(bytes, from, px.pref_prefix.as_bytes(), px.pref_prefix_pair.start, px.pref_prefix_pair.end, px.pref_prefix_fold, px.pref_needs_ascii);
+    }
+    if px.chunk_prefilter == 2 or px.chunk_prefilter == 4 {
+        if px.pref_teddy.active { return teddy_scan_strings_fused(px.pref_teddy, px.pref_alts, bytes, from); }
+        return multi_pair_scan_strings_fused(px.pref_multi, px.pref_alts, bytes, from);
+    }
+    if px.chunk_prefilter == 3 {
+        return scan_literal_fused(bytes, from, px.pref_required.as_bytes(), px.pref_required_pair.start, px.pref_required_pair.end, px.pref_required_fold, px.pref_needs_ascii);
+    }
+    return FusedResult { hit: from, clean_until: from, has_nul: false, non_ascii: false };
+}
 fn px_wrap(a: Allocator, var p: PxParser, root: i64, flags: i64, whole: bool, words: bool) -> Failure!i64 {
     var node = try px_node(a, var p, px_n_group, root, -1, 0, 0, 0);
     if words {
@@ -1133,6 +1491,7 @@ fn px_build(a: Allocator, var px: Px, patterns: array::Array<string::String>, fi
     if words { px.sensitive = (flags & px_f_uni) != 0; }
     px_analyze(var px, p.nodes, fixed);
     px.required = px_required(p.nodes, root, 0);
+    try px_extract_prefilter(a, var px, p.nodes, root);
     let _ = try px_emit(a, var px, px_op_save, 0, 0, 0);
     try px_compile_node(a, var px, p.nodes, root, 0);
     let _ = try px_emit(a, var px, px_op_save, 1, 0, 0);
@@ -1146,22 +1505,40 @@ fn px_build(a: Allocator, var px: Px, patterns: array::Array<string::String>, fi
 
 fn px_prepare(a: Allocator, px: Px, var st: PxState) -> Failure!void {
     let total = px.groups * 2 + px.regs;
+    if total == 2 and st.slots.len() >= 2 {
+        try st.slots.set(0, -1);
+        try st.slots.set(1, -1);
+        st.stack.clear(a);
+        st.steps = 0;
+        return;
+    }
     while st.slots.len() < total { try st.slots.push_alloc(a, -1); }
     for 0..total |i| { try st.slots.set(i, -1); }
     st.stack.clear(a);
     st.steps = 0;
     return;
 }
-fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure!?Span {
+fn px_find_opts(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64, skip_first_pref: bool) -> Failure!?Span {
     if !px.active { return null; }
     let n = mem::len(s);
     if from > n { return null; }
-    if px.required >= 0 and scan1(s, from, cast<u8>(px.required)) >= n { return null; }
+    if from == 0 and px.required >= 0 and scan1(s, 0, cast<u8>(px.required)) >= n { return null; }
+    let use_chunk = px.chunk_prefilter > 0 and (!px.pref_needs_ascii or utf8_is_ascii_chunk(s[from..n]));
+    if !skip_first_pref and from == 0 and use_chunk and (px.chunk_prefilter == 3 or px.chunk_prefilter == 4) {
+        if px_chunk_hit(px, s, 0) >= n { return null; }
+    }
     try px_prepare(a, px, var st);
     let uni = px.uni;
+    let use_prefix_jump = use_chunk and (px.chunk_prefilter == 1 or px.chunk_prefilter == 2);
+    var skip_pref = skip_first_pref;
     var at = from;
     while at <= n {
-        if px.prefilter {
+        if skip_pref {
+            skip_pref = false;
+        } else if use_prefix_jump {
+            at = px_chunk_hit(px, s, at);
+            if at >= n { return null; }
+        } else if px.prefilter {
             while at < n and !has_bit(px.first, s[at]) { at = at + 1; }
             if at >= n { return null; }
         }
@@ -1172,6 +1549,9 @@ fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure
         else { at = at + 1; }
     }
     return null;
+}
+fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure!?Span {
+    return px_find_opts(a, px, var st, s, from, false);
 }
 fn px_nul_lines(var px: Px) -> Failure!void {
     for 0..px.code.len() |i| {

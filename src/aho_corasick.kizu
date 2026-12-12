@@ -531,3 +531,84 @@ fn matcher_find(a: Allocator, matcher: Matcher, var vm: Vm, bytes: []u8, from: i
     }
     return null;
 }
+
+fn matcher_can_fuse_lit(matcher: Matcher) -> bool {
+    if !matcher.literal or matcher.has_newline { return false; }
+    if matcher.teddy.active { return true; }
+    if matcher.multi.count >= 2 { return true; }
+    if matcher.literals.len() == 1 {
+        if matcher.literals.at(0) |lit| { return lit.text.len() > 0; }
+    }
+    return false;
+}
+
+fn matcher_fused_lit(matcher: Matcher, bytes: []u8, from: i64) -> FusedResult {
+    let length = mem::len(bytes);
+    if from < 0 or from >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: false }; }
+    if matcher.teddy.active {
+        let t = matcher.teddy;
+        var at = from;
+        var na = false;
+        var best_clean = from;
+        while at < length {
+            let r = teddy_next_fused(t, bytes, at);
+            if r.non_ascii { na = true; }
+            if r.clean_until > best_clean { best_clean = r.clean_until; }
+            if r.has_nul { return FusedResult { hit: length, clean_until: best_clean, has_nul: true, non_ascii: na }; }
+            if r.hit >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na }; }
+            var mask = t.b0[cast<i64>(bytes[r.hit + t.d0])];
+            if t.min_len >= 2 { mask = mask & t.b1[cast<i64>(bytes[r.hit + t.d1])]; }
+            if t.d2 >= 0 { mask = mask & t.b2[cast<i64>(bytes[r.hit + t.d2])]; }
+            if t.d3 >= 0 { mask = mask & t.b3[cast<i64>(bytes[r.hit + t.d3])]; }
+            if mask != 0 {
+                if verify_teddy_at(matcher, bytes, r.hit, mask) |_| {
+                    return FusedResult { hit: r.hit, clean_until: best_clean, has_nul: false, non_ascii: na };
+                }
+            }
+            at = r.hit + 1;
+        }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    if matcher.multi.count >= 2 {
+        let mp = matcher.multi;
+        if mp.min_len >= 2 and length >= mp.min_len and from < length - mp.min_len + 1 {
+            let limit = length - mp.min_len + 1;
+            var na = false;
+            if check_range_nul_ascii(bytes, from, from + mp.d0, var na) {
+                return FusedResult { hit: length, clean_until: from, has_nul: true, non_ascii: na };
+            }
+            let s0 = bytes[mp.d0..mp.d0 + limit];
+            let s1 = bytes[mp.d1..mp.d1 + limit];
+            var at = from;
+            var best_clean = from;
+            while at < limit {
+                let r = scan_pair2_slices_fused(s0, s1, at, mp.f[0], mp.g[0], mp.f[1], mp.g[1]);
+                if r.non_ascii { na = true; }
+                if r.clean_until > best_clean { best_clean = r.clean_until; }
+                if r.has_nul { return FusedResult { hit: length, clean_until: mp.d0 + best_clean, has_nul: true, non_ascii: na }; }
+                if r.hit >= limit { break; }
+                if verify_multi_at(matcher, bytes, r.hit) |_| {
+                    return FusedResult { hit: r.hit, clean_until: mp.d0 + best_clean, has_nul: false, non_ascii: na };
+                }
+                at = r.hit + 1;
+            }
+            if check_range_nul_ascii(bytes, mp.d0 + limit, length, var na) {
+                return FusedResult { hit: length, clean_until: mp.d0 + limit, has_nul: true, non_ascii: na };
+            }
+            return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+        }
+        var na = false;
+        let nul = scan_nul_ascii(bytes[from..length], var na);
+        if nul < length - from { return FusedResult { hit: length, clean_until: from + nul, has_nul: true, non_ascii: na }; }
+        if small_literal_find(matcher, bytes, from) |span| {
+            return FusedResult { hit: span.start, clean_until: length, has_nul: false, non_ascii: na };
+        }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    if matcher.literals.len() == 1 {
+        if matcher.literals.at(0) |lit| {
+            return scan_literal_fused(bytes, from, lit.text.as_bytes(), lit.first, lit.second, matcher.fold, matcher.px_mode == 1);
+        }
+    }
+    return FusedResult { hit: from, clean_until: from, has_nul: false, non_ascii: false };
+}

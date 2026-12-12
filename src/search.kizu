@@ -143,6 +143,7 @@ fn emit_context(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
             var context_end = end;
             if context_end > start and bytes[context_end - 1] == '\n' { context_end = context_end - 1; }
             if shared.options.crlf and context_end > start and bytes[context_end - 1] == '\r' { context_end = context_end - 1; }
+            if shared.matcher.px_mode == 1 and !scan.chunk_ascii { scan.fancy = !utf8_is_ascii_chunk(bytes[start..context_end]); }
             let _ = try collect_line(a, shared, var scan, bytes[start..context_end], true);
             try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], line, base + start, false); state.last_printed = line;
         }
@@ -170,6 +171,7 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
             try begin_output(a, shared, var scan, var state, path);
             if shared.options.before > 0 or shared.options.after > 0 {
                 try emit_context(a, shared, var scan, var state, path, bytes, start, base);
+                if shared.matcher.px_mode == 1 and !scan.chunk_ascii { scan.fancy = !utf8_is_ascii_chunk(bytes[start..length]); }
                 let _ = try collect_line(a, shared, var scan, bytes[start..length], false);
                 if shared.options.invert { scan.spans.clear(a); }
             }
@@ -213,9 +215,20 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
     let length = mem::len(bytes);
     let need_line_num = shared.options.line_number or shared.options.json or shared.options.before > 0 or shared.options.after > 0;
     let need_spans = shared.options.only or shared.options.vimgrep or shared.options.json or shared.options.column or shared.options.color == 1 or shared.options.mode == Mode::CountMatches or shared.options.has_replace;
-    scan.fancy = shared.matcher.px_mode == 2 or (shared.matcher.px_mode == 1 and !utf8_is_ascii_chunk(bytes[at..length]));
+    let hint = scan.ascii_hint;
+    scan.ascii_hint = -1;
+    var is_ascii = false;
+    let want_ascii = shared.matcher.px_mode == 1 or (!shared.matcher.literal and shared.matcher.regex.class_run_min > 0 and shared.matcher.regex.class_run_ascii_only) or (shared.matcher.px_mode == 2 and shared.matcher.px.chunk_prefilter > 0 and shared.matcher.px.pref_needs_ascii);
+    if want_ascii {
+        if hint >= 0 { is_ascii = hint == 1; }
+        else { is_ascii = utf8_is_ascii_chunk(bytes[at..length]); }
+    }
+    scan.chunk_ascii = is_ascii;
+    scan.fancy = shared.matcher.px_mode == 2 or (shared.matcher.px_mode == 1 and !is_ascii);
     let simple_lit = shared.options.plain and !scan.fancy and shared.matcher.literal and !shared.matcher.has_newline and !shared.options.invert and !shared.options.whole and shared.options.before == 0 and shared.options.after == 0;
     let simple_re = shared.options.plain and !scan.fancy and !shared.matcher.literal and shared.matcher.regex.chunk_prefilter > 0 and !shared.options.invert and shared.options.before == 0 and shared.options.after == 0;
+    let simple_cr = shared.options.plain and !scan.fancy and !shared.matcher.literal and shared.matcher.regex.class_run_min > 0 and (!shared.matcher.regex.class_run_ascii_only or is_ascii) and !shared.options.invert and shared.options.before == 0 and shared.options.after == 0;
+    let simple_px = shared.options.plain and scan.fancy and shared.matcher.px_mode == 2 and shared.matcher.px.chunk_prefilter > 0 and (!shared.matcher.px.pref_needs_ascii or is_ascii) and !shared.options.invert and shared.options.before == 0 and shared.options.after == 0;
     if simple_lit {
         while at < length {
             if shared.stop.load(sync::Ordering::Relaxed) or state.stopped { return at; }
@@ -321,6 +334,105 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
         }
         return at;
     }
+    if simple_cr {
+        while at < length {
+            if shared.stop.load(sync::Ordering::Relaxed) or state.stopped { return at; }
+            let hit = regex_class_run_hit(shared.matcher.regex, bytes, at);
+            if hit >= length {
+                var stop = length;
+                if !eof { stop = rfind1(bytes, at, length, '\n'); }
+                if need_line_num and stop > at { state.line = state.line + count_newlines(bytes[at..stop]); }
+                return stop;
+            }
+            let start = rfind1(bytes, at, hit, '\n');
+            let newline = find_nl(bytes, hit);
+            if newline == length and !eof {
+                if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
+                return start;
+            }
+            if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
+            let end = minimum(newline + 1, length);
+            if state.defer_nul {
+                if check_deferred_nul(var state, bytes) { return start; }
+            }
+            if !need_spans {
+                if shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWithout or (state.binary and !shared.options.json and shared.options.mode == Mode::Lines) {
+                    state.selected = 1; state.matches = 1; state.stopped = true;
+                    if shared.options.mode != Mode::FilesWithout { record_match_scan(shared, var scan); }
+                    return start;
+                }
+                if shared.options.mode == Mode::Count {
+                    state.selected = state.selected + 1;
+                    state.matches = state.matches + 1;
+                    if state.selected >= shared.options.max_count { state.stopped = true; }
+                } else if shared.options.mode == Mode::Lines {
+                    try emit_fast_match_line(a, shared, var scan, var state, path, bytes, start, newline, base);
+                }
+            } else {
+                let previous = scan.output.len();
+                try process_line(a, shared, var scan, var state, path, bytes, start, end, base);
+                state.printed = state.printed + scan.output.len() - previous;
+            }
+            at = end;
+            if need_line_num { state.line = state.line + 1; }
+            if scan.output.len() >= 1048576 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
+        }
+        return at;
+    }
+    if simple_px {
+        let prefix_jump = shared.matcher.px.chunk_prefilter <= 2 and !shared.options.whole;
+        while at < length {
+            if shared.stop.load(sync::Ordering::Relaxed) or state.stopped { return at; }
+            let hit = px_chunk_hit(shared.matcher.px, bytes, at);
+            if hit >= length {
+                var stop = length;
+                if !eof { stop = rfind1(bytes, at, length, '\n'); }
+                if need_line_num and stop > at { state.line = state.line + count_newlines(bytes[at..stop]); }
+                return stop;
+            }
+            let start = rfind1(bytes, at, hit, '\n');
+            let newline = find_nl(bytes, hit);
+            if newline == length and !eof {
+                if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
+                return start;
+            }
+            if need_line_num and start > at { state.line = state.line + count_newlines(bytes[at..start]); }
+            let end = minimum(newline + 1, length);
+            if !need_spans {
+                var start_at: i64 = 0;
+                if prefix_jump { start_at = hit - start; }
+                if try px_find_opts(a, shared.matcher.px, var scan.px, bytes[start..newline], start_at, prefix_jump) |_| {
+                    if state.defer_nul {
+                        if check_deferred_nul(var state, bytes) { return start; }
+                    }
+                    if shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWithout or (state.binary and !shared.options.json and shared.options.mode == Mode::Lines) {
+                        state.selected = 1; state.matches = 1; state.stopped = true;
+                        if shared.options.mode != Mode::FilesWithout { record_match_scan(shared, var scan); }
+                        return start;
+                    }
+                    if shared.options.mode == Mode::Count {
+                        state.selected = state.selected + 1;
+                        state.matches = state.matches + 1;
+                        if state.selected >= shared.options.max_count { state.stopped = true; }
+                    } else if shared.options.mode == Mode::Lines {
+                        try emit_fast_match_line(a, shared, var scan, var state, path, bytes, start, newline, base);
+                    }
+                }
+            } else {
+                if state.defer_nul {
+                    if check_deferred_nul(var state, bytes) { return start; }
+                }
+                let previous = scan.output.len();
+                try process_line(a, shared, var scan, var state, path, bytes, start, end, base);
+                state.printed = state.printed + scan.output.len() - previous;
+            }
+            at = end;
+            if need_line_num { state.line = state.line + 1; }
+            if scan.output.len() >= 1048576 or shared.options.line_buffered { try output_flush(handle, a, shared, var scan, false); }
+        }
+        return at;
+    }
+    let per_line_ascii = shared.matcher.px_mode == 1 and !is_ascii;
     while at < length {
         if shared.stop.load(sync::Ordering::Relaxed) or state.stopped { return at; }
         let newline = find_nl(bytes, at);
@@ -329,6 +441,7 @@ fn scan_chunk(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var stat
         if state.defer_nul {
             if check_deferred_nul(var state, bytes) { return at; }
         }
+        if per_line_ascii { scan.fancy = !utf8_is_ascii_chunk(bytes[at..newline]); }
         let previous = scan.output.len();
         try process_line(a, shared, var scan, var state, path, bytes, at, end, base);
         state.printed = state.printed + scan.output.len() - previous;
@@ -383,7 +496,7 @@ fn display_path(options: Options, path: []u8) -> []u8 {
     return path;
 }
 fn rgbuf_new() -> RgBuf { return RgBuf { cap: 65536, p: 0, r: 0, first: true, nul_start: -1, nul_at: -1 }; }
-fn rgbuf_advance(var e: RgBuf, data: []u8, base: i64, eof: bool) -> void {
+fn rgbuf_advance_checked(var e: RgBuf, data: []u8, base: i64, eof: bool, clean_until: i64, track_ascii: bool, var non_ascii: bool) -> void {
     let avail = base + mem::len(data);
     while e.nul_start < 0 and e.r < avail {
         let free = e.cap - (e.r - e.p);
@@ -396,13 +509,23 @@ fn rgbuf_advance(var e: RgBuf, data: []u8, base: i64, eof: bool) -> void {
             end = avail;
         }
         let region = data[e.r - base..end - base];
-        let nul = scan_nul(region);
-        if nul < mem::len(region) { e.nul_start = e.p; e.nul_at = e.r + nul; return; }
+        if end > clean_until {
+            var scan_off: i64 = 0;
+            if clean_until > e.r { scan_off = clean_until - e.r; }
+            let sub = region[scan_off..mem::len(region)];
+            let nul = if track_ascii { scan_nul_ascii(sub, var non_ascii) } else { scan_nul(sub) };
+            if nul < mem::len(sub) { e.nul_start = e.p; e.nul_at = e.r + scan_off + nul; return; }
+        }
         e.first = false;
         let nl = rfind1(region, 0, mem::len(region), '\n');
         if nl > 0 { e.p = e.r + nl; }
         e.r = end;
     }
+    return;
+}
+fn rgbuf_advance(var e: RgBuf, data: []u8, base: i64, eof: bool) -> void {
+    var dummy = false;
+    rgbuf_advance_checked(var e, data, base, eof, 0, false, var dummy);
     return;
 }
 fn swap_nul_newline(var bytes: []u8) -> void {
@@ -451,29 +574,37 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
         try fill_zero_bytes(a, var worker.buffer, init_len);
     }
     let early_stop = shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::Quiet;
+    let skip_fstat = !explicit and !shared.options.stats and shared.options.max_filesize < 0 and (early_stop or shared.options.mode == Mode::FilesWithout);
     var use_pread = false;
     var known_size: i64 = -1;
     var file_pos: i64 = 0;
-    if file.metadata(handle) |opt_meta| {
-        if opt_meta |meta| {
-            if meta.kind == fs::EntryKind::Directory { return fs::Error::IsDirectory; }
-            if meta.kind == fs::EntryKind::File {
-                use_pread = true;
-                if meta.size > 0 and meta.size <= 9223372036854775807 {
-                    known_size = cast<i64>(meta.size);
-                    if !early_stop and known_size > worker.buffer.len() and worker.buffer.len() < 266240 {
-                        let target = minimum(266240, known_size);
-                        let add = target - worker.buffer.len();
-                        try fill_zero_bytes(a, var worker.buffer, add);
+    if !skip_fstat {
+        if file.metadata(handle) |opt_meta| {
+            if opt_meta |meta| {
+                if meta.kind == fs::EntryKind::Directory { return fs::Error::IsDirectory; }
+                if meta.kind == fs::EntryKind::File {
+                    use_pread = true;
+                    if meta.size > 0 and meta.size <= 9223372036854775807 {
+                        known_size = cast<i64>(meta.size);
+                        if !early_stop and known_size > worker.buffer.len() and worker.buffer.len() < 266240 {
+                            let target = minimum(266240, known_size);
+                            let add = target - worker.buffer.len();
+                            try fill_zero_bytes(a, var worker.buffer, add);
+                        }
                     }
                 }
             }
-        }
-    } else |_| {}
+        } else |_| {}
+    }
     let detect = !shared.options.text;
     let convert = explicit or shared.options.binary;
     var mmap_like = false;
     comptime if std::target::is_windows() { mmap_like = explicit and !shared.options.binary; }
+    let need_line_num = shared.options.line_number or shared.options.json or shared.options.before > 0 or shared.options.after > 0;
+    let can_fuse_lit = detect and !mmap_like and shared.options.plain and !shared.options.invert and !shared.options.whole and shared.options.before == 0 and shared.options.after == 0 and shared.matcher.px_mode <= 1 and matcher_can_fuse_lit(shared.matcher);
+    let can_fuse_re = detect and !mmap_like and shared.options.plain and !shared.options.invert and shared.options.before == 0 and shared.options.after == 0 and shared.matcher.px_mode <= 1 and !shared.matcher.literal and shared.matcher.regex.chunk_prefilter > 0;
+    let can_fuse_cr = detect and !mmap_like and shared.options.plain and !shared.options.invert and shared.options.before == 0 and shared.options.after == 0 and shared.matcher.px_mode <= 1 and !shared.matcher.literal and shared.matcher.regex.class_run_min > 0;
+    let can_fuse_px = detect and !mmap_like and shared.options.plain and !shared.options.invert and shared.options.before == 0 and shared.options.after == 0 and shared.matcher.px_mode == 2 and shared.matcher.px.chunk_prefilter > 0;
     var emu = rgbuf_new();
     var used = 0;
     var processed = 0;
@@ -487,6 +618,7 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
             try fill_zero_bytes(a, var worker.buffer, additional);
         }
         var got: i64 = 0;
+        var read_eof = false;
         {
             let writable = worker.buffer.as_mut_bytes();
             var want = mem::len(writable) - used;
@@ -495,8 +627,10 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
                     let rem = known_size - file_pos;
                     if rem <= 0 {
                         got = 0;
+                        read_eof = true;
                     } else {
                         if early_stop and first and want > 65536 { want = 65536; }
+                        else if detect and !mmap_like and used == 0 and want > 262144 { want = 262144; }
                         if want > rem { want = rem; }
                         else if want >= 4096 { want = want - (want % 4096); }
                         got = try file.read_at(handle, cast<u64>(file_pos), var writable[used..used + want]);
@@ -513,12 +647,24 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
                     }
                 }
             } else {
-                if want >= 4096 { want = want - (want % 4096); }
-                got = try file.read(handle, var writable[used..used + want]);
+                if early_stop and first and want > 65536 { want = 65536; }
+                else if detect and !mmap_like and used == 0 and want > 262144 { want = 262144; }
+                else if want >= 4096 { want = want - (want % 4096); }
+                if skip_fstat {
+                    let target = used + want;
+                    while used + got < target {
+                        let n = try file.read(handle, var writable[used + got..target]);
+                        if n <= 0 { read_eof = true; break; }
+                        got = got + n;
+                    }
+                } else {
+                    got = try file.read(handle, var writable[used..used + want]);
+                    if got <= 0 { read_eof = true; }
+                }
             }
         }
         used = used + got;
-        let eof = got == 0 or (known_size > 0 and file_pos >= known_size);
+        let eof = read_eof or got == 0 or (known_size > 0 and file_pos >= known_size);
         if used == 0 and eof { break; }
         if first {
             first = false;
@@ -549,29 +695,94 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
         }
         var limit = used;
         var split = -1;
+        var skip_scan = false;
         if detect and !mmap_like {
             if emu.nul_start < 0 {
-                {
-                    let storage = worker.buffer.as_bytes();
-                    rgbuf_advance(var emu, storage[0..used], base, eof);
-                }
-                if emu.nul_start >= 0 {
-                    state.binary_offset = emu.nul_at;
-                    if !convert {
-                        state.quit = true;
-                        limit = emu.nul_start - base;
-                    } else {
-                        split = emu.nul_start - base;
-                        let writable = worker.buffer.as_mut_bytes();
-                        replace_nul(var writable, emu.nul_at - base, used);
+                if (can_fuse_lit or can_fuse_re or can_fuse_cr or can_fuse_px) and used > processed {
+                    var fused = FusedResult { hit: processed, clean_until: processed, has_nul: false, non_ascii: false };
+                    {
+                        let storage = worker.buffer.as_bytes();
+                        if can_fuse_lit { fused = matcher_fused_lit(shared.matcher, storage[0..used], processed); }
+                        else if can_fuse_re { fused = regex_chunk_hit_fused(shared.matcher.regex, storage[0..used], processed, shared.matcher.px_mode == 1); }
+                        else if can_fuse_cr { fused = regex_class_run_hit_fused(shared.matcher.regex, storage[0..used], processed); }
+                        else { fused = px_chunk_hit_fused(shared.matcher.px, storage[0..used], processed); }
                     }
-                } else if !eof { limit = maximum(processed, emu.p - base); }
+                    let need_ascii = shared.matcher.px_mode == 1 or (can_fuse_cr and shared.matcher.regex.class_run_ascii_only) or (can_fuse_px and shared.matcher.px.pref_needs_ascii);
+                    let clean_end = if fused.has_nul { 0 } else { base + fused.clean_until };
+                    let old_r = emu.r - base;
+                    var rest_na = fused.non_ascii;
+                    {
+                        let storage = worker.buffer.as_bytes();
+                        rgbuf_advance_checked(var emu, storage[0..used], base, eof, clean_end, need_ascii, var rest_na);
+                    }
+                    if emu.nul_start >= 0 {
+                        state.binary_offset = emu.nul_at;
+                        if !convert {
+                            state.quit = true;
+                            limit = emu.nul_start - base;
+                        } else {
+                            split = emu.nul_start - base;
+                            let writable = worker.buffer.as_mut_bytes();
+                            replace_nul(var writable, emu.nul_at - base, used);
+                        }
+                    } else {
+                        if !eof { limit = maximum(processed, emu.p - base); }
+                        if !fused.has_nul and !(need_ascii and fused.non_ascii) {
+                            if fused.hit >= limit {
+                                let storage = worker.buffer.as_bytes();
+                                var stop = limit;
+                                if !(eof and limit == used) { stop = rfind1(storage[0..limit], processed, limit, '\n'); }
+                                if need_line_num and stop > processed { state.line = state.line + count_newlines(storage[processed..stop]); }
+                                processed = stop;
+                                state.bytes = base + processed;
+                                skip_scan = true;
+                            } else {
+                                let storage = worker.buffer.as_bytes();
+                                let lstart = rfind1(storage[0..limit], processed, fused.hit, '\n');
+                                if need_line_num and lstart > processed { state.line = state.line + count_newlines(storage[processed..lstart]); }
+                                processed = lstart;
+                                if need_ascii and fused.clean_until >= old_r and emu.r >= base + limit {
+                                    worker.scan.ascii_hint = if rest_na { 0 } else { 1 };
+                                }
+                            }
+                        } else if need_ascii and fused.non_ascii {
+                            worker.scan.ascii_hint = 0;
+                        }
+                    }
+                } else {
+                    let track_ascii = shared.matcher.px_mode == 1;
+                    let old_r = emu.r - base;
+                    var na = false;
+                    {
+                        let storage = worker.buffer.as_bytes();
+                        rgbuf_advance_checked(var emu, storage[0..used], base, eof, 0, track_ascii, var na);
+                        if track_ascii and !na and old_r > processed {
+                            if !utf8_is_ascii_chunk(storage[processed..minimum(old_r, used)]) { na = true; }
+                        }
+                    }
+                    if emu.nul_start >= 0 {
+                        state.binary_offset = emu.nul_at;
+                        if !convert {
+                            state.quit = true;
+                            limit = emu.nul_start - base;
+                        } else {
+                            split = emu.nul_start - base;
+                            let writable = worker.buffer.as_mut_bytes();
+                            replace_nul(var writable, emu.nul_at - base, used);
+                        }
+                    } else {
+                        if !eof { limit = maximum(processed, emu.p - base); }
+                        if track_ascii and emu.r >= base + limit {
+                            worker.scan.ascii_hint = if na { 0 } else { 1 };
+                        }
+                    }
+                }
             } else if convert {
                 let writable = worker.buffer.as_mut_bytes();
                 replace_nul(var writable, used - got, used);
             }
         }
-        {
+        if !skip_scan {
             let storage = worker.buffer.as_bytes();
             if state.quit {
                 if limit > processed { processed = try scan_chunk(handle, a, shared, var worker.scan, var state, path, storage[0..limit], processed, base, false); }
@@ -590,13 +801,16 @@ fn search_stream(handle: Io, a: Allocator, shared: Shared, var worker: Worker, p
                 if state.binary and mmap_like { state.bytes = 0; state.stopped = true; }
             }
             if (eof and limit == used) or state.stopped { break; }
+        } else {
+            if (eof and limit == used) or state.stopped { break; }
         }
         let keep = retain_start(worker.buffer.as_bytes(), processed, shared.options.before);
         if keep > 0 {
             let writable = worker.buffer.as_mut_bytes();
-            for keep..used |i| { writable[i - keep] = writable[i]; }
+            shift_bytes_down(var writable, keep, used);
             used = used - keep; processed = processed - keep; base = base + keep;
-        } else if used == worker.buffer.len() and worker.buffer.len() < 266240 {
+        }
+        if worker.buffer.len() < 266240 and (skip_fstat or used == worker.buffer.len()) {
             let add = 266240 - worker.buffer.len();
             try fill_zero_bytes(a, var worker.buffer, add);
         }

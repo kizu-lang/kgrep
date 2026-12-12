@@ -228,3 +228,25 @@ fn regex_chunk_hit(regex: Regex, bytes: []u8, from: i64) -> i64 {
     }
     return from;
 }
+
+fn regex_chunk_hit_fused(regex: Regex, bytes: []u8, from: i64, need_ascii: bool) -> FusedResult {
+    if regex.chunk_prefilter == 1 {
+        return scan_literal_fused(bytes, from, regex.prefix.as_bytes(), regex.prefix_pair.start, regex.prefix_pair.end, regex.prefix_fold, need_ascii);
+    }
+    if regex.chunk_prefilter == 2 {
+        if regex.prefix_teddy.active { return teddy_scan_strings_fused(regex.prefix_teddy, regex.prefix_alts, bytes, from); }
+        return multi_pair_scan_strings_fused(regex.prefix_multi, regex.prefix_alts, bytes, from);
+    }
+    if regex.chunk_prefilter == 3 {
+        return scan_literal_fused(bytes, from, regex.required.as_bytes(), regex.required_pair.start, regex.required_pair.end, regex.required_fold, need_ascii);
+    }
+    return FusedResult { hit: from, clean_until: from, has_nul: false, non_ascii: false };
+}
+
+fn regex_class_run_hit(regex: Regex, bytes: []u8, from: i64) -> i64 {
+    return class_run_scan(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_min, bytes, from);
+}
+
+fn regex_class_run_hit_fused(regex: Regex, bytes: []u8, from: i64) -> FusedResult {
+    return class_run_scan_fused(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_min, bytes, from);
+}

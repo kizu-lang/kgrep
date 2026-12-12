@@ -442,13 +442,17 @@ fn expand_dir_parallel(handle: Io, a: Allocator, shared: Shared, var worker: Wor
     var j = 0;
     while j < end_j {
         if shared.stop.load(sync::Ordering::Relaxed) { break; }
-        if (j & 3) == 0 and shared.idle_workers.load(sync::Ordering::Relaxed) > 0 {
+        if (j & 7) == 0 and shared.idle_workers.load(sync::Ordering::Relaxed) > 0 {
             if local.len() > 0 { try scheduler_donate(a, shared, var local, true); }
             let rem = end_j - j;
-            if rem > 4 {
-                let batch_size = maximum(2, minimum(16, rem / maximum(2, shared.jobs)));
-                try donate_remaining_files(a, shared, worker, file_indices, dir_path, child_ctx_id, task.depth, task.device, child_in_repo, j + batch_size, end_j, batch_size);
-                end_j = j + batch_size;
+            if rem >= 12 {
+                let idle = maximum(1, shared.idle_workers.load(sync::Ordering::Relaxed));
+                let chunks = minimum(idle + 1, shared.jobs);
+                let batch_size = maximum(8, minimum(32, rem / maximum(2, chunks)));
+                if rem > batch_size {
+                    try donate_remaining_files(a, shared, worker, file_indices, dir_path, child_ctx_id, task.depth, task.device, child_in_repo, j + batch_size, end_j, batch_size);
+                    end_j = j + batch_size;
+                }
             }
         }
         let item = worker.dir_items.get_or_panic(file_indices.get_or_panic(j));
@@ -713,7 +717,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         var file_jobs: i64 = 1;
         if options.jobs > 0 { file_jobs = minimum(256, maximum(1, options.jobs)); }
         else { file_jobs = minimum(8, maximum(1, thread::cpu_count(handle))); }
-        if can_parallel_file(options, single_size, file_jobs) and matcher.px_mode == 0 and !options.has_replace and !options.multiline and !options.no_pf and (options.encoding == Encoding::Auto or options.encoding == Encoding::None) {
+        if can_parallel_file(options, single_size, file_jobs) and (matcher.px_mode <= 1 or matcher.px.chunk_prefilter > 0) and !options.has_replace and !options.multiline and !options.no_pf and (options.encoding == Encoding::Auto or options.encoding == Encoding::None) {
             var single_path = string::new_alloc(a); defer single_path.deinit(a);
             if options.paths.at(0) |p0| { try single_path.append_bytes_alloc(a, p0.as_bytes()); }
             if fs::open(handle, single_path.as_bytes()) |opened| {

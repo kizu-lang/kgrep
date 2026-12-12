@@ -43,18 +43,376 @@ fn scan1(bytes: []u8, start: i64, b0: u8) -> i64 {
 }
 
 fn scan_nul(bytes: []u8) -> i64 {
+    return scan1(bytes, 0, 0);
+}
+
+fn scan_nul_ascii(bytes: []u8, var non_ascii: bool) -> i64 {
     let length = mem::len(bytes);
     var at = 0;
     let zero = simd::splat_u8x32(0);
-    while at <= length - 256 {
-        let m0 = simd::eq_u8x32(simd::load_u8x32(bytes, at), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 32), zero);
-        let m1 = simd::eq_u8x32(simd::load_u8x32(bytes, at + 64), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 96), zero);
-        let m2 = simd::eq_u8x32(simd::load_u8x32(bytes, at + 128), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 160), zero);
-        let m3 = simd::eq_u8x32(simd::load_u8x32(bytes, at + 192), zero) | simd::eq_u8x32(simd::load_u8x32(bytes, at + 224), zero);
-        if simd::bitmask_u8x32((m0 | m1) | (m2 | m3)) != 0 { return scan1(bytes, at, 0); }
-        at = at + 256;
+    var or_acc = zero;
+    while at <= length - 128 {
+        let x0 = simd::load_u8x32(bytes, at);
+        let x1 = simd::load_u8x32(bytes, at + 32);
+        let x2 = simd::load_u8x32(bytes, at + 64);
+        let x3 = simd::load_u8x32(bytes, at + 96);
+        or_acc = or_acc | ((x0 | x1) | (x2 | x3));
+        let m = (simd::eq_u8x32(x0, zero) | simd::eq_u8x32(x1, zero)) | (simd::eq_u8x32(x2, zero) | simd::eq_u8x32(x3, zero));
+        if simd::bitmask_u8x32(m) != 0 {
+            if simd::bitmask_u8x32(or_acc) != 0 { non_ascii = true; }
+            return scan1(bytes, at, 0);
+        }
+        at = at + 128;
     }
-    return scan1(bytes, at, 0);
+    while at <= length - 32 {
+        let x = simd::load_u8x32(bytes, at);
+        or_acc = or_acc | x;
+        let mask = simd::bitmask_u8x32(simd::eq_u8x32(x, zero));
+        if mask != 0 {
+            if simd::bitmask_u8x32(or_acc) != 0 { non_ascii = true; }
+            return at + cast<i64>(math::trailing_zeros<u32>(mask));
+        }
+        at = at + 32;
+    }
+    if simd::bitmask_u8x32(or_acc) != 0 { non_ascii = true; }
+    while at < length {
+        let c = bytes[at];
+        if c >= 0x80 { non_ascii = true; }
+        if c == 0 { return at; }
+        at = at + 1;
+    }
+    return length;
+}
+
+struct FusedResult {
+    hit: i64,
+    clean_until: i64,
+    has_nul: bool,
+    non_ascii: bool,
+}
+
+fn scan1_fused(bytes: []u8, start: i64, b0: u8) -> FusedResult {
+    let length = mem::len(bytes);
+    var at = start;
+    if at < 0 { at = length; }
+    let v0 = simd::splat_u8x32(b0);
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= length - 32 {
+        let x = simd::load_u8x32(bytes, at);
+        or_acc = or_acc | x;
+        let m = simd::eq_u8x32(x, v0);
+        let z = simd::eq_u8x32(x, zero);
+        if simd::bitmask_u8x32(m | z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: length, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = simd::bitmask_u8x32(m);
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < length {
+        let c = bytes[at];
+        if c >= 0x80 { na = true; }
+        if c == 0 { return FusedResult { hit: length, clean_until: at, has_nul: true, non_ascii: na }; }
+        if c == b0 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn scan2_fused(bytes: []u8, start: i64, b0: u8, b1: u8) -> FusedResult {
+    let length = mem::len(bytes);
+    var at = start;
+    if at < 0 { at = length; }
+    let v0 = simd::splat_u8x32(b0);
+    let v1 = simd::splat_u8x32(b1);
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= length - 32 {
+        let x = simd::load_u8x32(bytes, at);
+        or_acc = or_acc | x;
+        let m = simd::eq_u8x32(x, v0) | simd::eq_u8x32(x, v1);
+        let z = simd::eq_u8x32(x, zero);
+        if simd::bitmask_u8x32(m | z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: length, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = simd::bitmask_u8x32(m);
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < length {
+        let c = bytes[at];
+        if c >= 0x80 { na = true; }
+        if c == 0 { return FusedResult { hit: length, clean_until: at, has_nul: true, non_ascii: na }; }
+        if c == b0 or c == b1 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn shift_bytes_down(var bytes: []u8, keep: i64, used: i64) -> void {
+    if keep <= 0 or keep >= used { return; }
+    for keep..used |i| { bytes[i - keep] = bytes[i]; }
+    return;
+}
+
+fn scan_pair1_nul(s1: []u8, s2: []u8, start: i64, b1: u8, b2: u8) -> FusedResult {
+    let n = minimum(mem::len(s1), mem::len(s2));
+    var at = start;
+    if at < 0 { at = n; }
+    let v1 = simd::splat_u8x32(b1);
+    let v2 = simd::splat_u8x32(b2);
+    let zero = simd::splat_u8x32(0);
+    while at <= n - 128 {
+        let a0 = simd::load_u8x32(s1, at);
+        let m0 = simd::eq_u8x32(a0, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at), v2);
+        var z = simd::eq_u8x32(a0, zero);
+        let a1 = simd::load_u8x32(s1, at + 32);
+        let m1 = simd::eq_u8x32(a1, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at + 32), v2);
+        z = z | simd::eq_u8x32(a1, zero);
+        let a2 = simd::load_u8x32(s1, at + 64);
+        let m2 = simd::eq_u8x32(a2, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at + 64), v2);
+        z = z | simd::eq_u8x32(a2, zero);
+        let a3 = simd::load_u8x32(s1, at + 96);
+        let m3 = simd::eq_u8x32(a3, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at + 96), v2);
+        z = z | simd::eq_u8x32(a3, zero);
+        if simd::bitmask_u8x32(((m0 | m1) | (m2 | m3)) | z) != 0 {
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: false }; }
+            let k0 = simd::bitmask_u8x32(m0);
+            if k0 != 0 { return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k0)), clean_until: at + 128, has_nul: false, non_ascii: false }; }
+            let k1 = simd::bitmask_u8x32(m1);
+            if k1 != 0 { return FusedResult { hit: at + 32 + cast<i64>(math::trailing_zeros<u32>(k1)), clean_until: at + 128, has_nul: false, non_ascii: false }; }
+            let k2 = simd::bitmask_u8x32(m2);
+            if k2 != 0 { return FusedResult { hit: at + 64 + cast<i64>(math::trailing_zeros<u32>(k2)), clean_until: at + 128, has_nul: false, non_ascii: false }; }
+            let k3 = simd::bitmask_u8x32(m3);
+            return FusedResult { hit: at + 96 + cast<i64>(math::trailing_zeros<u32>(k3)), clean_until: at + 128, has_nul: false, non_ascii: false };
+        }
+        at = at + 128;
+    }
+    while at <= n - 32 {
+        let a = simd::load_u8x32(s1, at);
+        let m = simd::eq_u8x32(a, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at), v2);
+        let z = simd::eq_u8x32(a, zero);
+        if simd::bitmask_u8x32(m | z) != 0 {
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: false }; }
+            let k = simd::bitmask_u8x32(m);
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: false };
+        }
+        at = at + 32;
+    }
+    while at < n {
+        let c = s1[at];
+        if c == 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: false }; }
+        if c == b1 and s2[at] == b2 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: false }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: n, clean_until: n, has_nul: false, non_ascii: false };
+}
+
+fn scan_pair1_fused(s1: []u8, s2: []u8, start: i64, b1: u8, b2: u8) -> FusedResult {
+    let n = minimum(mem::len(s1), mem::len(s2));
+    var at = start;
+    if at < 0 { at = n; }
+    let v1 = simd::splat_u8x32(b1);
+    let v2 = simd::splat_u8x32(b2);
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= n - 32 {
+        let a = simd::load_u8x32(s1, at);
+        or_acc = or_acc | a;
+        let m = simd::eq_u8x32(a, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at), v2);
+        let z = simd::eq_u8x32(a, zero);
+        if simd::bitmask_u8x32(m | z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = simd::bitmask_u8x32(m);
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < n {
+        let c = s1[at];
+        if c >= 0x80 { na = true; }
+        if c == 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+        if c == b1 and s2[at] == b2 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: n, clean_until: n, has_nul: false, non_ascii: na };
+}
+
+fn scan_pair1_fold_fused(s1: []u8, s2: []u8, start: i64, c1: u8, mask1: u8, c2: u8, mask2: u8) -> FusedResult {
+    let n = minimum(mem::len(s1), mem::len(s2));
+    var at = start;
+    if at < 0 { at = n; }
+    let v1 = simd::splat_u8x32(c1);
+    let v2 = simd::splat_u8x32(c2);
+    let km1 = simd::splat_u8x32(mask1);
+    let km2 = simd::splat_u8x32(mask2);
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= n - 64 {
+        let a0 = simd::load_u8x32(s1, at);
+        or_acc = or_acc | a0;
+        let m0 = simd::eq_u8x32(a0 | km1, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at) | km2, v2);
+        var z = simd::eq_u8x32(a0, zero);
+        let a1 = simd::load_u8x32(s1, at + 32);
+        or_acc = or_acc | a1;
+        let m1 = simd::eq_u8x32(a1 | km1, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at + 32) | km2, v2);
+        z = z | simd::eq_u8x32(a1, zero);
+        if simd::bitmask_u8x32((m0 | m1) | z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k0 = simd::bitmask_u8x32(m0);
+            if k0 != 0 { return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k0)), clean_until: at + 64, has_nul: false, non_ascii: na }; }
+            let k1 = simd::bitmask_u8x32(m1);
+            return FusedResult { hit: at + 32 + cast<i64>(math::trailing_zeros<u32>(k1)), clean_until: at + 64, has_nul: false, non_ascii: na };
+        }
+        at = at + 64;
+    }
+    while at <= n - 32 {
+        let a = simd::load_u8x32(s1, at);
+        or_acc = or_acc | a;
+        let m = simd::eq_u8x32(a | km1, v1) & simd::eq_u8x32(simd::load_u8x32(s2, at) | km2, v2);
+        let z = simd::eq_u8x32(a, zero);
+        if simd::bitmask_u8x32(m | z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = simd::bitmask_u8x32(m);
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < n {
+        let c = s1[at];
+        if c >= 0x80 { na = true; }
+        if c == 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+        if (c | mask1) == c1 and (s2[at] | mask2) == c2 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: n, clean_until: n, has_nul: false, non_ascii: na };
+}
+
+fn check_range_nul_ascii(bytes: []u8, from: i64, to: i64, var non_ascii: bool) -> bool {
+    var i = from;
+    while i < to {
+        let c = bytes[i];
+        if c >= 0x80 { non_ascii = true; }
+        if c == 0 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn packed_pair_fused(bytes: []u8, start: i64, needle: []u8, first: i64, second: i64, need_ascii: bool) -> FusedResult {
+    let length = mem::len(bytes);
+    let size = mem::len(needle);
+    if start < 0 or start >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: false }; }
+    if size == 0 or size > length or start >= length - size + 1 {
+        var na = false;
+        let nul = if need_ascii { scan_nul_ascii(bytes[start..length], var na) } else { scan_nul(bytes[start..length]) };
+        if nul < length - start { return FusedResult { hit: length, clean_until: start + nul, has_nul: true, non_ascii: na }; }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    let limit = length - size + 1;
+    var na = false;
+    if check_range_nul_ascii(bytes, start, start + first, var na) {
+        return FusedResult { hit: length, clean_until: start, has_nul: true, non_ascii: na };
+    }
+    let s1 = bytes[first..first + limit];
+    let s2 = bytes[second..second + limit];
+    let b1 = needle[first];
+    let b2 = needle[second];
+    var at = start;
+    var best_clean = start;
+    if size == 2 {
+        let r = if need_ascii { scan_pair1_fused(s1, s2, at, b1, b2) } else { scan_pair1_nul(s1, s2, at, b1, b2) };
+        if r.non_ascii { na = true; }
+        if r.has_nul { return FusedResult { hit: length, clean_until: first + r.clean_until, has_nul: true, non_ascii: na }; }
+        if r.hit < limit { return FusedResult { hit: r.hit, clean_until: first + r.clean_until, has_nul: false, non_ascii: na }; }
+    } else if size == 3 {
+        let third = 3 - first - second;
+        let b3 = needle[third];
+        while at < limit {
+            let r = if need_ascii { scan_pair1_fused(s1, s2, at, b1, b2) } else { scan_pair1_nul(s1, s2, at, b1, b2) };
+            if r.non_ascii { na = true; }
+            if r.clean_until > best_clean { best_clean = r.clean_until; }
+            if r.has_nul { return FusedResult { hit: length, clean_until: first + best_clean, has_nul: true, non_ascii: na }; }
+            if r.hit >= limit { break; }
+            if bytes[r.hit + third] == b3 { return FusedResult { hit: r.hit, clean_until: first + best_clean, has_nul: false, non_ascii: na }; }
+            at = r.hit + 1;
+        }
+    } else {
+        while at < limit {
+            let r = if need_ascii { scan_pair1_fused(s1, s2, at, b1, b2) } else { scan_pair1_nul(s1, s2, at, b1, b2) };
+            if r.non_ascii { na = true; }
+            if r.clean_until > best_clean { best_clean = r.clean_until; }
+            if r.has_nul { return FusedResult { hit: length, clean_until: first + best_clean, has_nul: true, non_ascii: na }; }
+            if r.hit >= limit { break; }
+            if equal(bytes[r.hit..r.hit + size], needle) { return FusedResult { hit: r.hit, clean_until: first + best_clean, has_nul: false, non_ascii: na }; }
+            at = r.hit + 1;
+        }
+    }
+    if check_range_nul_ascii(bytes, first + limit, length, var na) {
+        return FusedResult { hit: length, clean_until: first + limit, has_nul: true, non_ascii: na };
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn packed_pair_fold_fused(bytes: []u8, start: i64, needle: []u8, first: i64, second: i64) -> FusedResult {
+    let length = mem::len(bytes);
+    let size = mem::len(needle);
+    if start < 0 or start >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: false }; }
+    if size == 0 or size > length or start >= length - size + 1 {
+        var na = false;
+        let nul = scan_nul_ascii(bytes[start..length], var na);
+        if nul < length - start { return FusedResult { hit: length, clean_until: start + nul, has_nul: true, non_ascii: na }; }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    let limit = length - size + 1;
+    var na = false;
+    if check_range_nul_ascii(bytes, start, start + first, var na) {
+        return FusedResult { hit: length, clean_until: start, has_nul: true, non_ascii: na };
+    }
+    let s1 = bytes[first..first + limit];
+    let s2 = bytes[second..second + limit];
+    let c1 = lower(needle[first]);
+    let c2 = lower(needle[second]);
+    var mask1: u8 = 0; if is_ascii_letter(c1) { mask1 = 32; }
+    var mask2: u8 = 0; if is_ascii_letter(c2) { mask2 = 32; }
+    var at = start;
+    var best_clean = start;
+    while at < limit {
+        let r = scan_pair1_fold_fused(s1, s2, at, c1, mask1, c2, mask2);
+        if r.non_ascii { na = true; }
+        if r.clean_until > best_clean { best_clean = r.clean_until; }
+        if r.has_nul { return FusedResult { hit: length, clean_until: first + best_clean, has_nul: true, non_ascii: na }; }
+        if r.hit >= limit { break; }
+        if literal_equal(bytes, r.hit, needle, true) { return FusedResult { hit: r.hit, clean_until: first + best_clean, has_nul: false, non_ascii: na }; }
+        at = r.hit + 1;
+    }
+    if check_range_nul_ascii(bytes, first + limit, length, var na) {
+        return FusedResult { hit: length, clean_until: first + limit, has_nul: true, non_ascii: na };
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn scan_literal_fused(bytes: []u8, from: i64, needle: []u8, first: i64, second: i64, fold: bool, need_ascii: bool) -> FusedResult {
+    let nlen = mem::len(needle);
+    if nlen > 1 {
+        if fold { return packed_pair_fold_fused(bytes, from, needle, first, second); }
+        return packed_pair_fused(bytes, from, needle, first, second, need_ascii);
+    }
+    if nlen == 1 {
+        if fold and is_ascii_letter(needle[0]) { return scan2_fused(bytes, from, lower(needle[0]), upper(needle[0])); }
+        return scan1_fused(bytes, from, needle[0]);
+    }
+    return FusedResult { hit: from, clean_until: from, has_nul: false, non_ascii: false };
 }
 
 fn find_nl(bytes: []u8, start: i64) -> i64 {
@@ -1217,4 +1575,362 @@ fn teddy_scan_strings(t: Teddy, items: array::Array<string::String>, bytes: []u8
         at = at + 1;
     }
     return length;
+}
+
+fn scan_pair2_slices_fused(s0: []u8, s1: []u8, start: i64, f0: u8, g0: u8, f1: u8, g1: u8) -> FusedResult {
+    let n = minimum(mem::len(s0), mem::len(s1));
+    var at = start;
+    if at < 0 { at = n; }
+    let vf0 = simd::splat_u8x32(f0); let vg0 = simd::splat_u8x32(g0);
+    let vf1 = simd::splat_u8x32(f1); let vg1 = simd::splat_u8x32(g1);
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= n - 32 {
+        let p = simd::load_u8x32(s0, at); let q = simd::load_u8x32(s1, at);
+        or_acc = or_acc | p;
+        let m = (simd::eq_u8x32(p, vf0) & simd::eq_u8x32(q, vg0)) | (simd::eq_u8x32(p, vf1) & simd::eq_u8x32(q, vg1));
+        let z = simd::eq_u8x32(p, zero);
+        if simd::bitmask_u8x32(m | z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = simd::bitmask_u8x32(m);
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < n {
+        let p = s0[at]; let q = s1[at];
+        if p >= 0x80 { na = true; }
+        if p == 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+        if (p == f0 and q == g0) or (p == f1 and q == g1) { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: n, clean_until: n, has_nul: false, non_ascii: na };
+}
+
+fn multi_pair_scan_strings_fused(mp: MultiPair, items: array::Array<string::String>, bytes: []u8, start: i64) -> FusedResult {
+    let length = mem::len(bytes);
+    if start < 0 or start >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: false }; }
+    if mp.count < 2 or mp.min_len <= 0 or length < mp.min_len or start >= length - mp.min_len + 1 {
+        var na = false;
+        let nul = scan_nul_ascii(bytes[start..length], var na);
+        if nul < length - start { return FusedResult { hit: length, clean_until: start + nul, has_nul: true, non_ascii: na }; }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    if mp.min_len == 1 {
+        if !mp.fold and mp.count == 2 {
+            var at = start;
+            var na = false;
+            var best_clean = start;
+            while at < length {
+                let r = scan2_fused(bytes, at, mp.f[0], mp.f[1]);
+                if r.non_ascii { na = true; }
+                if r.clean_until > best_clean { best_clean = r.clean_until; }
+                if r.has_nul { return FusedResult { hit: length, clean_until: best_clean, has_nul: true, non_ascii: na }; }
+                if r.hit >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na }; }
+                if verify_strings_at(items, bytes, r.hit, mp.fold) { return FusedResult { hit: r.hit, clean_until: best_clean, has_nul: false, non_ascii: na }; }
+                at = r.hit + 1;
+            }
+            return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+        }
+        var na = false;
+        let nul = scan_nul_ascii(bytes[start..length], var na);
+        if nul < length - start { return FusedResult { hit: length, clean_until: start + nul, has_nul: true, non_ascii: na }; }
+        let hit = multi_pair_scan_strings(mp, items, bytes, start);
+        return FusedResult { hit: hit, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    let limit = length - mp.min_len + 1;
+    var na = false;
+    if check_range_nul_ascii(bytes, start, start + mp.d0, var na) {
+        return FusedResult { hit: length, clean_until: start, has_nul: true, non_ascii: na };
+    }
+    let s0 = bytes[mp.d0..mp.d0 + limit];
+    let s1 = bytes[mp.d1..mp.d1 + limit];
+    var at = start;
+    var best_clean = start;
+    while at < limit {
+        let r = scan_pair2_slices_fused(s0, s1, at, mp.f[0], mp.g[0], mp.f[1], mp.g[1]);
+        if r.non_ascii { na = true; }
+        if r.clean_until > best_clean { best_clean = r.clean_until; }
+        if r.has_nul { return FusedResult { hit: length, clean_until: mp.d0 + best_clean, has_nul: true, non_ascii: na }; }
+        if r.hit >= limit { break; }
+        if verify_strings_at(items, bytes, r.hit, mp.fold) { return FusedResult { hit: r.hit, clean_until: mp.d0 + best_clean, has_nul: false, non_ascii: na }; }
+        at = r.hit + 1;
+    }
+    if check_range_nul_ascii(bytes, mp.d0 + limit, length, var na) {
+        return FusedResult { hit: length, clean_until: mp.d0 + limit, has_nul: true, non_ascii: na };
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn teddy_scan_2byte_hw_fused(t: Teddy, s0: []u8, s1: []u8, start: i64) -> FusedResult {
+    let n = minimum(mem::len(s0), mem::len(s1));
+    var at = start;
+    if at < 0 { at = 0; }
+    let lo0 = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(t.lo0.as_bytes(), 0));
+    let hi0 = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(t.hi0.as_bytes(), 0));
+    let lo1 = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(t.lo1.as_bytes(), 0));
+    let hi1 = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(t.hi1.as_bytes(), 0));
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= n - 64 {
+        let a0 = simd::load_u8x32(s0, at);
+        let b0 = simd::load_u8x32(s1, at);
+        let c0 = (simd::lookup_nibble_u8x32(lo0, a0) & simd::lookup_nibble_u8x32(hi0, simd::shr4_u8x32(a0))) & (simd::lookup_nibble_u8x32(lo1, b0) & simd::lookup_nibble_u8x32(hi1, simd::shr4_u8x32(b0)));
+        let a1 = simd::load_u8x32(s0, at + 32);
+        let b1 = simd::load_u8x32(s1, at + 32);
+        let c1 = (simd::lookup_nibble_u8x32(lo0, a1) & simd::lookup_nibble_u8x32(hi0, simd::shr4_u8x32(a1))) & (simd::lookup_nibble_u8x32(lo1, b1) & simd::lookup_nibble_u8x32(hi1, simd::shr4_u8x32(b1)));
+        or_acc = or_acc | (a0 | a1);
+        let z = simd::eq_u8x32(a0, zero) | simd::eq_u8x32(a1, zero);
+        if simd::bitmask_u8x32(simd::eq_u8x32(c0 | c1, zero)) != 4294967295 or simd::bitmask_u8x32(z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k0 = ~simd::bitmask_u8x32(simd::eq_u8x32(c0, zero));
+            if k0 != 0 { return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k0)), clean_until: at + 64, has_nul: false, non_ascii: na }; }
+            let k1 = ~simd::bitmask_u8x32(simd::eq_u8x32(c1, zero));
+            return FusedResult { hit: at + 32 + cast<i64>(math::trailing_zeros<u32>(k1)), clean_until: at + 64, has_nul: false, non_ascii: na };
+        }
+        at = at + 64;
+    }
+    while at <= n - 32 {
+        let a = simd::load_u8x32(s0, at);
+        let b = simd::load_u8x32(s1, at);
+        or_acc = or_acc | a;
+        let c = (simd::lookup_nibble_u8x32(lo0, a) & simd::lookup_nibble_u8x32(hi0, simd::shr4_u8x32(a))) & (simd::lookup_nibble_u8x32(lo1, b) & simd::lookup_nibble_u8x32(hi1, simd::shr4_u8x32(b)));
+        let z = simd::eq_u8x32(a, zero);
+        if simd::bitmask_u8x32(simd::eq_u8x32(c, zero)) != 4294967295 or simd::bitmask_u8x32(z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = ~simd::bitmask_u8x32(simd::eq_u8x32(c, zero));
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < n {
+        let c = s0[at];
+        if c >= 0x80 { na = true; }
+        if c == 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+        if (t.b0[cast<i64>(c)] & t.b1[cast<i64>(s1[at])]) != 0 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: n, clean_until: n, has_nul: false, non_ascii: na };
+}
+
+fn teddy_scan_eq1_raw_fused(t: Teddy, s0: []u8, s1: []u8, start: i64) -> FusedResult {
+    let n = minimum(mem::len(s0), mem::len(s1));
+    var at = start;
+    if at < 0 { at = 0; }
+    let vp0 = simd::splat_u8x32(t.p0);
+    let lo1 = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(t.lo1.as_bytes(), 0));
+    let hi1 = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(t.hi1.as_bytes(), 0));
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= n - 32 {
+        let a = simd::load_u8x32(s0, at);
+        let b = simd::load_u8x32(s1, at);
+        or_acc = or_acc | a;
+        let c = simd::eq_u8x32(a, vp0) & (simd::lookup_nibble_u8x32(lo1, b) & simd::lookup_nibble_u8x32(hi1, simd::shr4_u8x32(b)));
+        let z = simd::eq_u8x32(a, zero);
+        if simd::bitmask_u8x32(simd::eq_u8x32(c, zero)) != 4294967295 or simd::bitmask_u8x32(z) != 0 {
+            let na = simd::bitmask_u8x32(or_acc) != 0;
+            if simd::bitmask_u8x32(z) != 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+            let k = ~simd::bitmask_u8x32(simd::eq_u8x32(c, zero));
+            return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(k)), clean_until: at + 32, has_nul: false, non_ascii: na };
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < n {
+        let c = s0[at];
+        if c >= 0x80 { na = true; }
+        if c == 0 { return FusedResult { hit: n, clean_until: at, has_nul: true, non_ascii: na }; }
+        if (t.b0[cast<i64>(c)] & t.b1[cast<i64>(s1[at])]) != 0 { return FusedResult { hit: at, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        at = at + 1;
+    }
+    return FusedResult { hit: n, clean_until: n, has_nul: false, non_ascii: na };
+}
+
+fn teddy_next_fused(t: Teddy, bytes: []u8, start: i64) -> FusedResult {
+    let length = mem::len(bytes);
+    if start < 0 or start >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: false }; }
+    if !t.active or t.min_len <= 0 or length < t.min_len or start >= length - t.min_len + 1 {
+        var na = false;
+        let nul = scan_nul_ascii(bytes[start..length], var na);
+        if nul < length - start { return FusedResult { hit: length, clean_until: start + nul, has_nul: true, non_ascii: na }; }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    let limit = length - t.min_len + 1;
+    if t.kind == 2 or (t.kind == 4 and t.pm0 == 0) or t.kind == 5 {
+        var na = false;
+        if check_range_nul_ascii(bytes, start, start + t.d0, var na) {
+            return FusedResult { hit: length, clean_until: start, has_nul: true, non_ascii: na };
+        }
+        let s0 = bytes[t.d0..t.d0 + limit];
+        let s1 = bytes[t.d1..t.d1 + limit];
+        var at = start;
+        var best_clean = start;
+        while at < limit {
+            var r = FusedResult { hit: limit, clean_until: limit, has_nul: false, non_ascii: false };
+            if t.kind == 2 { r = teddy_scan_2byte_hw_fused(t, s0, s1, at); }
+            else if t.kind == 4 { r = teddy_scan_eq1_raw_fused(t, s0, s1, at); }
+            else if t.pm0 == 0 and t.pm1 == 0 { r = scan_pair1_fused(s0, s1, at, t.p0, t.p1); }
+            else { r = scan_pair1_fold_fused(s0, s1, at, t.p0, t.pm0, t.p1, t.pm1); }
+            if r.non_ascii { na = true; }
+            if r.clean_until > best_clean { best_clean = r.clean_until; }
+            if r.has_nul { return FusedResult { hit: length, clean_until: t.d0 + best_clean, has_nul: true, non_ascii: na }; }
+            if r.hit >= limit { break; }
+            var bmask = t.b0[cast<i64>(s0[r.hit])] & t.b1[cast<i64>(s1[r.hit])];
+            if t.d2 >= 0 { bmask = bmask & t.b2[cast<i64>(bytes[r.hit + t.d2])]; }
+            if t.d3 >= 0 { bmask = bmask & t.b3[cast<i64>(bytes[r.hit + t.d3])]; }
+            if bmask != 0 { return FusedResult { hit: r.hit, clean_until: t.d0 + best_clean, has_nul: false, non_ascii: na }; }
+            at = r.hit + 1;
+        }
+        if check_range_nul_ascii(bytes, t.d0 + limit, length, var na) {
+            return FusedResult { hit: length, clean_until: t.d0 + limit, has_nul: true, non_ascii: na };
+        }
+        return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+    }
+    var na = false;
+    let nul = scan_nul_ascii(bytes[start..length], var na);
+    if nul < length - start { return FusedResult { hit: length, clean_until: start + nul, has_nul: true, non_ascii: na }; }
+    let hit = teddy_next(t, bytes, start);
+    return FusedResult { hit: hit, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn teddy_scan_strings_fused(t: Teddy, items: array::Array<string::String>, bytes: []u8, start: i64) -> FusedResult {
+    let length = mem::len(bytes);
+    if start < 0 or start >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: false }; }
+    var at = start;
+    var na = false;
+    var best_clean = start;
+    while at < length {
+        let r = teddy_next_fused(t, bytes, at);
+        if r.non_ascii { na = true; }
+        if r.clean_until > best_clean { best_clean = r.clean_until; }
+        if r.has_nul { return FusedResult { hit: length, clean_until: best_clean, has_nul: true, non_ascii: na }; }
+        if r.hit >= length { return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na }; }
+        var mask = t.b0[cast<i64>(bytes[r.hit + t.d0])];
+        if t.min_len >= 2 { mask = mask & t.b1[cast<i64>(bytes[r.hit + t.d1])]; }
+        if t.d2 >= 0 { mask = mask & t.b2[cast<i64>(bytes[r.hit + t.d2])]; }
+        if t.d3 >= 0 { mask = mask & t.b3[cast<i64>(bytes[r.hit + t.d3])]; }
+        if mask != 0 and verify_teddy_strings_at(items, bytes, r.hit, mask, t.fold) {
+            return FusedResult { hit: r.hit, clean_until: best_clean, has_nul: false, non_ascii: na };
+        }
+        at = r.hit + 1;
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
+}
+
+fn class_run_scan(lo_b: []u8, hi_b: []u8, need: i64, bytes: []u8, start: i64) -> i64 {
+    let length = mem::len(bytes);
+    var at = start;
+    if at < 0 or need <= 0 { at = length; }
+    var run: i64 = 0;
+    let lo_v = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(lo_b, 0));
+    let hi_v = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(hi_b, 0));
+    let zero = simd::splat_u8x32(0);
+    while at <= length - 32 {
+        let v = simd::load_u8x32(bytes, at);
+        let hit = simd::lookup_nibble_u8x32(lo_v, v) & simd::lookup_nibble_u8x32(hi_v, simd::shr4_u8x32(v));
+        let zmask = simd::bitmask_u8x32(simd::eq_u8x32(hit, zero));
+        if zmask == 4294967295 {
+            run = 0;
+        } else if zmask == 0 {
+            run = run + 32;
+            if run >= need { return at + 32 - run; }
+        } else {
+            let lead = cast<i64>(math::trailing_zeros<u32>(zmask));
+            if run + lead >= need { return at - run; }
+            let mask = ~zmask;
+            if need == 1 { return at + cast<i64>(math::trailing_zeros<u32>(mask)); }
+            if cast<i64>(math::count_ones<u32>(mask)) - lead >= need {
+                var pos = lead;
+                var rem = mask >> cast<u32>(lead);
+                while rem != 0 {
+                    let skip = cast<i64>(math::trailing_zeros<u32>(rem));
+                    pos = pos + skip;
+                    rem = rem >> cast<u32>(skip);
+                    let rlen = cast<i64>(math::trailing_zeros<u32>(~rem));
+                    if rlen >= need { return at + pos; }
+                    pos = pos + rlen;
+                    if rlen >= 32 { rem = 0; } else { rem = rem >> cast<u32>(rlen); }
+                }
+            }
+            run = cast<i64>(math::leading_zeros<u32>(zmask));
+        }
+        at = at + 32;
+    }
+    while at < length {
+        let b = bytes[at];
+        if (lo_b[cast<i64>(b & 15)] & hi_b[cast<i64>(b >> 4)]) != 0 {
+            run = run + 1;
+            if run >= need { return at + 1 - run; }
+        } else {
+            run = 0;
+        }
+        at = at + 1;
+    }
+    return length;
+}
+
+fn class_run_scan_fused(lo_b: []u8, hi_b: []u8, need: i64, bytes: []u8, start: i64) -> FusedResult {
+    let length = mem::len(bytes);
+    var at = start;
+    if at < 0 or need <= 0 { at = length; }
+    var run: i64 = 0;
+    let lo_v = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(lo_b, 0));
+    let hi_v = simd::broadcast_u8x16_to_u8x32(simd::load_u8x16(hi_b, 0));
+    let zero = simd::splat_u8x32(0);
+    var or_acc = zero;
+    while at <= length - 32 {
+        let v = simd::load_u8x32(bytes, at);
+        or_acc = or_acc | v;
+        if simd::bitmask_u8x32(simd::eq_u8x32(v, zero)) != 0 {
+            return FusedResult { hit: length, clean_until: at, has_nul: true, non_ascii: simd::bitmask_u8x32(or_acc) != 0 };
+        }
+        let hit = simd::lookup_nibble_u8x32(lo_v, v) & simd::lookup_nibble_u8x32(hi_v, simd::shr4_u8x32(v));
+        let zmask = simd::bitmask_u8x32(simd::eq_u8x32(hit, zero));
+        if zmask == 4294967295 {
+            run = 0;
+        } else if zmask == 0 {
+            run = run + 32;
+            if run >= need { return FusedResult { hit: at + 32 - run, clean_until: at + 32, has_nul: false, non_ascii: simd::bitmask_u8x32(or_acc) != 0 }; }
+        } else {
+            let lead = cast<i64>(math::trailing_zeros<u32>(zmask));
+            if run + lead >= need { return FusedResult { hit: at - run, clean_until: at + 32, has_nul: false, non_ascii: simd::bitmask_u8x32(or_acc) != 0 }; }
+            let mask = ~zmask;
+            if need == 1 { return FusedResult { hit: at + cast<i64>(math::trailing_zeros<u32>(mask)), clean_until: at + 32, has_nul: false, non_ascii: simd::bitmask_u8x32(or_acc) != 0 }; }
+            if cast<i64>(math::count_ones<u32>(mask)) - lead >= need {
+                var pos = lead;
+                var rem = mask >> cast<u32>(lead);
+                while rem != 0 {
+                    let skip = cast<i64>(math::trailing_zeros<u32>(rem));
+                    pos = pos + skip;
+                    rem = rem >> cast<u32>(skip);
+                    let rlen = cast<i64>(math::trailing_zeros<u32>(~rem));
+                    if rlen >= need { return FusedResult { hit: at + pos, clean_until: at + 32, has_nul: false, non_ascii: simd::bitmask_u8x32(or_acc) != 0 }; }
+                    pos = pos + rlen;
+                    if rlen >= 32 { rem = 0; } else { rem = rem >> cast<u32>(rlen); }
+                }
+            }
+            run = cast<i64>(math::leading_zeros<u32>(zmask));
+        }
+        at = at + 32;
+    }
+    var na = simd::bitmask_u8x32(or_acc) != 0;
+    while at < length {
+        let b = bytes[at];
+        if b >= 0x80 { na = true; }
+        if b == 0 { return FusedResult { hit: length, clean_until: at, has_nul: true, non_ascii: na }; }
+        if (lo_b[cast<i64>(b & 15)] & hi_b[cast<i64>(b >> 4)]) != 0 {
+            run = run + 1;
+            if run >= need { return FusedResult { hit: at + 1 - run, clean_until: at + 1, has_nul: false, non_ascii: na }; }
+        } else {
+            run = 0;
+        }
+        at = at + 1;
+    }
+    return FusedResult { hit: length, clean_until: length, has_nul: false, non_ascii: na };
 }

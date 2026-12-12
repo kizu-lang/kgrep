@@ -114,10 +114,29 @@ fn pf_find_line_boundary(handle: Io, ctx: PfCtx, raw_pos: i64, limit: i64) -> Fa
     return limit;
 }
 
-fn pf_collect_matches(a: Allocator, ctx: PfCtx, var vm: Vm, var dfa: DfaCache, var spans: array::Array<Span>, bytes: []u8) -> Failure!bool {
+fn pf_px_collect(a: Allocator, ctx: PfCtx, var px_st: PxState, var spans: array::Array<Span>, bytes: []u8, all: bool) -> Failure!bool {
+    var at: i64 = 0;
+    var last_end: i64 = -1;
+    while at <= mem::len(bytes) {
+        if try px_find(a, ctx.matcher.px, var px_st, bytes, at) |span| {
+            if span.start != span.end or span.start != last_end { try spans.push_alloc(a, span); }
+            if !all { return true; }
+            last_end = span.end;
+            at = span.end;
+            if span.end == span.start {
+                if at < mem::len(bytes) and ctx.matcher.px.uni and bytes[at] >= 0xC0 { at = at + maximum(1, utf8_decode_at(bytes, at).len); }
+                else { at = at + 1; }
+            }
+        } else { break; }
+    }
+    return spans.len() > 0;
+}
+
+fn pf_collect_matches(a: Allocator, ctx: PfCtx, var vm: Vm, var dfa: DfaCache, var px_st: PxState, var spans: array::Array<Span>, bytes: []u8, fancy: bool) -> Failure!bool {
     spans.clear(a);
     let all = ctx.options.only or ctx.options.vimgrep or ctx.options.mode == Mode::CountMatches or ctx.options.color == 1;
     let need_spans = all or ctx.options.column;
+    if fancy { return pf_px_collect(a, ctx, var px_st, var spans, bytes, all); }
     if !ctx.matcher.literal and (ctx.options.invert or !need_spans or ctx.options.mode == Mode::Count or ctx.options.mode == Mode::FilesWith or ctx.options.mode == Mode::FilesWithout or ctx.options.mode == Mode::Quiet) {
         if try regex_has(a, ctx.matcher.regex, var vm, var dfa, bytes) {
             try spans.push_alloc(a, Span { start: 0, end: 0 });
@@ -259,15 +278,18 @@ fn pf_emit_fast_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, of
     return;
 }
 
-fn pf_scan_buf(a: Allocator, ctx: PfCtx, direct: bool, var vm: Vm, var dfa: DfaCache, var spans: array::Array<Span>, bytes: []u8, from: i64, base: i64, eof: bool, var local_line: i64, var selected: i64, var matches: i64, var stopped: bool, var out: string::String, var recs: array::Array<PfLineRec>) -> Failure!i64 {
+fn pf_scan_buf(a: Allocator, ctx: PfCtx, direct: bool, var vm: Vm, var dfa: DfaCache, var px_st: PxState, var spans: array::Array<Span>, bytes: []u8, from: i64, base: i64, eof: bool, is_ascii: bool, var local_line: i64, var selected: i64, var matches: i64, var stopped: bool, var out: string::String, var recs: array::Array<PfLineRec>) -> Failure!i64 {
     var at = from;
     let length = mem::len(bytes);
     let need_line_num = ctx.need_line_num;
     let need_spans = ctx.need_spans;
     let mode = ctx.options.mode;
     let early_mode = mode == Mode::FilesWith or mode == Mode::Quiet or mode == Mode::FilesWithout;
-    let simple_lit = ctx.matcher.literal and !ctx.matcher.has_newline and !ctx.options.invert and !ctx.options.whole;
-    let simple_re = !ctx.matcher.literal and ctx.matcher.regex.chunk_prefilter > 0 and !ctx.options.invert;
+    let fancy = ctx.matcher.px_mode == 2 or (ctx.matcher.px_mode == 1 and !is_ascii);
+    let simple_lit = !fancy and ctx.matcher.literal and !ctx.matcher.has_newline and !ctx.options.invert and !ctx.options.whole;
+    let simple_re = !fancy and !ctx.matcher.literal and ctx.matcher.regex.chunk_prefilter > 0 and !ctx.options.invert;
+    let simple_cr = !fancy and !ctx.matcher.literal and ctx.matcher.regex.class_run_min > 0 and (!ctx.matcher.regex.class_run_ascii_only or is_ascii) and !ctx.options.invert;
+    let simple_px = fancy and ctx.matcher.px_mode == 2 and ctx.matcher.px.chunk_prefilter > 0 and (!ctx.matcher.px.pref_needs_ascii or is_ascii) and !ctx.options.invert;
     if simple_lit {
         while at < length {
             if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
@@ -304,7 +326,7 @@ fn pf_scan_buf(a: Allocator, ctx: PfCtx, direct: bool, var vm: Vm, var dfa: DfaC
                     selected = selected + 1;
                     matches = matches + 1;
                 } else {
-                    let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var spans, bytes[start..newline]);
+                    let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var px_st, var spans, bytes[start..newline], false);
                     if matched {
                         selected = selected + 1;
                         matches = matches + spans.len();
@@ -360,7 +382,7 @@ fn pf_scan_buf(a: Allocator, ctx: PfCtx, direct: bool, var vm: Vm, var dfa: DfaC
                     }
                 }
             } else {
-                let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var spans, bytes[start..newline]);
+                let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var px_st, var spans, bytes[start..newline], false);
                 if matched {
                     if early_mode {
                         selected = 1; matches = 1; stopped = true;
@@ -380,12 +402,121 @@ fn pf_scan_buf(a: Allocator, ctx: PfCtx, direct: bool, var vm: Vm, var dfa: DfaC
         }
         return at;
     }
+    if simple_cr {
+        while at < length {
+            if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
+            let hit = regex_class_run_hit(ctx.matcher.regex, bytes, at);
+            if hit >= length {
+                var stop = length;
+                if !eof { stop = rfind1(bytes, at, length, '\n'); }
+                if need_line_num and stop > at { local_line = local_line + count_newlines(bytes[at..stop]); }
+                return stop;
+            }
+            let start = rfind1(bytes, at, hit, '\n');
+            let newline = find_nl(bytes, hit);
+            if newline == length and !eof {
+                if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+                return start;
+            }
+            if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+            let end = minimum(newline + 1, length);
+            if !need_spans {
+                if early_mode {
+                    selected = 1; matches = 1; stopped = true;
+                    if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                    ctx.stop.store(true, sync::Ordering::Release);
+                    return start;
+                }
+                selected = selected + 1;
+                matches = matches + 1;
+                if mode == Mode::Lines {
+                    try pf_emit_fast_line(a, ctx, direct, local_line, base + start, bytes, start, newline, var out, var recs);
+                }
+            } else {
+                let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var px_st, var spans, bytes[start..newline], false);
+                if matched {
+                    if early_mode {
+                        selected = 1; matches = 1; stopped = true;
+                        if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                        ctx.stop.store(true, sync::Ordering::Release);
+                        return start;
+                    }
+                    selected = selected + 1;
+                    matches = matches + spans.len();
+                    if mode == Mode::Lines {
+                        try pf_emit_line(a, ctx, direct, local_line, base + start, bytes[start..end], spans, var out, var recs);
+                    }
+                }
+            }
+            at = end;
+            if need_line_num { local_line = local_line + 1; }
+        }
+        return at;
+    }
+    if simple_px {
+        let prefix_jump = ctx.matcher.px.chunk_prefilter <= 2 and !ctx.options.whole;
+        while at < length {
+            if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
+            let hit = px_chunk_hit(ctx.matcher.px, bytes, at);
+            if hit >= length {
+                var stop = length;
+                if !eof { stop = rfind1(bytes, at, length, '\n'); }
+                if need_line_num and stop > at { local_line = local_line + count_newlines(bytes[at..stop]); }
+                return stop;
+            }
+            let start = rfind1(bytes, at, hit, '\n');
+            let newline = find_nl(bytes, hit);
+            if newline == length and !eof {
+                if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+                return start;
+            }
+            if need_line_num and start > at { local_line = local_line + count_newlines(bytes[at..start]); }
+            let end = minimum(newline + 1, length);
+            if !need_spans {
+                var start_at: i64 = 0;
+                if prefix_jump { start_at = hit - start; }
+                if try px_find_opts(a, ctx.matcher.px, var px_st, bytes[start..newline], start_at, prefix_jump) |_| {
+                    if early_mode {
+                        selected = 1; matches = 1; stopped = true;
+                        if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                        ctx.stop.store(true, sync::Ordering::Release);
+                        return start;
+                    }
+                    selected = selected + 1;
+                    matches = matches + 1;
+                    if mode == Mode::Lines {
+                        try pf_emit_fast_line(a, ctx, direct, local_line, base + start, bytes, start, newline, var out, var recs);
+                    }
+                }
+            } else {
+                let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var px_st, var spans, bytes[start..newline], true);
+                if matched {
+                    if early_mode {
+                        selected = 1; matches = 1; stopped = true;
+                        if mode != Mode::FilesWithout { ctx.matched.store(true, sync::Ordering::Release); }
+                        ctx.stop.store(true, sync::Ordering::Release);
+                        return start;
+                    }
+                    selected = selected + 1;
+                    matches = matches + spans.len();
+                    if mode == Mode::Lines {
+                        try pf_emit_line(a, ctx, direct, local_line, base + start, bytes[start..end], spans, var out, var recs);
+                    }
+                }
+            }
+            at = end;
+            if need_line_num { local_line = local_line + 1; }
+        }
+        return at;
+    }
+    let per_line_ascii = ctx.matcher.px_mode == 1 and !is_ascii;
     while at < length {
         if ctx.stop.load(sync::Ordering::Relaxed) or stopped { return at; }
         let newline = find_nl(bytes, at);
         if newline == length and !eof { return at; }
         let end = minimum(newline + 1, length);
-        let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var spans, bytes[at..newline]);
+        let line_fancy = if per_line_ascii { !utf8_is_ascii_chunk(bytes[at..newline]) } else { fancy };
+        let matched = try pf_collect_matches(a, ctx, var vm, var dfa, var px_st, var spans, bytes[at..newline], line_fancy);
         if matched != ctx.options.invert {
             if early_mode {
                 selected = 1; matches = 1; stopped = true;
@@ -436,10 +567,16 @@ fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void 
     if chunk_start < chunk_end {
         let direct = !ctx.need_line_num or (id == 0 and win_start == 0);
         let check_nul = !ctx.options.text;
+        let can_fuse_lit = check_nul and !ctx.options.invert and !ctx.options.whole and ctx.matcher.px_mode <= 1 and matcher_can_fuse_lit(ctx.matcher);
+        let can_fuse_re = check_nul and !ctx.options.invert and ctx.matcher.px_mode <= 1 and !ctx.matcher.literal and ctx.matcher.regex.chunk_prefilter > 0;
+        let can_fuse_cr = check_nul and !ctx.options.invert and ctx.matcher.px_mode <= 1 and !ctx.matcher.literal and ctx.matcher.regex.class_run_min > 0;
+        let can_fuse_px = check_nul and !ctx.options.invert and ctx.matcher.px_mode == 2 and ctx.matcher.px.chunk_prefilter > 0;
+        let need_ascii = ctx.matcher.px_mode == 1 or (!ctx.matcher.literal and ctx.matcher.regex.class_run_min > 0 and ctx.matcher.regex.class_run_ascii_only) or (can_fuse_px and ctx.matcher.px.pref_needs_ascii);
         var buf = array::new_alloc<u8>(a); defer buf.deinit(a);
         try fill_zero_bytes(a, var buf, 266240);
         var vm = vm_new(a); defer vm.deinit(a);
         var dfa = dfa_new(a); defer dfa.deinit(a);
+        var px_st = px_state_new(a); defer px_st.deinit(a);
         var spans = array::new_alloc<Span>(a); defer spans.deinit(a);
         var pos = chunk_start;
         var used: i64 = 0;
@@ -462,24 +599,71 @@ fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void 
                 pos = pos + got;
                 used = used + got;
             }
-            if check_nul and got > 0 {
-                let fresh = buf.as_bytes();
-                if scan1(fresh[used - got..used], 0, 0) < got {
+            let eof = pos >= chunk_end or got == 0;
+            if (can_fuse_lit or can_fuse_re or can_fuse_cr or can_fuse_px) and used > processed {
+                let storage = buf.as_bytes();
+                let view = storage[0..used];
+                var fused = FusedResult { hit: processed, clean_until: processed, has_nul: false, non_ascii: false };
+                if can_fuse_lit { fused = matcher_fused_lit(ctx.matcher, view, processed); }
+                else if can_fuse_re { fused = regex_chunk_hit_fused(ctx.matcher.regex, view, processed, need_ascii); }
+                else if can_fuse_cr { fused = regex_class_run_hit_fused(ctx.matcher.regex, view, processed); }
+                else { fused = px_chunk_hit_fused(ctx.matcher.px, view, processed); }
+                if fused.has_nul {
                     ctx.nul.store(true, sync::Ordering::Release);
                     ctx.stop.store(true, sync::Ordering::Release);
                     break;
                 }
-            }
-            let eof = pos >= chunk_end or got == 0;
-            if used > processed {
-                let storage = buf.as_bytes();
-                let view = storage[0..used];
-                processed = try pf_scan_buf(qalloc, ctx, direct, var vm, var dfa, var spans, view, processed, base, eof, var local_line, var selected, var matches, var stopped, var out, var recs);
+                if fused.hit >= used and !(need_ascii and fused.non_ascii) {
+                    var stop = used;
+                    if !eof { stop = rfind1(view, processed, used, '\n'); }
+                    if ctx.need_line_num and stop > processed { local_line = local_line + count_newlines(view[processed..stop]); }
+                    processed = stop;
+                } else {
+                    var rest_na = fused.non_ascii;
+                    if fused.clean_until < used {
+                        let sub = view[fused.clean_until..used];
+                        let nul = if need_ascii { scan_nul_ascii(sub, var rest_na) } else { scan_nul(sub) };
+                        if nul < mem::len(sub) {
+                            ctx.nul.store(true, sync::Ordering::Release);
+                            ctx.stop.store(true, sync::Ordering::Release);
+                            break;
+                        }
+                    }
+                    if !(need_ascii and fused.non_ascii) and fused.hit < used {
+                        let lstart = rfind1(view, processed, fused.hit, '\n');
+                        if ctx.need_line_num and lstart > processed { local_line = local_line + count_newlines(view[processed..lstart]); }
+                        processed = lstart;
+                    }
+                    let chunk_is_ascii = !need_ascii or !rest_na;
+                    processed = try pf_scan_buf(qalloc, ctx, direct, var vm, var dfa, var px_st, var spans, view, processed, base, eof, chunk_is_ascii, var local_line, var selected, var matches, var stopped, var out, var recs);
+                }
+            } else {
+                var na = false;
+                if check_nul and got > 0 {
+                    let fresh = buf.as_bytes();
+                    let nul = if need_ascii { scan_nul_ascii(fresh[used - got..used], var na) } else { scan_nul(fresh[used - got..used]) };
+                    if nul < got {
+                        ctx.nul.store(true, sync::Ordering::Release);
+                        ctx.stop.store(true, sync::Ordering::Release);
+                        break;
+                    }
+                    if need_ascii and !na and used - got > processed {
+                        if !utf8_is_ascii_chunk(fresh[processed..used - got]) { na = true; }
+                    }
+                } else if need_ascii and used > processed {
+                    let storage = buf.as_bytes();
+                    if !utf8_is_ascii_chunk(storage[processed..used]) { na = true; }
+                }
+                if used > processed {
+                    let storage = buf.as_bytes();
+                    let view = storage[0..used];
+                    processed = try pf_scan_buf(qalloc, ctx, direct, var vm, var dfa, var px_st, var spans, view, processed, base, eof, !na, var local_line, var selected, var matches, var stopped, var out, var recs);
+                }
             }
             if eof or stopped { break; }
             if processed > 0 {
                 let writable = buf.as_mut_bytes();
-                for processed..used |i| { writable[i - processed] = writable[i]; }
+                shift_bytes_down(var writable, processed, used);
                 used = used - processed;
                 base = base + processed;
                 processed = 0;
