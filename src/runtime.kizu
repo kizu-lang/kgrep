@@ -36,7 +36,7 @@ resource struct Shared {
     scheduler: sync::Mutex<Scheduler>, writer: sync::Mutex<Writer>,
     wake: sync::Condvar, output_wake: sync::Condvar,
     idle_workers: sync::AtomicI64,
-    stop: sync::AtomicBool, matched: sync::AtomicBool, errors: sync::AtomicBool,
+    stop: sync::AtomicBool, matched: sync::AtomicBool, errors: sync::AtomicBool, output_closed: sync::AtomicBool,
     show_filename: bool, single_thread: bool, jobs: i64, started_at: i64,
 }
 struct Scan {
@@ -281,24 +281,38 @@ fn ensure_file_sep(a: Allocator, shared: Shared, var scan: Scan, var state: File
     }
     return;
 }
+fn stdout_emit(handle: Io, shared: Shared, bytes: []u8) -> Failure!void {
+    if io::write_stdout(handle, bytes) {} else |failure| {
+        shared.output_closed.store(true, sync::Ordering::Release);
+        shared.stop.store(true, sync::Ordering::Release);
+        return failure;
+    }
+    return;
+}
+fn emit_tail(handle: Io, shared: Shared, bytes: []u8) -> Failure!void {
+    if shared.output_closed.load(sync::Ordering::Acquire) { return; }
+    if stdout_emit(handle, shared, bytes) {} else |failure| { if !is_broken_pipe(failure) { return failure; } }
+    return;
+}
 fn write_file_sep(handle: Io, shared: Shared) -> Failure!void {
     var term = "\n";
     if shared.options.null_data { term = "\x00"; }
     if shared.options.crlf and shared.single_thread { term = "\r\n"; }
-    if shared.options.heading { try io::write_stdout(handle, term); return; }
+    if shared.options.heading { try stdout_emit(handle, shared, term); return; }
     if !shared.options.ctx_sep_on { return; }
-    try io::write_stdout(handle, shared.options.ctx_sep.as_bytes());
-    try io::write_stdout(handle, term);
+    try stdout_emit(handle, shared, shared.options.ctx_sep.as_bytes());
+    try stdout_emit(handle, shared, term);
     return;
 }
 fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, last: bool) -> Failure!void {
     if worker.output.len() == 0 and !worker.claimed { return; }
+    if shared.output_closed.load(sync::Ordering::Acquire) { worker.output.clear(); return; }
     if shared.single_thread {
         if worker.batch_needs_sep and worker.single_any_written { try write_file_sep(handle, shared); }
         worker.batch_needs_sep = false;
         if shared.options.null_data and !shared.options.json { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
         if worker.output.len() > 0 {
-            try io::write_stdout(handle, worker.output.as_bytes());
+            try stdout_emit(handle, shared, worker.output.as_bytes());
             worker.single_any_written = true;
             worker.output.clear();
         }
@@ -309,7 +323,7 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
     {
         var guard = shared.writer.lock(); defer guard.unlock();
         while true {
-            if shared.stop.load(sync::Ordering::Acquire) { return io::Error::WriteFailed; }
+            if shared.stop.load(sync::Ordering::Acquire) { worker.output.clear(); return; }
             {
                 let writer = guard.borrow_mut();
                 if writer.active < 0 or writer.active == worker.id { break; }
@@ -328,7 +342,7 @@ fn output_flush(handle: Io, _a: Allocator, shared: Shared, var worker: Scan, las
             worker.batch_needs_sep = false;
             if shared.options.null_data and !shared.options.json { let writable = worker.output.as_mut_bytes(); swap_nul_newline(var writable); }
             if worker.output.len() > 0 {
-                try io::write_stdout(handle, worker.output.as_bytes());
+                try stdout_emit(handle, shared, worker.output.as_bytes());
                 writer.any_output = true;
                 worker.output.clear();
             }
@@ -376,6 +390,7 @@ fn merge_totals(shared: Shared, totals: Totals) -> void {
     return;
 }
 fn report_error(handle: Io, shared: Shared, path: []u8, failure: Failure) -> void {
+    if is_broken_pipe(failure) { stop_all(shared); return; }
     shared.errors.store(true, sync::Ordering::Release);
     if shared.options.no_messages { return; }
     io::write_stderr(handle, "kgrep: ") catch return;

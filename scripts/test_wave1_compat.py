@@ -27,7 +27,7 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v0.36.0"
+VERSION = "v0.36.1"
 GC = ["Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe",
       "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn"]
 GC_GROUPS = {"L": GC[0:5], "M": GC[5:8], "N": GC[8:11], "P": GC[11:18], "S": GC[18:22],

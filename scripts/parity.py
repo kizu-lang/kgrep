@@ -918,6 +918,73 @@ def check_sort_and_host(binary, rg, root, linked):
             yield f"hyperlink-host-{name}", code == 0 and prefix in output, actual
 
 
+def pipe_run(binary, args, cwd, reader):
+    env = dict(os.environ, LC_ALL="C", RIPGREP_CONFIG_PATH="", NO_COLOR="1", KGREP_BYPASS="1")
+    command = [str(binary), "--no-config", "--color", "never", *args]
+    if reader == "ebadf":
+        fd = os.open(cwd / "broken-pipe/small.txt", os.O_RDONLY)
+        try:
+            result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.PIPE, env=env, timeout=90)
+        finally:
+            os.close(fd)
+        return result.returncode, b"", result.stderr
+    read_end, write_end = os.pipe()
+    if reader == "closed":
+        os.close(read_end)
+    try:
+        process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=write_end, stderr=subprocess.PIPE, env=env)
+    finally:
+        os.close(write_end)
+    line = b""
+    if reader == "line":
+        with os.fdopen(read_end, "rb", buffering=0) as source:
+            while not line.endswith(b"\n"):
+                chunk = source.read(1)
+                if not chunk:
+                    break
+                line += chunk
+    _, error = process.communicate(timeout=90)
+    return process.returncode, line, error
+
+
+def broken_pipe_cases(binary, rg, root):
+    base = root / "broken-pipe"
+    (base / "tables").mkdir(parents=True, exist_ok=True)
+    (base / "small.txt").write_bytes(b"fn get_value() {}\n" * 50)
+    (base / "large.txt").write_bytes(b"fn get_value() {}\n" * 200000)
+    for i in range(16):
+        (base / "tables" / f"part{i:02}.csv").write_bytes(b"id,label\n1,needle\n" * 20000)
+    single = ["fn (get_|set_)", "broken-pipe/small.txt"]
+    large = ["fn (get_|set_)", "broken-pipe/large.txt"]
+    tables = ["-n", "needle|missing", "broken-pipe/tables", "-g*.csv"]
+    for name, flags, reader, first in (
+        ("single-preclosed", single, "closed", b""),
+        ("large-first-line", large, "line", b"fn get_value() {}\n"),
+        ("large-preclosed", large, "closed", b""),
+        ("tables-preclosed", tables, "closed", b""),
+        ("tables-first-line", tables, "line", None),
+        ("tables-first-line-j1", ["-j1", *tables], "line", None),
+        ("help-preclosed", ["--help"], "closed", b""),
+        ("files-preclosed", ["--files", "broken-pipe/tables"], "closed", b""),
+    ):
+        for attempt in range(3):
+            code, line, error = pipe_run(binary, flags, root, reader)
+            ok = code != 2 and error == b""
+            if first is not None:
+                ok = ok and line == first
+            else:
+                ok = ok and re.fullmatch(rb"broken-pipe[/\\]tables[/\\]part\d\d\.csv:2:1,needle\r?\n", line) is not None
+            if rg:
+                refcode, refline, referror = pipe_run(rg, flags, root, reader)
+                ok = ok and code == refcode and referror == b"" and (first is None or line == refline)
+            yield f"broken-pipe-{name}-{attempt}", ok, (code, line[:120], error[:300])
+    if os.name != "nt":
+        for name, flags in (("single", single), ("large", large), ("tables", tables)):
+            code, _, error = pipe_run(binary, flags, root, "ebadf")
+            ok = code == 2 and len(error.splitlines()) == 1 and error.startswith(b"kgrep: ")
+            yield f"write-failure-ebadf-{name}", ok, (code, error[:300])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=ROOT / ".artifacts/kgrep")
@@ -1072,6 +1139,11 @@ def main():
                     ok = code == goldens[golden_key]["code"] and sorted(normalized(output, flags, root).splitlines()) == sorted(ref.splitlines())
                     reports.append(dict(name=f"parallel-{golden_key}-{jobs}", passed=ok))
                     if not ok: failures.append(f"parallel-{golden_key}-{jobs}"); print("FAIL parallel", golden_key, jobs, output[:300], error[:300])
+            for name, ok, details in broken_pipe_cases(binary, rg, root):
+                reports.append(dict(name=name, passed=ok))
+                if not ok:
+                    failures.append(name)
+                    print("FAIL", name, details)
             for name, ok, details in check_sort_and_host(binary, rg, root, linked):
                 reports.append(dict(name=name, passed=ok))
                 if not ok:

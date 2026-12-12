@@ -874,7 +874,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         writer: sync::mutex<Writer>(Writer { active: -1, waiters: 0, any_output: false, totals: totals_new() }),
         wake: sync::condvar(), output_wake: sync::condvar(),
         idle_workers: sync::atomic_i64(0),
-        stop: sync::atomic_bool(false), matched: sync::atomic_bool(false), errors: sync::atomic_bool(init_errors),
+        stop: sync::atomic_bool(false), matched: sync::atomic_bool(false), errors: sync::atomic_bool(init_errors), output_closed: sync::atomic_bool(false),
         show_filename: filename, single_thread: jobs == 1, jobs: jobs, started_at: now_millis(),
     };
     defer shared.deinit(a);
@@ -887,7 +887,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
             }
         }
     }
-    try execute_roots(handle, a, shared, jobs);
+    if execute_roots(handle, a, shared, jobs) {} else |failure| { if !is_broken_pipe(failure) { return failure; } }
     if shared.options.json or shared.options.json_summary {
         var output = string::new_alloc(a); defer output.deinit(a);
         var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
@@ -895,13 +895,13 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         try json_elapsed(a, var output, now_millis() - shared.started_at);
         try output.append_bytes_alloc(a, ",\"stats\":");
         try json_stats(a, var output, writer.totals); try output.append_bytes_alloc(a, "},\"type\":\"summary\"}\n");
-        try io::write_stdout(handle, output.as_bytes());
+        try emit_tail(handle, shared, output.as_bytes());
     }
     if shared.options.stats and !shared.options.json and !shared.options.json_summary and shared.options.mode != Mode::Files {
         var output = string::new_alloc(a); defer output.deinit(a);
         var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
         try stats_block(a, var output, writer.totals, now_millis() - shared.started_at);
-        try io::write_stdout(handle, output.as_bytes());
+        try emit_tail(handle, shared, output.as_bytes());
     }
     if shared.options.quiet and shared.matched.load(sync::Ordering::Acquire) { return 0; }
     if shared.errors.load(sync::Ordering::Acquire) { return 2; }
