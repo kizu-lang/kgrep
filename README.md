@@ -1,7 +1,7 @@
 # kgrep
 
 A searcher written in safe Kizu, with ripgrep-compatible command-line options.
-Built with the **official Kizu v0.35.0** release. No application `unsafe`, no
+Built with the **official Kizu v0.36.0** release. No application `unsafe`, no
 source comments, no C source, no external package dependencies, and no
 `libpcre2`. OS libraries supply filesystem, thread, and standard I/O services.
 
@@ -14,8 +14,8 @@ kgrep --sort path -C2 'TODO|FIXME' .
 printf 'one\ntwo\n' | kgrep two -
 ```
 
-Release `v0.2.1` builds cleanly with official Kizu `v0.35.0` and passes
-**852/852 ripgrep differential parity tests** plus **1,982,657 Wave-1
+Release `v0.2.2` builds cleanly with official Kizu `v0.36.0` and passes
+**860/860 ripgrep differential parity tests** plus **2,000,093 Wave-1
 Unicode 16.0 / text-encoding / 5-format decompression checks**. The
 [compatibility limits](#compatibility-limits) below are part of its contract;
 kgrep is **not** a 100% drop-in replacement for ripgrep, PCRE2, or
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/kizu-lang/kgrep/main/install.sh | s
 ```
 
 The shell installer verifies the release archive against `SHA256SUMS.txt`
-and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.1` to pin a version or
+and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.2` to pin a version or
 `KGREP_INSTALL_DIR` to change the destination. Linux x86-64 selects the v3
 build only when the required CPU flags are present; `KGREP_CPU=baseline`
 forces the baseline build. macOS arm64 and Linux arm64 are also supported.
@@ -48,8 +48,8 @@ inspected first. Checksums share the release distribution channel.
 
 Measured on **AMD Ryzen 7 9700X (8 cores / 16 threads), Linux 6.6.87 (NixOS
 WSL2), warm page cache, `hyperfine` medians (25 runs, 5 warmups)**.
-These numbers were measured on `v0.2.0`; `v0.2.1` was re-verified within
-`0.98×`–`1.01×` of them on the hot paths.
+These measurements are the `v0.2.0` baseline. Release `v0.2.2` was
+verified for output parity against ripgrep 15.2.0.
 
 Binaries compared:
 - `kgrep 0.2.0` (`linux-amd64-v3` release, built with official Kizu `v0.35.0`
@@ -169,7 +169,7 @@ rebuild mutates `src/main.kizu` on every run.
 | Filtering | repeated `-g`, `--iglob`, `-t`, `-T`, `--type-add`, `--type-clear`, `--type-list`, `--hidden/-.`, `-u/-uu/-uuu`, `--max-filesize` |
 | Ignore policy | `--no-ignore`, `--no-ignore-vcs`, `--no-ignore-dot`, `--no-ignore-global`, `--no-ignore-parent`, `--no-ignore-exclude`, `--ignore-file`, `--no-require-git` |
 | Traversal & input | `-L`, `--max-depth`, `--one-file-system`, `-a`, `--binary`, `-E/--encoding`, `-z/--search-zip` (gzip, bzip2, xz, zstd, lz4) |
-| Execution | `-j`, `--sort path\|none`, `--sortr path`, `--no-config`, `--line-buffered`, `--block-buffered` |
+| Execution | `-j`, `--sort` / `--sortr` with `path\|modified\|accessed\|created\|none`, `--no-config`, `--line-buffered`, `--block-buffered` |
 | Help | `-h/--help`, `-V/--version` |
 
 Short options can be bundled, values can be attached, long options accept
@@ -187,7 +187,7 @@ ripgrep's built-in type table and adds `kizu: *.kizu`.
 
 ## Architecture
 
-Built with official **Kizu `v0.35.0`** (`0 unsafe`, `0 C`, `0` external dependencies, no `libpcre2`, no LLVM):
+Built with official **Kizu `v0.36.0`** (`0 unsafe`, `0 C`, `0` external dependencies, no `libpcre2`, no LLVM):
 
 - **256-bit `std::simd::u8x32` SIMD & Hardware 256-bit Teddy**: Hot search
   loops run 128-byte-unrolled (4×32B) register-resident `u8x32` scans with zero
@@ -241,19 +241,23 @@ Built with official **Kizu `v0.35.0`** (`0 unsafe`, `0 C`, `0` external dependen
   and per-file ownership prevent output from different files interleaving while
   minimizing `write()` syscalls. Quiet search publishes an atomic stop flag.
   `--files` never opens file contents or allocates read buffers. Sorted mode
-  uses single-threaded, per-directory heapsort traversal, matching ripgrep's
-  directory ordering.
+  runs single-threaded. Path sorting orders entries during traversal.
+  Timestamp sorting orders files across all roots, preserves traversal order
+  for ties, and uses the millisecond precision exposed by Kizu. Missing
+  timestamps sort last with `--sort` and first with `--sortr`.
+- **Hyperlink Hostname**: Formats that use `{host}` look up the OS hostname
+  when hyperlinks are enabled. A failed lookup expands to an empty string.
 
 ## Verification
 
 ```sh
 scripts/check.sh
-KGREP_REAL_CORPUS=/path/to/a/repository scripts/check.sh --real
+KGREP_BYPASS=1 KGREP_REAL_CORPUS=/path/to/a/repository scripts/check.sh --real
 # With llvm-mingw on PATH:
 scripts/check.sh --cross-windows
 ```
 
-The script verifies a pinned official Kizu `v0.35.0` compiler archive, runs lint
+The script verifies a pinned official Kizu `v0.36.0` compiler archive, runs lint
 and the source policy (`0 unsafe`, `0 comments`, `0 C`), unit tests, installer
 tests, optimized compilation, stripping, linkage checks, and parity tests. The
 workflow builds macOS arm64, Linux amd64 baseline, Linux amd64 v3, Linux arm64,
@@ -270,12 +274,11 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-`v0.2.1` verification: **852/852 ripgrep differential parity tests** passed,
-including the full **992/992** two-flag pair matrix and the **182/182**
-`-v`/`-Uv` matrix, plus **1,982,657 Wave-1 differential checks** (`tests/wave1`,
-`scripts/test_wave1_compat.py`) covering Unicode 16.0 properties, case folding
-and word boundaries, UTF-16/Latin-1/Windows-1252 transcoding and BOM handling,
-and gzip/bzip2/xz/zstd/lz4 decompression. Coverage includes `u8x32` 128B/32B
+On macOS arm64, `v0.2.2` passed **856 fixture and 4 repository parity cases**
+against ripgrep 15.2.0, including timestamp sorting and raw hostname hyperlink
+output with `HOSTNAME` unset. The Wave-1 suite covers Unicode 16.0 properties,
+case folding and word boundaries, UTF-16/Latin-1/Windows-1252 transcoding and
+BOM handling, and gzip/bzip2/xz/zstd/lz4 decompression. Coverage includes `u8x32` 128B/32B
 boundary edges, 2–64-way hardware Teddy (overlapping matches and `-i`),
 multi-threaded `File.read_at` single-file parity across output modes,
 indexed ignore precedence, hidden-directory negation, globstar, sorted
@@ -288,7 +291,7 @@ written to `.artifacts/parity.json`.
 Manual byte-identical comparison:
 
 ```sh
-LC_ALL=C rg --no-config --color never --no-heading --sort path -n -H -F 'fn ' src > /tmp/rg.out
+KGREP_BYPASS=1 LC_ALL=C rg --no-config --color never --no-heading --sort path -n -H -F 'fn ' src > /tmp/rg.out
 LC_ALL=C .artifacts/kgrep --no-config --color never --no-heading --sort path -n -H -F 'fn ' src > /tmp/kgrep.out
 cmp /tmp/rg.out /tmp/kgrep.out
 shasum -a 256 /tmp/rg.out /tmp/kgrep.out
@@ -348,16 +351,10 @@ ldd .artifacts/kgrep
 - Binary detection follows ripgrep's buffer-level NUL scan: walked files
   stop at the buffer holding the first NUL, explicit files and `--binary`
   print the "binary file matches" notice, and `-a` searches as text.
-- `--sort`/`--sortr` support `path` and `none`; `modified`, `accessed`, and
-  `created` exit 2 because Kizu `v0.35.0` `std::fs` does not expose those
-  timestamps.
 - Windows requires an explicit `-` path for piped stdin. The official Kizu
   API does not expose standard-handle kind or terminal detection. POSIX
   detection uses metadata on an opened `/dev/stdin`; explicit `-` is portable.
   Automatic terminal color/heading selection (`isatty`) is not implemented.
-- `--hyperlink-format` `{host}` comes from `HOSTNAME` or
-  `/proc/sys/kernel/hostname`; on macOS with `HOSTNAME` unset the host is empty
-  (`file:///...`).
 - `--type-list` includes `kizu: *.kizu` in addition to ripgrep's built-in
   types. `RIPGREP_CONFIG_PATH` configuration files are not loaded.
 - Ignore files support inherited directory rules, VCS boundaries, global

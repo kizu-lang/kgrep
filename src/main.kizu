@@ -16,7 +16,7 @@ fn run_cli(handle: Io) -> Failure!u8 {
     var options = options_new(a); errdefer options.deinit(a);
     try parse_arguments(handle, a, var options);
     if options.version {
-        try io::write_stdout_line(handle, "kgrep 0.2.1 (Kizu v0.35.0) — 0 unsafe, 0 C, pure-Kizu Unicode + PCRE-style engine | safe 256-bit SIMD + parallel read_at & d_type walker");
+        try io::write_stdout_line(handle, "kgrep 0.2.2 (Kizu v0.36.0) — 0 unsafe, 0 C, pure-Kizu Unicode + PCRE-style engine | safe 256-bit SIMD + parallel read_at & d_type walker");
         options.deinit(a); return 0;
     }
     if options.help { try print_help(handle); options.deinit(a); return 0; }
@@ -36,16 +36,7 @@ fn run_cli(handle: Io) -> Failure!u8 {
 }
 fn expand_hyperlink(handle: Io, a: Allocator, var options: Options) -> Failure!void {
     var host = string::new_alloc(a); defer host.deinit(a);
-    if process::env("HOSTNAME") |name| { try host.append_bytes_alloc(a, name); }
-    else {
-        if read_small_file_alloc(handle, a, "/proc/sys/kernel/hostname", 4096) |text| {
-            defer text.deinit(a);
-            let bytes = text.as_bytes();
-            var end = mem::len(bytes);
-            while end > 0 and (bytes[end - 1] == '\n' or bytes[end - 1] == '\r' or bytes[end - 1] == ' ') { end = end - 1; }
-            try host.append_bytes_alloc(a, bytes[0..end]);
-        } else |_| {}
-    }
+    var queried_host = false;
     var wsl = string::new_alloc(a); defer wsl.deinit(a);
     if process::env("WSL_DISTRO_NAME") |distro| { try wsl.append_bytes_alloc(a, "wsl$/"); try wsl.append_bytes_alloc(a, distro); }
     var out = string::new_alloc(a); defer out.deinit(a);
@@ -53,7 +44,14 @@ fn expand_hyperlink(handle: Io, a: Allocator, var options: Options) -> Failure!v
         let format = options.hyperlink.as_bytes();
         var at = 0;
         while at < mem::len(format) {
-            if starts(format[at..mem::len(format)], "{host}") { try out.append_bytes_alloc(a, host.as_bytes()); at = at + 6; }
+            if starts(format[at..mem::len(format)], "{host}") {
+                if !queried_host {
+                    queried_host = true;
+                    if process::hostname_alloc(handle, a) |name| { defer name.deinit(a); try host.append_bytes_alloc(a, name.as_bytes()); } else |_| {}
+                }
+                try out.append_bytes_alloc(a, host.as_bytes());
+                at = at + 6;
+            }
             else if starts(format[at..mem::len(format)], "{wslprefix}") { try out.append_bytes_alloc(a, wsl.as_bytes()); at = at + 11; }
             else { try out.append_byte_alloc(a, format[at]); at = at + 1; }
         }
@@ -87,7 +85,7 @@ fn print_help(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "      --ignore-file PATH      --ignore-file-case-insensitive  --no-ignore-files");
     try io::write_stdout_line(handle, "      --require-git  --no-require-git                      --one-file-system");
     try io::write_stdout_line(handle, "  -d, --max-depth NUM  --maxdepth NUM                      --max-filesize NUM[K|M|G]");
-    try io::write_stdout_line(handle, "      --sort path|none  --sortr path  --sort-files  --no-sort-files");
+    try io::write_stdout_line(handle, "      --sort/--sortr path|modified|accessed|created|none  --sort-files  --no-sort-files");
     try io::write_stdout_line(handle, "      --files");
     try io::write_stdout_line(handle, "");
     try io::write_stdout_line(handle, "OUTPUT OPTIONS:");

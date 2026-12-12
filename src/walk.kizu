@@ -2,6 +2,8 @@ import std::array;
 import std::fs;
 import std::io;
 import std::mem;
+import std::process;
+import std::sort;
 import std::string;
 import std::sync;
 import std::thread;
@@ -163,14 +165,79 @@ fn sort_dir_items(buf: []u8, var items: array::Array<DirItem>, reverse: bool) ->
     if reverse { for 0..items.len() / 2 |i| { try items.swap(i, length - i - 1); } }
     return;
 }
-fn walk_sorted(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var store: IgStore, task: LocalTask) -> Failure!void {
+struct TimedFile {
+    start: i64, end: i64, explicit: bool, timestamp: ?i64, ordinal: i64,
+}
+
+fn timestamp_for(handle: Io, path: []u8, sort: i64) -> ?i64 {
+    if equal(path, "-") { return null; }
+    if fs::file_times(handle, path) |times| {
+        let stamp = if sort == 2 or sort == -2 { times.modified }
+            else if sort == 3 or sort == -3 { times.accessed }
+            else { times.created };
+        if stamp |time| { return time.as_millis(); }
+        comptime if std::target::is_darwin() {
+            if sort == 4 or sort == -4 { return 0; }
+        }
+    } else |_| {}
+    return null;
+}
+
+fn collect_timed_file(handle: Io, a: Allocator, var files: array::Array<TimedFile>, var paths: string::String, path: []u8, explicit: bool, sort: i64) -> Failure!void {
+    let start = paths.len();
+    try paths.append_bytes_alloc(a, path);
+    try files.push_alloc(a, TimedFile {
+        start: start, end: paths.len(), explicit: explicit,
+        timestamp: timestamp_for(handle, path, sort), ordinal: files.len(),
+    });
+    return;
+}
+
+fn compare_timestamps(left: ?i64, right: ?i64) -> i64 {
+    if left |l| {
+        if right |r| {
+            if l < r { return -1; }
+            if l > r { return 1; }
+        } else { return -1; }
+    } else {
+        if right |_| { return 1; }
+    }
+    return 0;
+}
+
+fn compare_timed_files(left: TimedFile, right: TimedFile) -> i64 {
+    let order = compare_timestamps(left.timestamp, right.timestamp);
+    if order != 0 { return order; }
+    return left.ordinal - right.ordinal;
+}
+
+fn compare_timed_files_reverse(left: TimedFile, right: TimedFile) -> i64 {
+    let order = compare_timestamps(right.timestamp, left.timestamp);
+    if order != 0 { return order; }
+    return left.ordinal - right.ordinal;
+}
+
+fn check_timestamp_sort(handle: Io, sort: i64) -> Failure!void {
+    region scratch(mem::page_backing()) {
+        if process::executable_path(var scratch) |path| {
+            if timestamp_for(handle, path.as_bytes(), sort) |_| { return; }
+        } else |_| {}
+    }
+    if sort == 2 or sort == -2 { return AppError::UnsupportedModifiedSort; }
+    if sort == 3 or sort == -3 { return AppError::UnsupportedAccessedSort; }
+    return AppError::UnsupportedCreatedSort;
+}
+
+fn walk_sorted(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var store: IgStore, task: LocalTask, var files: array::Array<TimedFile>, var paths: string::String) -> Failure!void {
     if task.depth >= shared.options.depth { return; }
     var buf = string::new_alloc(a); defer buf.deinit(a);
     var items = array::new_alloc<DirItem>(a); defer items.deinit(a);
     let flags = try read_dir_all(handle, a, task.path.as_bytes(), shared.options.follow, var worker.name, var buf, var items);
     let child_ctx_id = try ig_enter_directory_observed(handle, a, shared.options, var store, task.context_id, task.path.as_bytes(), flags.has_git, flags.git_kind, flags.has_gitignore, flags.has_ignore, flags.has_rgignore);
     let child_in_repo = task.in_repo or flags.has_git;
-    try sort_dir_items(buf.as_bytes(), var items, shared.options.sort < 0);
+    let sort = shared.options.sort;
+    let by_time = sort > 1 or sort < -1;
+    if !by_time { try sort_dir_items(buf.as_bytes(), var items, sort < 0); }
     var path = string::new_alloc(a); defer path.deinit(a);
     let base_len = try init_dir_prefix(a, var path, task.path.as_bytes());
     let raw = buf.as_bytes();
@@ -189,9 +256,11 @@ fn walk_sorted(handle: Io, a: Allocator, shared: Shared, var worker: Worker, var
                 if child_local_task(handle, a, shared, task, path.as_bytes(), child_ctx_id, child_in_repo) |optional| {
                     if move optional |child_value| {
                         var child = move child_value; defer child.deinit(a);
-                        if walk_sorted(handle, a, shared, var worker, var store, child) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+                        if walk_sorted(handle, a, shared, var worker, var store, child, var files, var paths) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
                     }
                 } else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+            } else if by_time {
+                try collect_timed_file(handle, a, var files, var paths, path.as_bytes(), false, sort);
             } else {
                 if search_file(handle, a, shared, var worker, path.as_bytes(), false) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
             }
@@ -611,6 +680,10 @@ fn prepare_root(handle: Io, task_alloc: Allocator, store_alloc: Allocator, share
     return prepare_root_options(handle, task_alloc, store_alloc, shared.options, path, var store, false);
 }
 fn run_sorted(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
+    let sort = shared.options.sort;
+    let by_time = sort > 1 or sort < -1;
+    var files = array::new_alloc<TimedFile>(a); defer files.deinit(a);
+    var paths = string::new_alloc(a); defer paths.deinit(a);
     let init_buf_size = if shared.options.mode == Mode::Files { 0 } else { 65536 };
     var worker = try worker_new(a, 0, init_buf_size); defer worker.deinit(a);
     var store = ig_store_new(a); defer store.deinit(a);
@@ -620,12 +693,28 @@ fn run_sorted(handle: Io, a: Allocator, shared: Shared) -> Failure!void {
         if prepare_root(handle, a, a, shared, path.as_bytes(), var store) |value| {
             var task = move value; defer task.deinit(a);
             if task.kind == 0 {
-                if walk_sorted(handle, a, shared, var worker, var store, task) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+                if walk_sorted(handle, a, shared, var worker, var store, task, var files, var paths) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
+            } else if by_time {
+                try collect_timed_file(handle, a, var files, var paths, path.as_bytes(), true, sort);
             } else {
                 if search_file(handle, a, shared, var worker, path.as_bytes(), true) {} else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
             }
         } else |failure| { report_error(handle, shared, path.as_bytes(), failure); }
     } }
+    if by_time {
+        {
+            var entries = files.as_mut_slice();
+            if sort < 0 { sort::slice<TimedFile>(var entries, compare_timed_files_reverse); }
+            else { sort::slice<TimedFile>(var entries, compare_timed_files); }
+        }
+        let raw = paths.as_bytes();
+        for 0..files.len() |i| {
+            if shared.stop.load(sync::Ordering::Relaxed) { break; }
+            let file = files.get_or_panic(i);
+            let path = raw[file.start..file.end];
+            if search_file(handle, a, shared, var worker, path, file.explicit) {} else |failure| { report_error(handle, shared, path, failure); }
+        }
+    }
     try output_flush(handle, a, shared, var worker.scan, true);
     merge_totals(shared, worker.scan.totals);
     return;
@@ -701,6 +790,7 @@ fn report_init_error(handle: Io, path: []u8, failure: Failure) -> void {
 }
 fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
     errdefer options.deinit(a);
+    if options.sort > 1 or options.sort < -1 { try check_timestamp_sort(handle, options.sort); }
     let matcher = try make_matcher(a, options); errdefer matcher.deinit(a);
     let globs = try build_globs(a, options); errdefer globs.deinit(a);
     let types = try type_filter_build(a, options); errdefer types.deinit(a);
@@ -720,7 +810,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         }
     } }
     if options.filename != 0 { filename = options.filename > 0; }
-    if single_regular and !has_dir {
+    if options.sort == 0 and single_regular and !has_dir {
         var file_jobs: i64 = 1;
         if options.jobs > 0 { file_jobs = minimum(256, maximum(1, options.jobs)); }
         else { file_jobs = minimum(8, maximum(1, thread::cpu_count(handle))); }
