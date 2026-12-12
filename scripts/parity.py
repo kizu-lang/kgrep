@@ -13,7 +13,9 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ["--no-config", "--color", "never", "--no-heading", "--sort", "path"]
@@ -837,10 +839,83 @@ def platform_expected(data, flags, root):
 
 
 def run(binary, args, cwd, stdin=None):
-    env = dict(os.environ, LC_ALL="C", RIPGREP_CONFIG_PATH="", NO_COLOR="1")
-    if os.name != "nt": env["HOSTNAME"] = socket.gethostname()
+    env = dict(os.environ, LC_ALL="C", RIPGREP_CONFIG_PATH="", NO_COLOR="1", KGREP_BYPASS="1")
+    env.pop("HOSTNAME", None)
     result = subprocess.run([str(binary), *BASE, *args], cwd=cwd, input=(stdin or "").encode(), capture_output=True, env=env, timeout=90)
     return result.returncode, result.stdout, result.stderr
+
+
+def timestamp_cases(root, linked):
+    names = ["timestamps/b/z", "timestamps/a", "timestamps/c"]
+    for path in names:
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"hit\n")
+        time.sleep(0.05)
+    for path, accessed, modified in zip(names, (3, 2, 1), (1, 3, 1)):
+        os.utime(root / path, (2_000_000_000 + accessed, 2_000_000_000 + modified))
+
+    explicit = [names[2], names[1], names[0]]
+    for mode, ascending, descending in (
+        ("modified", [names[2], names[0], names[1]], [names[1], names[2], names[0]]),
+        ("accessed", explicit, names),
+        ("created", names, explicit),
+    ):
+        for flag, expected in (("--sort", ascending), ("--sortr", descending)):
+            yield f"{flag[2:]}-{mode}", [flag, mode, "-j8", "--files", *explicit], expected
+
+    if linked:
+        link = "timestamps/link"
+        (root / link).symlink_to("b/z")
+    yield "sort-created-directory", ["--sort", "created", "--files", "timestamps"], [
+        path.replace("/", os.sep) for path in names
+    ]
+    if linked:
+        yield "sort-created-follow", ["--sort", "created", "--files", "-L", "timestamps"], None
+        yield "sort-created-explicit-link", ["--sort", "created", "--files", names[2], link], [link, names[2]]
+
+    if sys.platform == "darwin":
+        epoch = "timestamps/epoch"
+        (root / epoch).write_bytes(b"hit\n")
+        os.utime(root / epoch, (0, 0))
+        if (root / epoch).stat().st_birthtime == 0:
+            yield "sort-created-epoch", ["--sort", "created", "--files", names[0], epoch], [epoch, names[0]]
+
+
+def check_sort_and_host(binary, rg, root, linked):
+    for name, flags, paths in timestamp_cases(root, linked):
+        actual = run(binary, flags, root)[:2]
+        if rg:
+            expected = run(rg, flags, root)[:2]
+        elif paths is not None:
+            expected = (0, "".join(f"{path}\n" for path in paths).encode())
+        else:
+            code, output = actual
+            lines = output.decode().splitlines()
+            yield name, code == 0 and len(lines) == 4 and set(lines[:2]) == {"timestamps/b/z", "timestamps/link"}, actual
+            continue
+        yield name, actual == expected, (actual, expected)
+    for flag in ("--sort", "--sortr"):
+        flags = [flag, "modified", "-H", "hit", "-", "timestamps/a"]
+        actual = run(binary, flags, root, "hit\n")[:2]
+        lines = [b"timestamps/a:hit", b"<stdin>:hit"]
+        if flag == "--sortr":
+            lines.reverse()
+        expected = run(rg, flags, root, "hit\n")[:2] if rg else (0, b"\n".join(lines) + b"\n")
+        yield f"{flag[2:]}-missing-timestamp", actual == expected, (actual, expected)
+    hyperlink_root = root.resolve()
+    for name, fmt in (("default", "default"), ("custom", "x://{host}{path}?host={host}")):
+        flags = ["--color", "always", f"--hyperlink-format={fmt}", "-Hn", "hit", "timestamps/a"]
+        actual = run(binary, flags, hyperlink_root)[:2]
+        if rg:
+            expected = run(rg, flags, hyperlink_root)[:2]
+            yield f"hyperlink-host-{name}", actual == expected and actual[0] == 0 and b"\x1b]8;;" in actual[1], (actual, expected)
+        else:
+            code, output = actual
+            host = b"" if os.name == "nt" and name == "default" else socket.gethostname().encode()
+            scheme = b"file" if name == "default" else b"x"
+            prefix = b"\x1b]8;;" + scheme + b"://" + host + b"/"
+            yield f"hyperlink-host-{name}", code == 0 and prefix in output, actual
 
 
 def main():
@@ -997,12 +1072,11 @@ def main():
                     ok = code == goldens[golden_key]["code"] and sorted(normalized(output, flags, root).splitlines()) == sorted(ref.splitlines())
                     reports.append(dict(name=f"parallel-{golden_key}-{jobs}", passed=ok))
                     if not ok: failures.append(f"parallel-{golden_key}-{jobs}"); print("FAIL parallel", golden_key, jobs, output[:300], error[:300])
-            for mode in ("modified", "accessed", "created"):
-                for flag in ("--sort", "--sortr"):
-                    code, output, error = run(binary, [flag, mode, "--files", "w2/repo"], root)
-                    ok = code == 2 and output == b"" and b"timestamps" in error
-                    reports.append(dict(name=f"sort-{mode}{flag[-1]}-explicit-error", passed=ok))
-                    if not ok: failures.append(f"sort-{mode}{flag}"); print("FAIL sort timestamp error", flag, mode, code, error[:300])
+            for name, ok, details in check_sort_and_host(binary, rg, root, linked):
+                reports.append(dict(name=name, passed=ok))
+                if not ok:
+                    failures.append(name)
+                    print("FAIL", name, details)
             ref_edges = platform_expected(base64.b64decode(goldens["edge-sizes-search"]["stdout"]), ["-n", "-b", "EDGE_MARKER", "size-edges"], root)
             for jobs in (1, 4, 8):
                 code, output, error = run(binary, ["--sort", "none", "-j", str(jobs), "-n", "-b", "EDGE_MARKER", "size-edges"], root)
@@ -1041,9 +1115,9 @@ def main():
                 ("invert-count", ["-v", "-c", "filler"]),
             ]
             for pf_name, pf_flags in pf_cases:
-                c1, o1, e1 = run(binary, ["-j", "1", *pf_flags, "parallel_readat.txt"], root)
+                c1, o1, e1 = run(binary, ["--sort", "none", "-j", "1", *pf_flags, "parallel_readat.txt"], root)
                 for jobs in (4, 8):
-                    cj, oj, ej = run(binary, ["-j", str(jobs), *pf_flags, "parallel_readat.txt"], root)
+                    cj, oj, ej = run(binary, ["--sort", "none", "-j", str(jobs), *pf_flags, "parallel_readat.txt"], root)
                     ok = cj == c1 and oj == o1
                     if rg and jobs == 8:
                         cr, or_, _ = run(rg, [*pf_flags, "parallel_readat.txt"], root)

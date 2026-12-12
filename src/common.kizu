@@ -8,7 +8,7 @@ import std::string;
 import std::thread;
 import std::time;
 
-error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, CorruptCompression, BacktrackLimit, SymlinkCycle, UnknownType, InvalidTypeDef, UnsupportedSort, InvalidSize, InvalidSeparator, InvalidHyperlink, InvalidGlob, GlobLimit }
+error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, CorruptCompression, BacktrackLimit, SymlinkCycle, UnknownType, InvalidTypeDef, UnsupportedModifiedSort, UnsupportedAccessedSort, UnsupportedCreatedSort, InvalidSize, InvalidSeparator, InvalidHyperlink, InvalidGlob, GlobLimit }
 error Failure = AppError or mem::Error or fs::Error or io::Error or process::Error or string::Error or array::Error or thread::Error or compress::Failure;
 
 fn equal(a: []u8, b: []u8) -> bool { return mem::equal_bytes(a, b); }
@@ -90,7 +90,9 @@ fn failure_message(failure: Failure) -> []u8 {
         AppError::BacktrackLimit => "regular expression exceeded the backtracking step limit while searching",
         AppError::SymlinkCycle => "filesystem loop detected",
         AppError::UnknownType => "unrecognized file type", AppError::InvalidTypeDef => "invalid definition (format is type:glob, e.g., html:*.html)",
-        AppError::UnsupportedSort => "sorting by modified, accessed, or created time is unavailable: Kizu v0.35.0 std::fs does not expose file timestamps",
+        AppError::UnsupportedModifiedSort => "sorting by last modified isn't supported",
+        AppError::UnsupportedAccessedSort => "sorting by last accessed isn't supported",
+        AppError::UnsupportedCreatedSort => "sorting by creation time isn't supported",
         AppError::InvalidSize => "invalid size: expected digits followed by an optional K, M or G suffix",
         AppError::InvalidSeparator => "a path separator must be exactly one byte", AppError::InvalidHyperlink => "invalid hyperlink format",
         AppError::InputLimit => "input line or compressed data exceeds the 256 MiB limit", AppError::UnsupportedCompression => "not in a supported compressed format (--search-zip supports gzip, bzip2, xz, zstd and lz4)",
