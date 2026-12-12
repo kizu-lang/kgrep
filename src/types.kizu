@@ -122,8 +122,12 @@ fn type_filter_build(a: Allocator, options: Options) -> Failure!TypeFilter {
             var g = 0;
             while g < mem::len(globs) {
                 let end = scan1(globs, g, '\n');
-                let compiled = try glob_compile(a, globs[g..end]); errdefer compiled.deinit(a);
-                try filter.globs.push_alloc(a, TypeGlob { glob: move compiled, negated: negated });
+                var expanded = array::new_alloc<string::String>(a); defer expanded.deinit(a);
+                try glob_expand(a, globs[g..end], true, var expanded);
+                for 0..expanded.len() |x| { if expanded.at(x) |text| {
+                    let compiled = try glob_compile(a, text.as_bytes()); errdefer compiled.deinit(a);
+                    try filter.globs.push_alloc(a, TypeGlob { glob: move compiled, negated: negated });
+                } }
                 g = end + 1;
             }
         } }

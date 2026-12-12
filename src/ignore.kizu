@@ -279,6 +279,103 @@ fn ig_table_lookup(tbl: IgTable, key: []u8, is_dir: bool, norm_sep: bool, var be
     return;
 }
 
+fn gx_class_end(bytes: []u8, start: i64, strict: bool) -> AppError!i64 {
+    let n = mem::len(bytes);
+    var at = start + 1;
+    if at < n and (bytes[at] == '!' or bytes[at] == '^') { at = at + 1; }
+    var first = true;
+    var in_range = false;
+    var lo: u8 = 0;
+    while at < n {
+        let c = bytes[at];
+        at = at + 1;
+        if c == ']' and !first { return at; }
+        if c == '-' and !first {
+            if in_range { if '-' < lo { return AppError::InvalidGlob; } in_range = false; }
+            else { in_range = true; }
+        } else if in_range {
+            if c < lo { return AppError::InvalidGlob; }
+            in_range = false;
+        } else { lo = c; }
+        first = false;
+    }
+    if strict { return AppError::InvalidGlob; }
+    return -1;
+}
+fn gx_cross(a: Allocator, var out: array::Array<string::String>, alts: array::Array<string::String>) -> Failure!void {
+    if out.len() * alts.len() > 4096 { return AppError::GlobLimit; }
+    var next = array::new_alloc<string::String>(a); defer next.deinit(a);
+    for 0..out.len() |i| { if out.at(i) |head| {
+        for 0..alts.len() |j| { if alts.at(j) |tail| {
+            var text = try string::from_bytes_alloc(a, head.as_bytes()); errdefer text.deinit(a);
+            try text.append_bytes_alloc(a, tail.as_bytes());
+            try next.push_alloc(a, move text);
+        } }
+    } }
+    try out.truncate(a, 0);
+    while next.pop() |item| { try out.push_alloc(a, move item); }
+    return;
+}
+fn gx_flush(a: Allocator, var out: array::Array<string::String>, var pending: string::String) -> Failure!void {
+    if pending.len() == 0 { return; }
+    var one = array::new_alloc<string::String>(a); defer one.deinit(a);
+    try add_text(a, var one, pending.as_bytes());
+    pending.clear();
+    try gx_cross(a, var out, one);
+    return;
+}
+fn gx_seq(a: Allocator, bytes: []u8, var pos: i64, depth: i64, strict: bool, var unclosed: bool, var out: array::Array<string::String>) -> Failure!void {
+    let n = mem::len(bytes);
+    var pending = string::new_alloc(a); defer pending.deinit(a);
+    while pos < n {
+        let c = bytes[pos];
+        if c == '\\' {
+            let stop = minimum(n, pos + 2);
+            try pending.append_bytes_alloc(a, bytes[pos..stop]);
+            pos = stop;
+        } else if c == '[' and !unclosed {
+            let close = try gx_class_end(bytes, pos, strict);
+            if close < 0 { unclosed = true; try pending.append_byte_alloc(a, c); pos = pos + 1; }
+            else { try pending.append_bytes_alloc(a, bytes[pos..close]); pos = close; }
+        } else if c == '{' {
+            pos = pos + 1;
+            try gx_flush(a, var out, var pending);
+            var alts = array::new_alloc<string::String>(a); defer alts.deinit(a);
+            while true {
+                var sub = array::new_alloc<string::String>(a); defer sub.deinit(a);
+                try add_text(a, var sub, "");
+                try gx_seq(a, bytes, var pos, depth + 1, strict, var unclosed, var sub);
+                while sub.pop() |item| {
+                    if item.len() > 0 { try alts.push_alloc(a, move item); } else { item.deinit(a); }
+                    if alts.len() > 4096 { return AppError::GlobLimit; }
+                }
+                if pos >= n { return AppError::InvalidGlob; }
+                pos = pos + 1;
+                if bytes[pos - 1] == '}' { break; }
+            }
+            if alts.len() == 0 { try add_text(a, var alts, ""); }
+            try gx_cross(a, var out, alts);
+        } else if (c == ',' or c == '}') and depth > 0 {
+            try gx_flush(a, var out, var pending);
+            return;
+        } else if c == '}' {
+            return AppError::InvalidGlob;
+        } else {
+            try pending.append_byte_alloc(a, c);
+            pos = pos + 1;
+        }
+    }
+    try gx_flush(a, var out, var pending);
+    return;
+}
+fn glob_expand(a: Allocator, bytes: []u8, strict: bool, var out: array::Array<string::String>) -> Failure!void {
+    try out.truncate(a, 0);
+    try add_text(a, var out, "");
+    var pos: i64 = 0;
+    var unclosed = false;
+    try gx_seq(a, bytes, var pos, 0, strict, var unclosed, var out);
+    return;
+}
 fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
     var out = Glob {
         tokens: array::new_alloc<GToken>(a), literal: string::new_alloc(a),
@@ -308,9 +405,10 @@ fn glob_compile(a: Allocator, bytes: []u8) -> Failure!Glob {
         else if token.byte == '[' {
             var negate = false;
             if at < end and (bytes[at] == '!' or bytes[at] == '^') { negate = true; at = at + 1; }
+            let class_first = at;
             var closed = false;
             while at < end {
-                if bytes[at] == ']' and at > start + 1 { at = at + 1; closed = true; break; }
+                if bytes[at] == ']' and at > class_first { at = at + 1; closed = true; break; }
                 let lo = bytes[at]; at = at + 1;
                 if at + 1 < end and bytes[at] == '-' and bytes[at + 1] != ']' {
                     let hi = bytes[at + 1]; at = at + 2;
@@ -541,10 +639,46 @@ fn ig_layer_add_rule(a: Allocator, var layer: IgLayer, raw: []u8) -> Failure!voi
     var include = false;
     if raw[0] == '!' { include = true; at = 1; }
     if at == end { return; }
-    var glob = try glob_compile(a, raw[at..end]); errdefer glob.deinit(a);
+    let body = raw[at..end];
+    if scan1(body, 0, '{') >= mem::len(body) and scan1(body, 0, '[') >= mem::len(body) {
+        let glob = try glob_compile(a, body);
+        let seq = layer.rule_count;
+        layer.rule_count = layer.rule_count + 1;
+        if include { layer.has_includes = true; }
+        try ig_layer_add_compiled(a, var layer, move glob, seq, include);
+        return;
+    }
+    var expanded = array::new_alloc<string::String>(a); defer expanded.deinit(a);
+    if glob_expand(a, body, false, var expanded) {} else |_| { return; }
+    let force_slash = glob_any_slash(expanded);
     let seq = layer.rule_count;
     layer.rule_count = layer.rule_count + 1;
     if include { layer.has_includes = true; }
+    for 0..expanded.len() |i| { if expanded.at(i) |text| {
+        var glob = try glob_compile(a, text.as_bytes());
+        if force_slash { glob_force_path(var glob); }
+        try ig_layer_add_compiled(a, var layer, move glob, seq, include);
+    } }
+    return;
+}
+fn glob_any_slash(expanded: array::Array<string::String>) -> bool {
+    if expanded.len() < 2 { return false; }
+    for 0..expanded.len() |i| { if expanded.at(i) |text| {
+        let tb = text.as_bytes();
+        var tl = mem::len(tb);
+        if tl > 0 and tb[tl - 1] == '/' { tl = tl - 1; }
+        if scan1(tb[0..tl], 0, '/') < tl { return true; }
+    } }
+    return false;
+}
+fn glob_force_path(var glob: Glob) -> void {
+    if glob.slash or glob.anchored { return; }
+    glob.slash = true;
+    if glob.fast != GlobFast::Exact { glob.fast = GlobFast::General; }
+    return;
+}
+fn ig_layer_add_compiled(a: Allocator, var layer: IgLayer, move glob: Glob, seq: i64, include: bool) -> Failure!void {
+    errdefer glob.deinit(a);
     if !glob.slash and !glob.anchored {
         if glob.fast == GlobFast::Exact and glob.literal.len() > 0 {
             {

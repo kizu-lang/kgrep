@@ -8,7 +8,7 @@ import std::string;
 import std::thread;
 import std::time;
 
-error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, CorruptCompression, BacktrackLimit, SymlinkCycle, UnknownType, InvalidTypeDef, UnsupportedSort, InvalidSize, InvalidSeparator, InvalidHyperlink }
+error AppError { InvalidOption, MissingValue, MissingPattern, InvalidNumber, InvalidRegex, RegexLimit, InputLimit, UnsupportedCompression, CorruptCompression, BacktrackLimit, SymlinkCycle, UnknownType, InvalidTypeDef, UnsupportedSort, InvalidSize, InvalidSeparator, InvalidHyperlink, InvalidGlob, GlobLimit }
 error Failure = AppError or mem::Error or fs::Error or io::Error or process::Error or string::Error or array::Error or thread::Error or compress::Failure;
 
 fn equal(a: []u8, b: []u8) -> bool { return mem::equal_bytes(a, b); }
@@ -95,6 +95,8 @@ fn failure_message(failure: Failure) -> []u8 {
         AppError::InvalidSeparator => "a path separator must be exactly one byte", AppError::InvalidHyperlink => "invalid hyperlink format",
         AppError::InputLimit => "input line or compressed data exceeds the 256 MiB limit", AppError::UnsupportedCompression => "not in a supported compressed format (--search-zip supports gzip, bzip2, xz, zstd and lz4)",
         AppError::CorruptCompression => "corrupt, truncated or invalid compressed data",
+        AppError::InvalidGlob => "error parsing glob: unclosed character class, invalid range, or unbalanced alternate group",
+        AppError::GlobLimit => "glob alternate groups expand to more than 4096 patterns",
         fs::Error::NotFound => "no such file or directory", fs::Error::PermissionDenied => "permission denied",
         _ => "input, output, or allocation failure",
     };

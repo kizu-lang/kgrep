@@ -91,7 +91,11 @@ fn parse_class(var p: Parser) -> Failure!RNode {
     var first = true;
     while p.at < mem::len(p.source) and (first or !peek(p, ']')) {
         first = false;
+        let c = p.source[p.at];
+        if c == '[' { return AppError::InvalidRegex; }
+        if (c == '&' or c == '-' or c == '~') and p.at + 1 < mem::len(p.source) and p.source[p.at + 1] == c { return AppError::InvalidRegex; }
         let left = try class_element(var p);
+        if peek(p, '-') and p.at + 1 < mem::len(p.source) and p.source[p.at + 1] == '-' { return AppError::InvalidRegex; }
         if peek(p, '-') and p.at + 1 < mem::len(p.source) and p.source[p.at + 1] != ']' {
             p.at = p.at + 1;
             let right = try class_element(var p);

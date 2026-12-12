@@ -2,5 +2,9 @@
   "json-binary": {
     "code": 0,
     "stdout": "W3siZGF0YSI6eyJwYXRoIjp7InRleHQiOiJiaW5hcnkifX0sInR5cGUiOiJiZWdpbiJ9LHsiZGF0YSI6eyJhYnNvbHV0ZV9vZmZzZXQiOjAsImxpbmVfbnVtYmVyIjoxLCJsaW5lcyI6eyJ0ZXh0IjoiXHUwMDAwZm9vXG4ifSwicGF0aCI6eyJ0ZXh0IjoiYmluYXJ5In0sInN1Ym1hdGNoZXMiOlt7ImVuZCI6NCwibWF0Y2giOnsidGV4dCI6ImZvbyJ9LCJzdGFydCI6MX1dfSwidHlwZSI6Im1hdGNoIn0seyJkYXRhIjp7ImJpbmFyeV9vZmZzZXQiOjAsInBhdGgiOnsidGV4dCI6ImJpbmFyeSJ9LCJzdGF0cyI6eyJieXRlc19wcmludGVkIjoyMjcsImJ5dGVzX3NlYXJjaGVkIjowLCJtYXRjaGVkX2xpbmVzIjoxLCJtYXRjaGVzIjoxLCJzZWFyY2hlcyI6MSwic2VhcmNoZXNfd2l0aF9tYXRjaCI6MX19LCJ0eXBlIjoiZW5kIn0seyJkYXRhIjp7InN0YXRzIjp7ImJ5dGVzX3ByaW50ZWQiOjIyNywiYnl0ZXNfc2VhcmNoZWQiOjAsIm1hdGNoZWRfbGluZXMiOjEsIm1hdGNoZXMiOjEsInNlYXJjaGVzIjoxLCJzZWFyY2hlc193aXRoX21hdGNoIjoxfX0sInR5cGUiOiJzdW1tYXJ5In1d"
+  },
+  "p1-multiline-late-nul-explicit": {
+    "code": 0,
+    "stdout": "MTpoaXQKMzpoaXQK"
   }
 }
