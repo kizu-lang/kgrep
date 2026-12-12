@@ -1,7 +1,7 @@
 # kgrep
 
 A searcher written in safe Kizu, with ripgrep-compatible command-line options.
-Built with the **official Kizu v0.36.0** release. No application `unsafe`, no
+Built with the **official Kizu v0.36.1** release. No application `unsafe`, no
 source comments, no C source, no external package dependencies, and no
 `libpcre2`. OS libraries supply filesystem, thread, and standard I/O services.
 
@@ -14,8 +14,8 @@ kgrep --sort path -C2 'TODO|FIXME' .
 printf 'one\ntwo\n' | kgrep two -
 ```
 
-Release `v0.2.2` builds cleanly with official Kizu `v0.36.0` and passes
-**860/860 ripgrep differential parity tests** plus **2,000,093 Wave-1
+Release `v0.2.3` builds cleanly with official Kizu `v0.36.1` and passes
+**887/887 ripgrep differential parity tests** plus **1,982,657 Wave-1
 Unicode 16.0 / text-encoding / 5-format decompression checks**. The
 [compatibility limits](#compatibility-limits) below are part of its contract;
 kgrep is **not** a 100% drop-in replacement for ripgrep, PCRE2, or
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/kizu-lang/kgrep/main/install.sh | s
 ```
 
 The shell installer verifies the release archive against `SHA256SUMS.txt`
-and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.2` to pin a version or
+and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.3` to pin a version or
 `KGREP_INSTALL_DIR` to change the destination. Linux x86-64 selects the v3
 build only when the required CPU flags are present; `KGREP_CPU=baseline`
 forces the baseline build. macOS arm64 and Linux arm64 are also supported.
@@ -48,7 +48,7 @@ inspected first. Checksums share the release distribution channel.
 
 Measured on **AMD Ryzen 7 9700X (8 cores / 16 threads), Linux 6.6.87 (NixOS
 WSL2), warm page cache, `hyperfine` medians (25 runs, 5 warmups)**.
-These measurements are the `v0.2.0` baseline. Release `v0.2.2` was
+These measurements are the `v0.2.0` baseline. Release `v0.2.3` was
 verified for output parity against ripgrep 15.2.0.
 
 Binaries compared:
@@ -187,7 +187,7 @@ ripgrep's built-in type table and adds `kizu: *.kizu`.
 
 ## Architecture
 
-Built with official **Kizu `v0.36.0`** (`0 unsafe`, `0 C`, `0` external dependencies, no `libpcre2`, no LLVM):
+Built with official **Kizu `v0.36.1`** (`0 unsafe`, `0 C`, `0` external dependencies, no `libpcre2`, no LLVM):
 
 - **256-bit `std::simd::u8x32` SIMD & Hardware 256-bit Teddy**: Hot search
   loops run 128-byte-unrolled (4×32B) register-resident `u8x32` scans with zero
@@ -240,6 +240,11 @@ Built with official **Kizu `v0.36.0`** (`0 unsafe`, `0 C`, `0` external dependen
 - **Contiguous Output & Sorted Mode**: A 64 KiB per-worker output batch buffer
   and per-file ownership prevent output from different files interleaving while
   minimizing `write()` syscalls. Quiet search publishes an atomic stop flag.
+  A closed stdout pipe (`std::io::Error::BrokenPipe`) also publishes the stop
+  flag: workers waiting to write discard their batches, nothing is printed to
+  stderr, and the exit status follows ripgrep (a match counts unless the pipe
+  closed while its file was still being searched in sequential or single-file
+  mode). Other write failures print one diagnostic and exit 2.
   `--files` never opens file contents or allocates read buffers. Sorted mode
   runs single-threaded. Path sorting orders entries during traversal.
   Timestamp sorting orders files across all roots, preserves traversal order
@@ -257,7 +262,7 @@ KGREP_BYPASS=1 KGREP_REAL_CORPUS=/path/to/a/repository scripts/check.sh --real
 scripts/check.sh --cross-windows
 ```
 
-The script verifies a pinned official Kizu `v0.36.0` compiler archive, runs lint
+The script verifies a pinned official Kizu `v0.36.1` compiler archive, runs lint
 and the source policy (`0 unsafe`, `0 comments`, `0 C`), unit tests, installer
 tests, optimized compilation, stripping, linkage checks, and parity tests. The
 workflow builds macOS arm64, Linux amd64 baseline, Linux amd64 v3, Linux arm64,
@@ -274,7 +279,7 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-On macOS arm64, `v0.2.2` passed **856 fixture and 4 repository parity cases**
+On macOS arm64, `v0.2.3` passed **883 fixture and 4 repository parity cases**
 against ripgrep 15.2.0, including timestamp sorting and raw hostname hyperlink
 output with `HOSTNAME` unset. The Wave-1 suite covers Unicode 16.0 properties,
 case folding and word boundaries, UTF-16/Latin-1/Windows-1252 transcoding and
@@ -285,7 +290,10 @@ indexed ignore precedence, hidden-directory negation, globstar, sorted
 directory order, symlink loops, buffer-level binary detection, CRLF,
 `--null-data`, multiline `-U`, `-P` lookaround and backreferences, empty input,
 final newline absence, stdin, context, DFA cache flushing and thrash fallback,
-and reads spanning 256 KiB boundaries. Results and output SHA-256 hashes are
+reads spanning 256 KiB boundaries, and closed-pipe output (stdout pipes
+closed before launch or after one line, for a small file, a 200,000-line
+parallel `File.read_at` file, and a 16-file parallel walk) with exit status
+compared against ripgrep. Results and output SHA-256 hashes are
 written to `.artifacts/parity.json`.
 
 Manual byte-identical comparison:
@@ -367,7 +375,10 @@ ldd .artifacts/kgrep
   65,536, and emitted instructions at 200,000. Lazy DFA storage has explicit
   state/member caps below 2 MiB; saturation selects the VM. Individual lines
   are capped at 256 MiB.
-- Filesystem races and output failures are reported. Stderr ordering in
+- Filesystem races and output failures are reported. A closed stdout pipe
+  ends the search silently like ripgrep. Other stdout write failures, such as
+  `EBADF` from a read-only descriptor, print one diagnostic and exit 2, while
+  ripgrep ignores `EBADF` on stdout. Stderr ordering in
   parallel traversal is nondeterministic. Blocking OS reads are checked for
   cancellation between operations, not interrupted in progress.
 

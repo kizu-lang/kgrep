@@ -2,11 +2,11 @@
 set -eu
 
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-version=v0.36.0
-darwin_arm64_sha=ae23b9d3d3fe7dc1d6b31cea4caf48f054c42968dc99e08cc01ed743eddfeea7
-linux_amd64_sha=31ed6628cb49383ea209423b31d0e936afde36210826567cdf0762bb3ba66ab3
-linux_arm64_sha=2d59378b359cd900b348eb6f3e31210c0b6199ed8ae418b664bb17a5cda8b118
-windows_amd64_sha=41997c9231737b8e5a8390c02edca1e24af424ebb6e34116734bb81254fedd0b
+version=v0.36.1
+darwin_arm64_sha=0454d48d5cdd2b96f38776e32f7aa6e0b1748bcb9b7155957f5489732b690786
+linux_amd64_sha=ac907c8559733954fb21acba9398a123ca35225bd2e93657b692eefec1228df4
+linux_arm64_sha=fc5393f483cfd12e0c9d6a96f687d6b55dffa86f0e2048e775c5a406ed2f146a
+windows_amd64_sha=15becd01d8056a46e67b2b02d388fa4b0e9f7d2252fd09d42df54c0fcd478de7
 real=0
 cross=0
 case "${1:-}" in

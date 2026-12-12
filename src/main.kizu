@@ -7,6 +7,7 @@ fn main() -> io::Error!process::ExitStatus {
     let handle = io::blocking();
     if run_cli(handle) |code| { return process::ExitStatus::Specific(code); }
     else |failure| {
+        if is_broken_pipe(failure) { return process::ExitStatus::Specific(0); }
         try io::write_stderr(handle, "kgrep: "); try io::write_stderr_line(handle, failure_message(failure));
         return process::ExitStatus::Specific(2);
     }
@@ -16,7 +17,7 @@ fn run_cli(handle: Io) -> Failure!u8 {
     var options = options_new(a); errdefer options.deinit(a);
     try parse_arguments(handle, a, var options);
     if options.version {
-        try io::write_stdout_line(handle, "kgrep 0.2.2 (Kizu v0.36.0) — 0 unsafe, 0 C, pure-Kizu Unicode + PCRE-style engine | safe 256-bit SIMD + parallel read_at & d_type walker");
+        try io::write_stdout_line(handle, "kgrep 0.2.3 (Kizu v0.36.1) — 0 unsafe, 0 C, pure-Kizu Unicode + PCRE-style engine | safe 256-bit SIMD + parallel read_at & d_type walker");
         options.deinit(a); return 0;
     }
     if options.help { try print_help(handle); options.deinit(a); return 0; }

@@ -810,6 +810,25 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
     };
     defer ctx.deinit(a);
 
+    var finished = false;
+    if pf_search(handle, a, ctx, var finished) |code| { return code; } else |failure| {
+        if !is_broken_pipe(failure) { return failure; }
+        if !finished { ctx.matched.store(false, sync::Ordering::Release); }
+    }
+    return pf_status(ctx);
+}
+
+fn pf_status(ctx: PfCtx) -> i64 {
+    if ctx.options.quiet and ctx.matched.load(sync::Ordering::Acquire) { return 0; }
+    if ctx.errors.load(sync::Ordering::Acquire) { return 2; }
+    if ctx.matched.load(sync::Ordering::Acquire) { return 0; }
+    return 1;
+}
+
+fn pf_search(handle: Io, a: Allocator, ctx: PfCtx, var finished: bool) -> Failure!i64 {
+    let qalloc = mem::page_allocator();
+    let workers = ctx.workers;
+    let file_size = ctx.file_size;
     var file_prefix = string::new_alloc(a); defer file_prefix.deinit(a);
     if ctx.show_filename and !ctx.options.heading {
         try colored_path(a, var file_prefix, ctx.display.as_bytes(), ctx.options);
@@ -870,6 +889,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
         }
         win_start = win_end;
     }
+    finished = true;
     if flush_buf.len() > 0 {
         try io::write_stdout(handle, flush_buf.as_bytes());
         flush_buf.clear();
@@ -900,8 +920,5 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
             try io::write_stdout(handle, flush_buf.as_bytes());
         }
     }
-    if ctx.options.quiet and ctx.matched.load(sync::Ordering::Acquire) { return 0; }
-    if ctx.errors.load(sync::Ordering::Acquire) { return 2; }
-    if ctx.matched.load(sync::Ordering::Acquire) { return 0; }
-    return 1;
+    return pf_status(ctx);
 }

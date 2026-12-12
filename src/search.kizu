@@ -917,6 +917,14 @@ fn compressed_extension(path: []u8) -> bool {
     return ends(path, ".gz") or ends(path, ".tgz") or ends(path, ".bz2") or ends(path, ".tbz2") or ends(path, ".tbz") or ends(path, ".xz") or ends(path, ".txz") or ends(path, ".lz4") or ends(path, ".zst") or ends(path, ".zstd") or ends(path, ".lzma");
 }
 fn search_file(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, explicit: bool) -> Failure!void {
+    let prior = shared.single_thread and shared.matched.load(sync::Ordering::Acquire);
+    if search_path(handle, a, shared, var worker, path, explicit) {} else |failure| {
+        if shared.single_thread and is_broken_pipe(failure) { shared.matched.store(prior, sync::Ordering::Release); }
+        return failure;
+    }
+    return;
+}
+fn search_path(handle: Io, a: Allocator, shared: Shared, var worker: Worker, path: []u8, explicit: bool) -> Failure!void {
     defer output_release(shared, var worker.scan);
     if shared.options.mode == Mode::Files {
         try path_output(a, var worker.scan.output, display_path(shared.options, path), shared.options);
