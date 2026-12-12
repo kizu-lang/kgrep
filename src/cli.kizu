@@ -150,6 +150,9 @@ fn unescape_into(a: Allocator, var out: string::String, value: []u8) -> mem::Err
     return;
 }
 fn hyperlink_alias(value: []u8) -> []u8 {
+    comptime if std::target::is_windows() {
+        if equal(value, "default") { return "file://{path}"; }
+    }
     if equal(value, "default") or equal(value, "file") { return "file://{host}{path}"; }
     if equal(value, "grep+") { return "grep+://{path}:{line}"; }
     if equal(value, "kitty") { return "file://{host}{path}#{line}"; }

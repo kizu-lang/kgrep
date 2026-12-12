@@ -903,15 +903,16 @@ def check_sort_and_host(binary, rg, root, linked):
             lines.reverse()
         expected = run(rg, flags, root, "hit\n")[:2] if rg else (0, b"\n".join(lines) + b"\n")
         yield f"{flag[2:]}-missing-timestamp", actual == expected, (actual, expected)
+    hyperlink_root = root.resolve()
     for name, fmt in (("default", "default"), ("custom", "x://{host}{path}?host={host}")):
         flags = ["--color", "always", f"--hyperlink-format={fmt}", "-Hn", "hit", "timestamps/a"]
-        actual = run(binary, flags, root)[:2]
+        actual = run(binary, flags, hyperlink_root)[:2]
         if rg:
-            expected = run(rg, flags, root)[:2]
+            expected = run(rg, flags, hyperlink_root)[:2]
             yield f"hyperlink-host-{name}", actual == expected and actual[0] == 0 and b"\x1b]8;;" in actual[1], (actual, expected)
         else:
             code, output = actual
-            host = socket.gethostname().encode()
+            host = b"" if os.name == "nt" and name == "default" else socket.gethostname().encode()
             scheme = b"file" if name == "default" else b"x"
             prefix = b"\x1b]8;;" + scheme + b"://" + host + b"/"
             yield f"hyperlink-host-{name}", code == 0 and prefix in output, actual
