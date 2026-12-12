@@ -20,11 +20,11 @@ fn (self: Input) read_at(handle: Io, offset: u64, var bytes: []u8) -> Failure!i6
 
 fn record_match(shared: Shared) -> void {
     shared.matched.store(true, sync::Ordering::Release);
-    if shared.options.mode == Mode::Quiet and !shared.options.stats { stop_all(shared); }
+    if (shared.options.mode == Mode::Quiet or shared.options.quiet) and !shared.options.stats { stop_all(shared); }
     return;
 }
 fn record_match_scan(shared: Shared, var scan: Scan) -> void {
-    if !scan.local_matched or shared.options.mode == Mode::Quiet {
+    if !scan.local_matched or shared.options.mode == Mode::Quiet or shared.options.quiet {
         scan.local_matched = true;
         record_match(shared);
     }
@@ -71,7 +71,7 @@ fn px_collect(a: Allocator, matcher: Matcher, var scan: Scan, bytes: []u8, all: 
 }
 fn collect_context(a: Allocator, shared: Shared, var scan: Scan, bytes: []u8) -> Failure!void {
     scan.spans.clear(a);
-    if !(shared.options.column or shared.options.color == 1 or shared.options.json or shared.options.has_replace) { return; }
+    if !(shared.options.column or shared.options.color == 1 or shared.options.json or shared.options.has_replace or shared.options.only or shared.options.vimgrep or shared.options.stats) { return; }
     if scan.fancy { let _ = try px_collect(a, shared.matcher, var scan, bytes, true, shared.matcher.repl_caps and shared.options.has_replace); return; }
     var at = 0;
     var last_end = -1;
@@ -155,12 +155,24 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
     var length = end;
     if end > start and bytes[end - 1] == '\n' { length = end - 1; }
     if shared.options.crlf and length > start and bytes[length - 1] == '\r' { length = length - 1; }
+    if shared.options.passthru and state.selected >= shared.options.max_count {
+        let inv = shared.options.invert;
+        if inv {
+            let _ = try collect_line(a, shared, var scan, bytes[start..length], true);
+            state.selected = state.selected + 1;
+            state.matches = state.matches + maximum(scan.spans.len(), if shared.options.mode == Mode::Lines { 0 } else { 1 });
+        } else { scan.spans.clear(a); }
+        if shared.options.mode != Mode::Lines { return; }
+        try begin_output(a, shared, var scan, var state, path);
+        try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], state.line, base + start, inv); state.last_printed = state.line;
+        return;
+    }
     let matched = try collect_line(a, shared, var scan, bytes[start..length], false);
     let selected = matched != shared.options.invert and state.selected < shared.options.max_count;
     if selected {
         state.selected = state.selected + 1;
         if !shared.options.invert { state.matches = state.matches + scan.spans.len(); }
-        else { state.matches = state.matches + 1; scan.spans.clear(a); }
+        else { if shared.options.mode != Mode::Lines { state.matches = state.matches + 1; } scan.spans.clear(a); }
         if shared.options.mode != Mode::FilesWithout and shared.options.mode != Mode::Count and shared.options.mode != Mode::CountMatches { record_match_scan(shared, var scan); }
         if shared.options.mode == Mode::Quiet or shared.options.mode == Mode::FilesWith or shared.options.mode == Mode::FilesWithout {
             if !shared.options.stats { state.stopped = true; }
@@ -183,7 +195,7 @@ fn process_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileSta
         if matched { let _ = try collect_line(a, shared, var scan, bytes[start..length], true); } else { scan.spans.clear(a); }
         try format_line(a, shared.options, shared.matcher, shared.show_filename, var scan, path, bytes[start..end], state.line, base + start, matched != shared.options.invert); state.last_printed = state.line;
     }
-    if state.selected >= shared.options.max_count and (shared.options.after == 0 or state.line >= state.after_until) { state.stopped = true; }
+    if state.selected >= shared.options.max_count and !shared.options.passthru and (shared.options.after == 0 or state.line >= state.after_until) { state.stopped = true; }
     return;
 }
 fn emit_fast_match_line(a: Allocator, shared: Shared, var scan: Scan, var state: FileState, path: []u8, bytes: []u8, start: i64, newline: i64, base: i64) -> Failure!void {
@@ -457,7 +469,7 @@ fn finish_file(handle: Io, a: Allocator, shared: Shared, var scan: Scan, var sta
     if state.selected > 0 and shared.options.mode != Mode::FilesWithout and !(state.quit and count_mode) { record_match_scan(shared, var scan); }
     if shared.options.mode == Mode::FilesWithout and state.quit { record_match_scan(shared, var scan); }
     if shared.options.mode == Mode::FilesWith and state.selected > 0 { try path_output(a, var scan.output, path, shared.options); }
-    if shared.options.mode == Mode::FilesWithout and state.selected == 0 and !state.binary { try path_output(a, var scan.output, path, shared.options); record_match_scan(shared, var scan); }
+    if shared.options.mode == Mode::FilesWithout and state.selected == 0 and !state.binary { if !shared.options.quiet { try path_output(a, var scan.output, path, shared.options); } record_match_scan(shared, var scan); }
     if (shared.options.mode == Mode::Count or shared.options.mode == Mode::CountMatches) and (state.selected > 0 or shared.options.include_zero) and !state.quit {
         if shared.show_filename { try linked_path(a, var scan.output, path, shared.options); if shared.options.null_output { try scan.output.append_byte_alloc(a, 0); } else { try scan.output.append_byte_alloc(a, ':'); } }
         var count = state.selected; if shared.options.mode == Mode::CountMatches or (shared.matcher.multiline and !shared.matcher.ml_lines) { count = state.matches; }

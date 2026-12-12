@@ -182,7 +182,7 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
         } else if ctx.options.vimgrep and !inv {
             for 0..spans.len() |i| {
                 let span = spans.get_or_panic(i);
-                try format_prefix(a, var out, ctx.options, true, path, line_num, span.start + 1, offset, true);
+                try format_prefix(a, var out, ctx.options, ctx.show_filename, path, line_num, span.start + 1, offset + span.start, true);
                 try out.append_bytes_alloc(a, raw[0..length]);
                 try out.append_byte_alloc(a, '\n');
             }
@@ -223,7 +223,7 @@ fn pf_emit_line(a: Allocator, ctx: PfCtx, direct: bool, local_line: i64, offset:
         for 0..spans.len() |i| {
             let span = spans.get_or_panic(i);
             let rec_start = out.len();
-            try pf_append_after_linenum_prefix(a, var out, ctx.options, span.start + 1, offset);
+            try pf_append_after_linenum_prefix(a, var out, ctx.options, span.start + 1, offset + span.start);
             try out.append_bytes_alloc(a, raw[0..length]);
             try out.append_byte_alloc(a, '\n');
             try recs.push_alloc(a, PfLineRec { local_line: local_line, start: rec_start, end: out.len() });
@@ -811,7 +811,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
     defer ctx.deinit(a);
 
     var file_prefix = string::new_alloc(a); defer file_prefix.deinit(a);
-    if (ctx.show_filename and !ctx.options.heading) or ctx.options.vimgrep {
+    if ctx.show_filename and !ctx.options.heading {
         try colored_path(a, var file_prefix, ctx.display.as_bytes(), ctx.options);
         if ctx.options.null_output { try file_prefix.append_byte_alloc(a, 0); }
         else { try file_prefix.append_byte_alloc(a, ':'); }
@@ -882,8 +882,10 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
             try path_output(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
             try io::write_stdout(handle, flush_buf.as_bytes());
         } else if ctx.options.mode == Mode::FilesWithout and total_selected == 0 {
-            try path_output(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
-            try io::write_stdout(handle, flush_buf.as_bytes());
+            if !ctx.options.quiet {
+                try path_output(a, var flush_buf, ctx.display.as_bytes(), ctx.options);
+                try io::write_stdout(handle, flush_buf.as_bytes());
+            }
             ctx.matched.store(true, sync::Ordering::Release);
         } else if (ctx.options.mode == Mode::Count or ctx.options.mode == Mode::CountMatches) and total_selected > 0 {
             if ctx.show_filename {
@@ -898,7 +900,7 @@ fn execute_parallel_file(handle: Io, a: Allocator, move options: Options, move m
             try io::write_stdout(handle, flush_buf.as_bytes());
         }
     }
-    if ctx.options.mode == Mode::Quiet and ctx.matched.load(sync::Ordering::Acquire) { return 0; }
+    if ctx.options.quiet and ctx.matched.load(sync::Ordering::Acquire) { return 0; }
     if ctx.errors.load(sync::Ordering::Acquire) { return 2; }
     if ctx.matched.load(sync::Ordering::Acquire) { return 0; }
     return 1;

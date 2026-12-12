@@ -10,6 +10,7 @@ const px_f_multi = 16;
 const px_f_ext = 32;
 const px_f_crlf = 64;
 const px_f_nul = 128;
+const px_f_set = 256;
 
 const px_n_empty = 0;
 const px_n_lit = 1;
@@ -275,12 +276,23 @@ fn px_class_element(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Fai
     if src[p.at] == '\\' { p.at = p.at + 1; return px_class_escape(a, var p, src, var px, true); }
     return px_codepoint(var p, src);
 }
-fn px_parse_class(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
-    var flags = p.flags;
-    if px_peek(p, src, '^') { flags = flags | px_f_neg; p.at = p.at + 1; }
-    let start = px.items.len();
+fn px_class_ws(var p: PxParser, src: []u8) -> void {
+    if !p.pcre { px_skip_ext(var p, src); }
+    return;
+}
+fn px_class_items(a: Allocator, var p: PxParser, src: []u8, var px: Px, var setop: bool) -> Failure!void {
     var first = true;
+    px_class_ws(var p, src);
+    if !p.pcre {
+        while px_peek(p, src, '-') {
+            try px.items.push_alloc(a, PxItem { kind: 0, lo: 45, hi: 45, neg: false });
+            p.at = p.at + 1;
+            px_class_ws(var p, src);
+            first = false;
+        }
+    }
     while true {
+        px_class_ws(var p, src);
         if p.at >= mem::len(src) { return AppError::InvalidRegex; }
         if src[p.at] == ']' and !first { p.at = p.at + 1; break; }
         first = false;
@@ -298,12 +310,34 @@ fn px_parse_class(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failu
                 continue;
             }
         }
-        if !p.pcre and src[p.at] == '[' { return AppError::InvalidRegex; }
-        if !p.pcre and src[p.at] == '&' and p.at + 1 < mem::len(src) and src[p.at + 1] == '&' { return AppError::InvalidRegex; }
+        if !p.pcre and src[p.at] == '[' {
+            p.at = p.at + 1;
+            var neg = false;
+            px_class_ws(var p, src);
+            if px_peek(p, src, '^') { neg = true; p.at = p.at + 1; }
+            let head = px.items.len();
+            try px.items.push_alloc(a, PxItem { kind: 6, lo: 0, hi: 0, neg: neg });
+            try px_class_items(a, var p, src, var px, var setop);
+            try px.items.set(head, PxItem { kind: 6, lo: px.items.len() - head - 1, hi: 0, neg: neg });
+            setop = true;
+            continue;
+        }
+        let c = src[p.at];
+        if !p.pcre and (c == '&' or c == '-' or c == '~') and p.at + 1 < mem::len(src) and src[p.at + 1] == c {
+            var op = 0;
+            if c == '-' { op = 1; }
+            if c == '~' { op = 2; }
+            try px.items.push_alloc(a, PxItem { kind: 7, lo: op, hi: 0, neg: false });
+            p.at = p.at + 2;
+            setop = true;
+            continue;
+        }
         let low = try px_class_element(a, var p, src, var px);
         if low < 0 { continue; }
-        if px_peek(p, src, '-') and p.at + 1 < mem::len(src) and src[p.at + 1] != ']' {
+        px_class_ws(var p, src);
+        if px_peek(p, src, '-') and p.at + 1 < mem::len(src) and src[p.at + 1] != ']' and (p.pcre or src[p.at + 1] != '-') {
             p.at = p.at + 1;
+            px_class_ws(var p, src);
             let high = try px_class_element(a, var p, src, var px);
             if high < 0 or high < low { return AppError::InvalidRegex; }
             try px.items.push_alloc(a, PxItem { kind: 0, lo: low, hi: high, neg: false });
@@ -311,6 +345,16 @@ fn px_parse_class(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failu
             try px.items.push_alloc(a, PxItem { kind: 0, lo: low, hi: low, neg: false });
         }
     }
+    return;
+}
+fn px_parse_class(a: Allocator, var p: PxParser, src: []u8, var px: Px) -> Failure!i64 {
+    var flags = p.flags;
+    px_class_ws(var p, src);
+    if px_peek(p, src, '^') { flags = flags | px_f_neg; p.at = p.at + 1; }
+    let start = px.items.len();
+    var setop = false;
+    try px_class_items(a, var p, src, var px, var setop);
+    if setop { flags = flags | px_f_set; }
     return px_node(a, var p, px_n_class, start, px.items.len() - start, 0, 0, flags);
 }
 fn px_backref(a: Allocator, var p: PxParser, group: i64) -> Failure!i64 {
@@ -785,8 +829,52 @@ fn px_items_has(items: []PxItem, start: i64, count: i64, cp: u32, uni: bool) -> 
     for start..start + count |i| { if px_item_has(items[i], cp, uni) { return true; } }
     return false;
 }
+fn px_leaf_has(item: PxItem, cp: u32, uni: bool, fold: bool) -> bool {
+    if px_item_has(item, cp, uni) { return true; }
+    if !fold { return false; }
+    if uni {
+        var eq = [4]u32{};
+        let n = case_fold_equivalents(cp, var eq);
+        for 1..n |i| { if px_item_has(item, eq[i], uni) { return true; } }
+        return false;
+    }
+    return cp < 128 and is_ascii_letter(cast<u8>(cp)) and px_item_has(item, cp ^ 32, uni);
+}
+fn px_set_combine(acc: bool, cur: bool, op: i64) -> bool {
+    if op == 0 { return acc and cur; }
+    if op == 1 { return acc and !cur; }
+    return acc != cur;
+}
+fn px_set_has(items: []PxItem, start: i64, end: i64, cp: u32, uni: bool, fold: bool) -> bool {
+    var i = start;
+    var acc = false;
+    var cur = false;
+    var op: i64 = -1;
+    while i < end {
+        let item = items[i];
+        if item.kind == 7 {
+            if op >= 0 { acc = px_set_combine(acc, cur, op); } else { acc = cur; }
+            op = item.lo;
+            cur = false;
+            i = i + 1;
+        } else if item.kind == 6 {
+            if !cur and (px_set_has(items, i + 1, i + 1 + item.lo, cp, uni, fold) != item.neg) { cur = true; }
+            i = i + 1 + item.lo;
+        } else {
+            if !cur and px_leaf_has(item, cp, uni, fold) { cur = true; }
+            i = i + 1;
+        }
+    }
+    if op >= 0 { return px_set_combine(acc, cur, op); }
+    return cur;
+}
 fn px_class_has(items: []PxItem, start: i64, count: i64, flags: i64, cp: u32) -> bool {
     let uni = (flags & px_f_uni) != 0;
+    if (flags & px_f_set) != 0 {
+        let hit = px_set_has(items, start, start + count, cp, uni, (flags & px_f_fold) != 0);
+        if (flags & px_f_neg) != 0 { return !hit; }
+        return hit;
+    }
     var hit = px_items_has(items, start, count, cp, uni);
     if !hit and (flags & px_f_fold) != 0 {
         if uni {

@@ -139,7 +139,8 @@ fn json_line_raw(a: Allocator, var out: string::String, matcher: Matcher, option
     if selected { try out.append_bytes_alloc(a, "{\"type\":\"match\",\"data\":{\"path\":"); }
     else { try out.append_bytes_alloc(a, "{\"type\":\"context\",\"data\":{\"path\":"); }
     try json_text(a, var out, path); try out.append_bytes_alloc(a, ",\"lines\":"); try json_text(a, var out, raw);
-    try out.append_bytes_alloc(a, ",\"line_number\":"); try append_number(a, var out, line);
+    try out.append_bytes_alloc(a, ",\"line_number\":");
+    if options.line_number { try append_number(a, var out, line); } else { try out.append_bytes_alloc(a, "null"); }
     try out.append_bytes_alloc(a, ",\"absolute_offset\":"); try append_number(a, var out, offset);
     try out.append_bytes_alloc(a, ",\"submatches\":[");
     {
@@ -359,7 +360,7 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
     let replace = options.has_replace and worker.spans.len() > 0;
     var length = mem::len(raw);
     if length > 0 and raw[length - 1] == '\n' { length = length - 1; }
-    if (options.only or options.vimgrep) and selected and !options.invert {
+    if (options.only or options.vimgrep) and (worker.spans.len() > 0 or (selected and !options.invert)) {
         var text = string::new_alloc(a); defer text.deinit(a);
         var marks = array::new_alloc<Span>(a); defer marks.deinit(a);
         if replace {
@@ -382,7 +383,7 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
         for 0..marks.len() |i| {
             let mark = marks.get_or_panic(i);
             if options.only {
-                try format_prefix(a, var worker.output, options, filename, path, line, mark.start + 1, offset + mark.start, true);
+                try format_prefix(a, var worker.output, options, filename, path, line, mark.start + 1, offset + mark.start, selected);
                 var mark_end = mark.end;
                 let over = options.max_columns > 0 and mark.end - mark.start > options.max_columns;
                 if over { mark_end = mark.start + options.max_columns; }
@@ -394,8 +395,12 @@ fn format_line(a: Allocator, options: Options, matcher: Matcher, filename: bool,
                     if over { try more_matches(a, var worker.output, 0); }
                 }
             } else {
-                try format_prefix(a, var worker.output, options, true, path, line, mark.start + 1, offset, true);
-                if options.color == 1 {
+                try format_prefix(a, var worker.output, options, filename, path, line, mark.start + 1, offset + mark.start, selected);
+                var total = mem::len(shown);
+                if length < mem::len(raw) { total = total + 1; }
+                if !options.plain and options.max_columns > 0 and total > options.max_columns {
+                    try write_exceeded(a, options, var worker.output, shown, 0, mem::len(shown), marks, selected);
+                } else if options.color == 1 {
                     try worker.output.append_bytes_alloc(a, shown[0..mark.start]);
                     try worker.output.append_bytes_alloc(a, "\x1b[0m\x1b[1m\x1b[31m");
                     try worker.output.append_bytes_alloc(a, shown[mark.start..mark.end]);

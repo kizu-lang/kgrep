@@ -2446,5 +2446,185 @@
   "qa4-p0-nul-ml-pcre-end-eats": {
     "code": 1,
     "stdout": ""
+  },
+  "p1-glob-brace": {
+    "code": 0,
+    "stdout": "cDEvZy9hLnJzCnAxL2cvYWIucnMKcDEvZy9iLmdvCnAxL2cvYmIuZ28KcDEvZy9zdWIvZC5ycwo="
+  },
+  "p1-glob-brace-nested": {
+    "code": 0,
+    "stdout": "cDEvZy9hLnJzCnAxL2cvYWIucnMKcDEvZy9iLmdvCnAxL2cvYmIuZ28KcDEvZy9zdWIvZC5ycwo="
+  },
+  "p1-glob-brace-negated": {
+    "code": 0,
+    "stdout": "cDEvZy9jLmphdmEKcDEvZy94LnR4dAo="
+  },
+  "p1-glob-brace-chained": {
+    "code": 0,
+    "stdout": "cDEvZy9hYi5ycwpwMS9nL2JiLmdvCg=="
+  },
+  "p1-glob-brace-empty-alt": {
+    "code": 0,
+    "stdout": "cDEvZy9hYi5ycwo="
+  },
+  "p1-glob-brace-path": {
+    "code": 1,
+    "stdout": ""
+  },
+  "p1-iglob-brace": {
+    "code": 0,
+    "stdout": "cDEvZy9hLnJzCnAxL2cvYWIucnMKcDEvZy9jLmphdmEKcDEvZy9zdWIvZC5ycwo="
+  },
+  "p1-type-add-brace": {
+    "code": 0,
+    "stdout": "cDEvZy9hLnJzCnAxL2cvYWIucnMKcDEvZy9jLmphdmEKcDEvZy9zdWIvZC5ycwo="
+  },
+  "p1-type-add-brace-not": {
+    "code": 0,
+    "stdout": "cDEvZy9iLmdvCnAxL2cvYmIuZ28KcDEvZy94LnR4dAo="
+  },
+  "p1-glob-unclosed-class": {
+    "code": 2,
+    "stdout": ""
+  },
+  "p1-glob-unclosed-brace": {
+    "code": 2,
+    "stdout": ""
+  },
+  "p1-glob-bad-range": {
+    "code": 2,
+    "stdout": ""
+  },
+  "p1-gitignore-brace": {
+    "code": 0,
+    "stdout": "cDEvZ2kvYy50eHQKcDEvZ2kva2VlcHsudHh0Cg=="
+  },
+  "p1-quiet-without-all-match": {
+    "code": 1,
+    "stdout": ""
+  },
+  "p1-quiet-without-some-miss": {
+    "code": 0,
+    "stdout": ""
+  },
+  "p1-count-only": {
+    "code": 0,
+    "stdout": "Mwo="
+  },
+  "p1-count-only-invert": {
+    "code": 0,
+    "stdout": "MQo="
+  },
+  "p1-class-intersect": {
+    "code": 0,
+    "stdout": "YgpiCmIKYgo="
+  },
+  "p1-class-difference": {
+    "code": 0,
+    "stdout": "ZgpiCnIKYgp6CmIKYwpiCmMKeAo="
+  },
+  "p1-class-greek": {
+    "code": 0,
+    "stdout": "zpXOu867zqzOtM6xCg=="
+  },
+  "p1-class-greek-auto": {
+    "code": 0,
+    "stdout": "zpXOu867zqzOtM6xCg=="
+  },
+  "p1-class-greek-hybrid": {
+    "code": 0,
+    "stdout": "zpXOu867zqzOtM6xCg=="
+  },
+  "p1-class-symmetric": {
+    "code": 0,
+    "stdout": "YQphCmEK"
+  },
+  "p1-class-nested-negated": {
+    "code": 0,
+    "stdout": "YgpiCmIKYwpiCmMK"
+  },
+  "p1-class-dash-op": {
+    "code": 1,
+    "stdout": ""
+  },
+  "p1-class-pcre-literal": {
+    "code": 0,
+    "stdout": "Jgp4Cg=="
+  },
+  "p1-uuu-binary": {
+    "code": 0,
+    "stdout": "cDEvYmluL2JpZzoyCnAxL2Jpbi90LnR4dDoxCg=="
+  },
+  "p1-text-then-binary": {
+    "code": 0,
+    "stdout": "cDEvYmluL2JpZzoyCnAxL2Jpbi90LnR4dDoxCg=="
+  },
+  "p1-binary-then-text": {
+    "code": 0,
+    "stdout": "cDEvYmluL2JpZzoyCnAxL2Jpbi90LnR4dDoxCg=="
+  },
+  "p1-text-then-no-binary": {
+    "code": 0,
+    "stdout": "cDEvYmluL3QudHh0OjEK"
+  },
+  "p1-multiline-late-nul-walk": {
+    "code": 0,
+    "stdout": "cDEvYmluL3QudHh0OjEK"
+  },
+  "p1-multiline-late-nul-explicit": {
+    "code": 0,
+    "stdout": "MTpoaXQKYmluYXJ5IGZpbGUgbWF0Y2hlcyAoZm91bmQgIlwwIiBieXRlIGFyb3VuZCBvZmZzZXQgMTAwMDA0KQo="
+  },
+  "p1-multiline-late-nul-binary": {
+    "code": 0,
+    "stdout": "cDEvYmluL2JpZzoyCnAxL2Jpbi90LnR4dDoxCg=="
+  },
+  "p1-after-zero-context": {
+    "code": 0,
+    "stdout": "MS1hCjI6aGl0Ci0tCjQtYwo1OmhpdAotLQo3LWUKODpoaXQK"
+  },
+  "p1-before-zero-context": {
+    "code": 0,
+    "stdout": "MjpoaXQKMy1iCi0tCjU6aGl0CjYtZAotLQo4OmhpdAo="
+  },
+  "p1-passthru-after-context": {
+    "code": 0,
+    "stdout": "MS1hCjI6aGl0CjMtYgo0LWMKNTpoaXQKNi1kCjctZQo4OmhpdAo="
+  },
+  "p1-passthru-invert-max": {
+    "code": 0,
+    "stdout": "MTphCjI6aGl0CjM6Ygo0OmMKNTpoaXQKNjpkCjc6ZQo4OmhpdAo="
+  },
+  "p1-passthru-max": {
+    "code": 0,
+    "stdout": "MS1hCjI6aGl0CjMtYgo0LWMKNS1oaXQKNi1kCjctZQo4LWhpdAo="
+  },
+  "p1-invert-only": {
+    "code": 0,
+    "stdout": "YQpiCmMKZAplCg=="
+  },
+  "p1-vimgrep-no-line": {
+    "code": 0,
+    "stdout": "cDEvY3R4LnR4dDoxOmhpdApwMS9jdHgudHh0OjE6aGl0CnAxL2N0eC50eHQ6MTpoaXQK"
+  },
+  "p1-vimgrep-column-off": {
+    "code": 0,
+    "stdout": "cDEvbS50eHQ6MTozOjI6eCBoaXQgaGl0CnAxL20udHh0OjE6Nzo2OnggaGl0IGhpdApwMS9tLnR4dDozOjY6MTk6bmV4dCBoaXQK"
+  },
+  "p1-column-quiet": {
+    "code": 0,
+    "stdout": ""
+  },
+  "p1-word-then-line": {
+    "code": 1,
+    "stdout": ""
+  },
+  "p1-line-then-word": {
+    "code": 0,
+    "stdout": "Mgo="
+  },
+  "p1-invert-max-count-only": {
+    "code": 0,
+    "stdout": "MQo="
   }
 }

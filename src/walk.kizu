@@ -534,8 +534,15 @@ fn build_globs(a: Allocator, options: Options) -> Failure!IgContext {
 fn add_cli_glob(a: Allocator, var result: IgContext, bytes: []u8, priority: i64) -> Failure!void {
     var at = 0; var include = true;
     if mem::len(bytes) > 0 and bytes[0] == '!' { at = 1; include = false; }
-    let glob = try glob_compile(a, bytes[at..mem::len(bytes)]); errdefer glob.deinit(a);
-    try result.rules.push_alloc(a, Rule { glob: move glob, base: string::new_alloc(a), prefix: string::new_alloc(a), include: include, priority: priority }); return;
+    var expanded = array::new_alloc<string::String>(a); defer expanded.deinit(a);
+    try glob_expand(a, bytes[at..mem::len(bytes)], true, var expanded);
+    let force_slash = glob_any_slash(expanded);
+    for 0..expanded.len() |i| { if expanded.at(i) |text| {
+        var glob = try glob_compile(a, text.as_bytes()); errdefer glob.deinit(a);
+        if force_slash { glob_force_path(var glob); }
+        try result.rules.push_alloc(a, Rule { glob: move glob, base: string::new_alloc(a), prefix: string::new_alloc(a), include: include, priority: priority });
+    } }
+    return;
 }
 fn prepare_root_options(handle: Io, task_alloc: Allocator, store_alloc: Allocator, options: Options, path: []u8, var store: IgStore, preload_self: bool) -> Failure!LocalTask {
     var task = try local_task_new(task_alloc, path, -1, 0, 0, 2, false); errdefer task.deinit(task_alloc);
@@ -791,7 +798,7 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         }
     }
     try execute_roots(handle, a, shared, jobs);
-    if shared.options.json {
+    if shared.options.json or shared.options.json_summary {
         var output = string::new_alloc(a); defer output.deinit(a);
         var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
         try output.append_bytes_alloc(a, "{\"data\":{\"elapsed_total\":");
@@ -800,13 +807,13 @@ fn execute(handle: Io, a: Allocator, move options: Options) -> Failure!i64 {
         try json_stats(a, var output, writer.totals); try output.append_bytes_alloc(a, "},\"type\":\"summary\"}\n");
         try io::write_stdout(handle, output.as_bytes());
     }
-    if shared.options.stats and !shared.options.json and shared.options.mode != Mode::Files {
+    if shared.options.stats and !shared.options.json and !shared.options.json_summary and shared.options.mode != Mode::Files {
         var output = string::new_alloc(a); defer output.deinit(a);
         var guard = shared.writer.lock(); defer guard.unlock(); let writer = guard.borrow();
         try stats_block(a, var output, writer.totals, now_millis() - shared.started_at);
         try io::write_stdout(handle, output.as_bytes());
     }
-    if shared.options.mode == Mode::Quiet and shared.matched.load(sync::Ordering::Acquire) { return 0; }
+    if shared.options.quiet and shared.matched.load(sync::Ordering::Acquire) { return 0; }
     if shared.errors.load(sync::Ordering::Acquire) { return 2; }
     if shared.matched.load(sync::Ordering::Acquire) { return 0; }
     return 1;

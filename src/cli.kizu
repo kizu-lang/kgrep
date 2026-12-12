@@ -30,6 +30,7 @@ struct Options {
     max_filesize: i64, glob_ci: bool, ignore_ci: bool, no_ignore_files: bool, no_exclude: bool, no_require_git: bool, type_list: bool,
     include_zero: bool, passthru: bool, stats: bool, crlf: bool, null_data: bool, path_sep: i64,
     max_columns: i64, max_columns_preview: bool, trim: bool, no_messages: bool, plain: bool, ctx_sep_on: bool,
+    ln_set: i64, col_set: i64, ctx_a: i64, ctx_b: i64, ctx_c: i64, json_summary: bool,
     ctx_sep: string::String, match_sep: string::String, field_ctx_sep: string::String, hyperlink: string::String,
 }
 
@@ -51,6 +52,7 @@ fn options_new(a: Allocator) -> Options {
         max_filesize: -1, glob_ci: false, ignore_ci: false, no_ignore_files: false, no_exclude: false, no_require_git: false, type_list: false,
         include_zero: false, passthru: false, stats: false, crlf: false, null_data: false, path_sep: -1,
         max_columns: 0, max_columns_preview: false, trim: false, no_messages: false, plain: true, ctx_sep_on: true,
+        ln_set: -1, col_set: -1, ctx_a: -1, ctx_b: -1, ctx_c: -1, json_summary: false,
         ctx_sep: string::new_alloc(a), match_sep: string::new_alloc(a), field_ctx_sep: string::new_alloc(a), hyperlink: string::new_alloc(a),
     };
 }
@@ -196,12 +198,12 @@ fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: [
     else if equal(name, "ignore-case") { out.case_mode = 1; }
     else if equal(name, "case-sensitive") { out.case_mode = 0; }
     else if equal(name, "smart-case") { out.case_mode = 2; }
-    else if equal(name, "word-regexp") { out.word = true; }
-    else if equal(name, "line-regexp") { out.whole = true; }
+    else if equal(name, "word-regexp") { out.word = true; out.whole = false; }
+    else if equal(name, "line-regexp") { out.whole = true; out.word = false; }
     else if equal(name, "invert-match") { out.invert = true; }
-    else if equal(name, "line-number") { out.line_number = true; }
-    else if equal(name, "no-line-number") { out.line_number = false; }
-    else if equal(name, "column") { out.column = true; out.line_number = true; }
+    else if equal(name, "line-number") { out.ln_set = 1; }
+    else if equal(name, "no-line-number") { out.ln_set = 0; }
+    else if equal(name, "column") { out.col_set = 1; }
     else if equal(name, "byte-offset") { out.byte_offset = true; }
     else if equal(name, "with-filename") { out.filename = 1; }
     else if equal(name, "no-filename") { out.filename = -1; }
@@ -210,12 +212,12 @@ fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: [
     else if equal(name, "count") { out.mode = Mode::Count; out.json = false; }
     else if equal(name, "count-matches") { out.mode = Mode::CountMatches; out.json = false; }
     else if equal(name, "files") { out.mode = Mode::Files; out.json = false; }
-    else if equal(name, "quiet") { out.mode = Mode::Quiet; out.quiet = true; }
+    else if equal(name, "quiet") { out.quiet = true; }
     else if equal(name, "only-matching") { out.only = true; }
-    else if equal(name, "after-context") { out.after = try number(value); out.passthru = false; }
-    else if equal(name, "before-context") { out.before = try number(value); out.passthru = false; }
-    else if equal(name, "context") { out.after = try number(value); out.before = out.after; out.passthru = false; }
-    else if equal(name, "passthru") or equal(name, "passthrough") { out.passthru = true; out.before = 0; out.after = 0; }
+    else if equal(name, "after-context") { out.ctx_a = try number(value); out.passthru = false; }
+    else if equal(name, "before-context") { out.ctx_b = try number(value); out.passthru = false; }
+    else if equal(name, "context") { out.ctx_c = try number(value); out.passthru = false; }
+    else if equal(name, "passthru") or equal(name, "passthrough") { out.passthru = true; out.ctx_a = -1; out.ctx_b = -1; out.ctx_c = -1; }
     else if equal(name, "max-count") { out.max_count = try number(value); }
     else if equal(name, "heading") { out.heading = true; }
     else if equal(name, "no-heading") { out.heading = false; }
@@ -224,8 +226,8 @@ fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: [
         else if equal(value, "always") or equal(value, "ansi") { out.color = 1; }
         else { return AppError::InvalidOption; }
     }
-    else if equal(name, "json") { out.json = true; out.mode = Mode::Lines; out.line_number = true; }
-    else if equal(name, "vimgrep") { out.vimgrep = true; out.line_number = true; out.column = true; out.filename = 1; }
+    else if equal(name, "json") { out.json = true; out.mode = Mode::Lines; }
+    else if equal(name, "vimgrep") { out.vimgrep = true; }
     else if equal(name, "null") { out.null_output = true; }
     else if equal(name, "glob") { try add_text(a, var out.globs, value); }
     else if equal(name, "iglob") { try add_text(a, var out.iglobs, value); }
@@ -272,7 +274,7 @@ fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: [
     else if equal(name, "no-context-separator") { out.ctx_sep_on = false; }
     else if equal(name, "field-match-separator") { out.match_sep.clear(); try unescape_into(a, var out.match_sep, value); }
     else if equal(name, "field-context-separator") { out.field_ctx_sep.clear(); try unescape_into(a, var out.field_ctx_sep, value); }
-    else if equal(name, "pretty") { out.color = 1; out.heading = true; out.line_number = true; }
+    else if equal(name, "pretty") { out.color = 1; out.heading = true; out.ln_set = 1; }
     else if equal(name, "hyperlink-format") { out.hyperlink.clear(); try out.hyperlink.append_bytes_alloc(a, hyperlink_alias(value)); }
     else if equal(name, "no-messages") { out.no_messages = true; }
     else if equal(name, "messages") { out.no_messages = false; }
@@ -285,17 +287,16 @@ fn apply_option(handle: Io, a: Allocator, var out: Options, name: []u8, value: [
         out.unrestricted = out.unrestricted + 1;
         out.no_ignore = true;
         if out.unrestricted >= 2 { out.hidden = true; }
-        if out.unrestricted >= 3 { out.text = true; }
+        if out.unrestricted >= 3 { out.binary = true; out.text = false; }
     }
     else if equal(name, "follow") { out.follow = true; }
     else if equal(name, "max-depth") or equal(name, "maxdepth") { out.depth = try number(value); }
     else if equal(name, "one-file-system") { out.one_fs = true; }
-    else if equal(name, "text") { out.text = true; }
+    else if equal(name, "text") { out.text = true; out.binary = false; }
     else if equal(name, "search-zip") { out.zip = true; }
     else if equal(name, "no-search-zip") { out.zip = false; }
-    else if equal(name, "no-text") { out.text = false; }
-    else if equal(name, "binary") { out.binary = true; }
-    else if equal(name, "no-binary") { out.binary = false; }
+    else if equal(name, "no-text") or equal(name, "no-binary") { out.text = false; out.binary = false; }
+    else if equal(name, "binary") { out.binary = true; out.text = false; }
     else if equal(name, "unicode") { out.unicode = true; }
     else if equal(name, "no-unicode") or equal(name, "no-pcre2-unicode") { out.unicode = false; }
     else if equal(name, "pcre2-unicode") { out.unicode = true; }
@@ -376,9 +377,25 @@ fn parse_arguments(handle: Io, a: Allocator, var out: Options) -> Failure!void {
     if out.no_ignore and out.ignore_files.len() > 0 {
         out.no_ignore = false; out.no_vcs = true; out.no_dot = true; out.no_global = true; out.no_parent = true; out.no_exclude = true;
     }
+    if out.mode == Mode::Count and out.only { out.mode = Mode::CountMatches; }
+    else if out.mode == Mode::CountMatches and out.invert { out.mode = Mode::Count; }
+    if out.passthru { out.before = 0; out.after = 0; }
+    else {
+        let both = maximum(0, out.ctx_c);
+        out.before = if out.ctx_b >= 0 { out.ctx_b } else { both };
+        out.after = if out.ctx_a >= 0 { out.ctx_a } else { both };
+    }
+    out.column = if out.col_set >= 0 { out.col_set == 1 } else { out.vimgrep };
+    if out.vimgrep { out.heading = false; }
+    if out.ln_set >= 0 { out.line_number = out.ln_set == 1; }
+    else { out.line_number = !out.quiet and ((out.mode == Mode::Lines and out.json) or (out.mode == Mode::Lines and (out.column or out.vimgrep))); }
+    if out.filename == 0 and out.vimgrep { out.filename = 2; }
+    if out.quiet and out.mode != Mode::FilesWithout {
+        if out.json { out.json_summary = true; out.stats = true; out.json = false; }
+        out.mode = Mode::Quiet;
+    }
     out.plain = !(out.passthru or out.stats or out.crlf or out.null_data or out.path_sep >= 0 or out.max_columns > 0 or out.trim or out.include_zero or
         out.hyperlink.len() > 0 or !equal(out.match_sep.as_bytes(), ":") or !equal(out.field_ctx_sep.as_bytes(), "-"));
-    if out.quiet { out.mode = Mode::Quiet; }
     var first_path = 0;
     if !out.explicit_patterns and out.mode != Mode::Files {
         if positionals.at(0) |pattern| { try add_patterns(a, var out, pattern.as_bytes(), false); first_path = 1; }

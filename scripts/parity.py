@@ -481,6 +481,54 @@ for name, flags in [
     ("qa-p1-hyperlink-path-encoded", ["--color", "always", "--hyperlink-format", "x://{path}", "-l", "hit", "qa/strange #%.txt", "qa/odd q?&=+,;@$!'()*[]~.txt"]),
 ]: case(name, *flags, posix_only=True)
 
+for name, flags in [
+    ("p1-glob-brace", ["--files", "-g", "*.{rs,go}", "p1/g"]),
+    ("p1-glob-brace-nested", ["--files", "-g", "*.{r{s,x},go}", "p1/g"]),
+    ("p1-glob-brace-negated", ["--files", "-g", "!*.{rs,go}", "p1/g"]),
+    ("p1-glob-brace-chained", ["--files", "-g", "{a,b}b.{rs,go}", "p1/g"]),
+    ("p1-glob-brace-empty-alt", ["--files", "-g", "a{,b}.rs", "p1/g"]),
+    ("p1-glob-brace-path", ["--files", "-g", "{sub/d.rs,x.txt}", "p1/g"]),
+    ("p1-iglob-brace", ["--files", "--iglob", "*.{RS,JAVA}", "p1/g"]),
+    ("p1-type-add-brace", ["--files", "--type-add", "br:*.{rs,java}", "-t", "br", "p1/g"]),
+    ("p1-type-add-brace-not", ["--files", "--type-add", "br:*.{rs,java}", "-T", "br", "p1/g"]),
+    ("p1-glob-unclosed-class", ["--files", "-g", "[", "p1/g"]),
+    ("p1-glob-unclosed-brace", ["--files", "-g", "*.{rs", "p1/g"]),
+    ("p1-glob-bad-range", ["--files", "-g", "[z-a]", "p1/g"]),
+    ("p1-gitignore-brace", ["--files", "--no-require-git", "p1/gi"]),
+    ("p1-quiet-without-all-match", ["-q", "--files-without-match", "hit", "p1/g"]),
+    ("p1-quiet-without-some-miss", ["-q", "--files-without-match", "rs", "p1/g"]),
+    ("p1-count-only", ["-c", "-o", "hit", "p1/m.txt"]),
+    ("p1-count-only-invert", ["-v", "--count-matches", "hit", "p1/m.txt"]),
+    ("p1-class-intersect", ["-o", "[a-z&&b]", "p1/set.txt"]),
+    ("p1-class-difference", ["-o", "[a-z--[aeiou]]", "p1/set.txt"]),
+    ("p1-class-greek", ["-o", "[\\p{L}&&\\p{Greek}]+", "p1/set.txt"]),
+    ("p1-class-greek-auto", ["--engine", "auto", "-o", "[\\p{L}&&\\p{Greek}]+", "p1/set.txt"]),
+    ("p1-class-greek-hybrid", ["--auto-hybrid-regex", "-o", "[\\p{L}&&\\p{Greek}]+", "p1/set.txt"]),
+    ("p1-class-symmetric", ["-o", "[a-c~~[b-d]]", "p1/set.txt"]),
+    ("p1-class-nested-negated", ["-io", "[[^a]&&[a-c]]", "p1/set.txt"]),
+    ("p1-class-dash-op", ["-o", "[!--]", "p1/set.txt"]),
+    ("p1-class-pcre-literal", ["-P", "-o", "[[x&&]+", "p1/set.txt"]),
+    ("p1-uuu-binary", ["-uuu", "-c", "hit", "p1/bin"]),
+    ("p1-text-then-binary", ["-a", "--binary", "-c", "hit", "p1/bin"]),
+    ("p1-binary-then-text", ["--binary", "-a", "-c", "hit", "p1/bin"]),
+    ("p1-text-then-no-binary", ["-a", "--no-binary", "-c", "hit", "p1/bin"]),
+    ("p1-multiline-late-nul-walk", ["-U", "-c", "hit", "p1/bin"]),
+    ("p1-multiline-late-nul-explicit", ["-U", "-n", "hit", "p1/bin/big"]),
+    ("p1-multiline-late-nul-binary", ["-U", "--binary", "-c", "hit", "p1/bin"]),
+    ("p1-after-zero-context", ["-n", "-A0", "-C1", "hit", "p1/ctx.txt"]),
+    ("p1-before-zero-context", ["-n", "-B0", "-C1", "hit", "p1/ctx.txt"]),
+    ("p1-passthru-after-context", ["-n", "-A1", "--passthru", "hit", "p1/ctx.txt"]),
+    ("p1-passthru-invert-max", ["-n", "-v", "-m1", "--passthru", "hit", "p1/ctx.txt"]),
+    ("p1-passthru-max", ["-n", "-m1", "--passthru", "hit", "p1/ctx.txt"]),
+    ("p1-invert-only", ["-v", "-o", "hit", "p1/ctx.txt"]),
+    ("p1-vimgrep-no-line", ["--vimgrep", "-N", "hit", "p1/ctx.txt"]),
+    ("p1-vimgrep-column-off", ["--vimgrep", "-b", "hit", "p1/m.txt"]),
+    ("p1-column-quiet", ["--column", "-q", "hit", "p1/ctx.txt"]),
+    ("p1-word-then-line", ["-w", "-x", "-c", "hit", "p1/m.txt"]),
+    ("p1-line-then-word", ["-x", "-w", "-c", "hit", "p1/m.txt"]),
+    ("p1-invert-max-count-only", ["-v", "-m1", "-c", "hit", "p1/ctx.txt"]),
+]: case(name, *flags)
+
 def fixture(root):
     def write(name, data):
         path = root / name
@@ -707,6 +755,16 @@ def fixture(root):
     if os.name != "nt":
         write("qa/strange #%.txt", "hit\n")
         write("qa/odd q?&=+,;@$!'()*[]~.txt", "hit\n")
+    for name in ("a.rs", "b.go", "c.java", "x.txt", "sub/d.rs", "ab.rs", "bb.go"):
+        write(f"p1/g/{name}", "hit\n")
+    write("p1/gi/.gitignore", "*.{rs,go}\n[z-a]\nkeep{.txt\n")
+    for name in ("a.rs", "b.go", "c.txt", "keep{.txt"):
+        write(f"p1/gi/{name}", "hit\n")
+    write("p1/set.txt", "foo\nbar\nbaz\n\u0395\u03bb\u03bb\u03ac\u03b4\u03b1 abc\nAbc-&~x\n")
+    write("p1/m.txt", "x hit hit\nabc\nnext hit\n")
+    write("p1/ctx.txt", "a\nhit\nb\nc\nhit\nd\ne\nhit\n")
+    write("p1/bin/big", b"hit\n" + b"x" * 100000 + b"\0\nhit\n")
+    write("p1/bin/t.txt", "hit\n")
     linked = True
     try:
         (root / "links/alias").symlink_to("plain")
