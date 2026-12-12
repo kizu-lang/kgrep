@@ -12,7 +12,7 @@ struct Regex {
     prefix: string::String, required: string::String, prefix_pair: Span, required_pair: Span,
     prefix_fold: bool, required_fold: bool,
     prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, prefix_teddy: Teddy, chunk_prefilter: i64,
-    class_run_min: i64, class_run_ascii_only: bool, class_run_bits: [4]u64, class_run_lo: [16]u8, class_run_hi: [16]u8,
+    class_run_min: i64, class_run_ascii_only: bool, class_run_lo: [16]u8, class_run_hi: [16]u8,
 }
 struct Span { start: i64, end: i64 }
 struct ThreadState { pc: i64, start: i64 }
@@ -221,7 +221,7 @@ fn regex_new(a: Allocator) -> Regex {
         prefix: string::new_alloc(a), required: string::new_alloc(a), prefix_pair: Span { start: 0, end: 0 }, required_pair: Span { start: 0, end: 0 },
         prefix_fold: false, required_fold: false,
         prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), prefix_teddy: teddy_empty(), chunk_prefilter: 0,
-        class_run_min: 0, class_run_ascii_only: false, class_run_bits: [4]u64{}, class_run_lo: [16]u8{}, class_run_hi: [16]u8{},
+        class_run_min: 0, class_run_ascii_only: false, class_run_lo: [16]u8{}, class_run_hi: [16]u8{},
     };
 }
 fn unwrap_empty_concat(nodes: array::Array<RNode>, n: i64) -> i64 {
@@ -267,7 +267,6 @@ fn detect_class_run(var regex: Regex, nodes: array::Array<RNode>, root: i64, who
         }
         regex.class_run_lo[l] = m;
     }
-    regex.class_run_bits = bits;
     regex.class_run_min = min_len;
     return;
 }

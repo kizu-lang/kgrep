@@ -244,9 +244,9 @@ fn regex_chunk_hit_fused(regex: Regex, bytes: []u8, from: i64, need_ascii: bool)
 }
 
 fn regex_class_run_hit(regex: Regex, bytes: []u8, from: i64) -> i64 {
-    return class_run_scan(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_bits, regex.class_run_min, bytes, from);
+    return class_run_scan(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_min, bytes, from);
 }
 
 fn regex_class_run_hit_fused(regex: Regex, bytes: []u8, from: i64) -> FusedResult {
-    return class_run_scan_fused(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_bits, regex.class_run_min, bytes, from);
+    return class_run_scan_fused(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_min, bytes, from);
 }

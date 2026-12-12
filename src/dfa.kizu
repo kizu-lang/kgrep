@@ -118,7 +118,7 @@ fn regex_has_from(a: Allocator, regex: Regex, var vm: Vm, var cache: DfaCache, b
     if regex.start < 0 { return false; }
     let length = mem::len(bytes);
     if regex.class_run_min > 0 and start_at < length and (!regex.class_run_ascii_only or utf8_is_ascii_chunk(bytes[start_at..length])) {
-        return class_run_scan(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_bits, regex.class_run_min, bytes, start_at) < length;
+        return class_run_scan(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_min, bytes, start_at) < length;
     }
     if !skip_req and !required_present(regex, bytes, start_at) { return false; }
     if cache.disabled or !regex.dfa_ok { return (try regex_find(a, regex, var vm, bytes, start_at)) != null; }
