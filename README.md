@@ -14,8 +14,8 @@ kgrep --sort path -C2 'TODO|FIXME' .
 printf 'one\ntwo\n' | kgrep two -
 ```
 
-Release `v0.2.0` builds cleanly with official Kizu `v0.35.0` and passes
-**807/807 ripgrep differential parity tests** plus **1,982,657 Wave-1
+Release `v0.2.1` builds cleanly with official Kizu `v0.35.0` and passes
+**852/852 ripgrep differential parity tests** plus **1,982,657 Wave-1
 Unicode 16.0 / text-encoding / 5-format decompression checks**. The
 [compatibility limits](#compatibility-limits) below are part of its contract;
 kgrep is **not** a 100% drop-in replacement for ripgrep, PCRE2, or
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/kizu-lang/kgrep/main/install.sh | s
 ```
 
 The shell installer verifies the release archive against `SHA256SUMS.txt`
-and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.0` to pin a version or
+and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.1` to pin a version or
 `KGREP_INSTALL_DIR` to change the destination. Linux x86-64 selects the v3
 build only when the required CPU flags are present; `KGREP_CPU=baseline`
 forces the baseline build. macOS arm64 and Linux arm64 are also supported.
@@ -48,6 +48,8 @@ inspected first. Checksums share the release distribution channel.
 
 Measured on **AMD Ryzen 7 9700X (8 cores / 16 threads), Linux 6.6.87 (NixOS
 WSL2), warm page cache, `hyperfine` medians (25 runs, 5 warmups)**.
+These numbers were measured on `v0.2.0`; `v0.2.1` was re-verified within
+`0.98×`–`1.01×` of them on the hot paths.
 
 Binaries compared:
 - `kgrep 0.2.0` (`linux-amd64-v3` release, built with official Kizu `v0.35.0`
@@ -268,8 +270,9 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-`v0.2.0` verification: **807/807 ripgrep differential parity tests** passed,
-plus **1,982,657 Wave-1 differential checks** (`tests/wave1`,
+`v0.2.1` verification: **852/852 ripgrep differential parity tests** passed,
+including the full **992/992** two-flag pair matrix and the **182/182**
+`-v`/`-Uv` matrix, plus **1,982,657 Wave-1 differential checks** (`tests/wave1`,
 `scripts/test_wave1_compat.py`) covering Unicode 16.0 properties, case folding
 and word boundaries, UTF-16/Latin-1/Windows-1252 transcoding and BOM handling,
 and gzip/bzip2/xz/zstd/lz4 decompression. Coverage includes `u8x32` 128B/32B
@@ -293,8 +296,8 @@ shasum -a 256 /tmp/rg.out /tmp/kgrep.out
 
 ### Footprint
 
-Release `v0.2.0`, built with the official Kizu `v0.35.0` compiler and
-`--opt --cpu x86-64-v3`, then stripped:
+Release `v0.2.0` (the benchmarked build), built with the official Kizu
+`v0.35.0` compiler and `--opt --cpu x86-64-v3`, then stripped:
 
 | Target | Bytes | Sections | Dynamic linkage |
 | --- | ---: | --- | --- |
@@ -317,9 +320,7 @@ ldd .artifacts/kgrep
 - Regex syntax is Unicode-aware by default (UTF-8 `.`, Unicode `\w \d \s \b`,
   `\p{..}`/`\P{..}` from Unicode 16.0 tables, simple case folding for `-i`,
   `-S`, and `(?i)`); `--no-unicode` and `(?-u)` select byte semantics. ASCII
-  patterns keep the SIMD byte fast paths and never decode UTF-8. Character
-  class intersection such as `[\p{L}&&\p{Greek}]` is not supported in the
-  default engine (exit 2).
+  patterns keep the SIMD byte fast paths and never decode UTF-8.
 - `-P`/`--pcre2` uses a pure-Kizu backtracking engine; it does **not** link
   `libpcre2` and has no JIT. It supports lookahead, bounded lookbehind (up to
   65,535 code points), numbered and named captures and backreferences, atomic
