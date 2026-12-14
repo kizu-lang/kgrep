@@ -52,6 +52,7 @@ fn px_collect(a: Allocator, matcher: Matcher, var scan: Scan, bytes: []u8, all: 
             if span.start != span.end or span.start != last_end {
                 try scan.spans.push_alloc(a, span);
                 if want_caps {
+                    try px_fill_groups(a, matcher.px, var scan.px, bytes, span);
                     for 0..matcher.px.groups |g| {
                         let group = px_group(matcher.px, scan.px, g);
                         try scan.caps.push_alloc(a, group.start); try scan.caps.push_alloc(a, group.end);

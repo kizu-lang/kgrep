@@ -1,3 +1,4 @@
+import std::array;
 import std::mem;
 import std::string;
 import std::testing;
@@ -569,4 +570,82 @@ test "indexed ignore covers arbitrary suffixes prefixes dir children and negatio
     testing::expect(ig_store_decision(store, cid, "repo/build/out.o", "out.o", false) < 0);
     testing::expect(ig_store_decision(store, cid, "repo/build/keep", "keep", true) > 0);
     testing::expect(ig_store_decision(store, cid, "repo/build/keep/x.txt", "x.txt", false) == 0);
+}
+
+fn px_matcher(a: Allocator, pattern: []u8) -> Failure!Matcher {
+    var options = options_new(a); defer options.deinit(a);
+    try add_patterns(a, var options, pattern, false);
+    return make_matcher(a, options);
+}
+
+test "px pike finds bounded matches in multi-megabyte binary lines" {
+    let a = mem::page_allocator();
+    let matcher = try px_matcher(a, ".{0,40}(alpha_marker|beta_token).{0,40}"); defer matcher.deinit(a);
+    testing::expect(matcher.px.pike and matcher.px.chunk_prefilter == 4 and matcher.px.max_bytes > 0);
+    var data = array::new_alloc<u8>(a); defer data.deinit(a);
+    for 0..3145728 |i| { if i % 7 == 0 { try data.push_alloc(a, 0xFF); } else { try data.push_alloc(a, 0); } }
+    try data.push_bytes_alloc(a, "beta_token");
+    for 0..100 |_| { try data.push_alloc(a, 0); }
+    var st = px_state_new(a); defer st.deinit(a);
+    let bytes = data.as_bytes();
+    if try px_find(a, matcher.px, var st, bytes, 0) |span| {
+        testing::expect(span.start == 3145728 - 4 and span.end == 3145728 + 50);
+    } else { testing::fail("missing pike match"); }
+    let tail = 3145728 + 10;
+    testing::expect((try px_find(a, matcher.px, var st, bytes, tail)) == null);
+}
+
+fn mixed_unit(index: i64) -> []u8 {
+    if index == 0 { return "a"; }
+    if index == 1 { return "b"; }
+    if index == 2 { return "\xc3\xa9"; }
+    if index == 3 { return "\xff"; }
+    return "c";
+}
+
+fn expect_pike_agrees(pattern: []u8) -> Failure!void {
+    let a = mem::page_allocator();
+    let matcher = try px_matcher(a, pattern); defer matcher.deinit(a);
+    testing::expect(matcher.px.pike);
+    var st = px_state_new(a); defer st.deinit(a);
+    for 0..3125 |code| {
+        var input = array::new_alloc<u8>(a); defer input.deinit(a);
+        var rest = code;
+        for 0..5 |_| { try input.push_bytes_alloc(a, mixed_unit(rest % 5)); rest = rest / 5; }
+        let bytes = input.as_bytes();
+        for 0..mem::len(bytes) + 1 |from| {
+            try px_prepare(a, matcher.px, var st);
+            let back = try px_back_find(a, matcher.px, var st, bytes, from, false, true);
+            try px_prepare(a, matcher.px, var st);
+            let pike = try px_pike_find(a, matcher.px, var st, bytes, from, false, true);
+            if back |b| {
+                if pike |q| { testing::expect(b.start == q.start and b.end == q.end); } else { testing::fail("pike missed a match"); }
+            } else { testing::expect(pike == null); }
+        }
+    }
+    return;
+}
+
+test "px pike agrees with the backtracker on short mixed inputs" {
+    try expect_pike_agrees("(a|ab)(c|bcd)?");
+    try expect_pike_agrees("a.{0,3}b");
+    try expect_pike_agrees("(?:|a)*b");
+    try expect_pike_agrees("a*?b");
+    try expect_pike_agrees("(a?)*");
+    try expect_pike_agrees("\\bab");
+    try expect_pike_agrees("^a|b$");
+    try expect_pike_agrees(".{1,2}\xc3\xa9");
+    try expect_pike_agrees("[^a]{0,2}b");
+    try expect_pike_agrees("(?i)A.?B");
+    try expect_pike_agrees(".{0,2}(ab|ca|\xc3\xa9b).?");
+}
+
+test "byte regex window skips to required literals in long lines" {
+    var long = array::new_alloc<u8>(mem::page_allocator()); defer long.deinit(mem::page_allocator());
+    for 0..200000 |_| { try long.push_alloc(mem::page_allocator(), 0); }
+    try long.push_bytes_alloc(mem::page_allocator(), "xx gamma_symbol yy");
+    try expect_regex(".{0,3}gamma_symbol.{0,3}", long.as_bytes(), 200000, 200018);
+    try expect_regex(".{0,4}(alpha_marker|gamma_symbol).{0,1}", long.as_bytes(), 199999, 200016);
+    try expect_regex(".{0,4}(alpha_marker|delta_flag).{0,1}", long.as_bytes(), -1, -1);
+    try expect_regex("a.{0,3}b", "aaaaaaaaaxb", 6, 11);
 }

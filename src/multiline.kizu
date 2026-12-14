@@ -511,6 +511,7 @@ fn search_multiline(handle: Io, a: Allocator, shared: Shared, var scan: Scan, va
                     if stream { bspans.clear(a); bcaps.clear(a); }
                     try bspans.push_alloc(a, m);
                     if want_caps {
+                        try px_fill_groups(a, shared.matcher.px, var scan.px, bytes, m);
                         for 0..groups |g| {
                             let group = px_group(shared.matcher.px, scan.px, g);
                             try bcaps.push_alloc(a, group.start); try bcaps.push_alloc(a, group.end);

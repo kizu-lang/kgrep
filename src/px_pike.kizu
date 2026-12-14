@@ -1,0 +1,213 @@
+import std::array;
+import std::mem;
+import std::string;
+
+struct PxThread { pc: i64, start: i64 }
+
+fn px_pike_eligible(px: Px) -> bool {
+    let code = px.code.as_slice();
+    for 0..px.code.len() |i| {
+        let inst = code[i];
+        let op = inst.op;
+        if op == px_op_look or op == px_op_atomic or op == px_op_subend or op == px_op_backref { return false; }
+        var flags: i64 = -1;
+        if op == px_op_char or op == px_op_any { flags = inst.y; }
+        if op == px_op_class { flags = inst.z; }
+        if flags >= 0 and ((flags & px_f_uni) != 0) != px.uni { return false; }
+    }
+    return true;
+}
+
+fn px_max_bytes(nodes: array::Array<PxNode>, root: i64, uni: bool) -> i64 {
+    let size = px_len(nodes, root, 0);
+    if size.hi < 0 or size.hi > 1000000 { return -1; }
+    if uni { return size.hi * 4; }
+    return size.hi;
+}
+
+fn px_inner_alts(a: Allocator, nodes: array::Array<PxNode>, n: i64, depth: i64, var best: array::Array<string::String>, var best_min: i64, var best_fold: bool, var best_ascii: bool) -> Failure!void {
+    if depth > 256 { return; }
+    let node = nodes.get_or_panic(n);
+    if node.kind == px_n_group or node.kind == px_n_atomic {
+        try px_inner_alts(a, nodes, node.a, depth + 1, var best, var best_min, var best_fold, var best_ascii);
+        return;
+    }
+    if node.kind == px_n_concat {
+        try px_inner_alts(a, nodes, node.a, depth + 1, var best, var best_min, var best_fold, var best_ascii);
+        try px_inner_alts(a, nodes, node.b, depth + 1, var best, var best_min, var best_fold, var best_ascii);
+        return;
+    }
+    if node.kind == px_n_repeat and node.lo >= 1 {
+        try px_inner_alts(a, nodes, node.a, depth + 1, var best, var best_min, var best_fold, var best_ascii);
+        return;
+    }
+    if node.kind != px_n_alt { return; }
+    var alts = array::new_alloc<string::String>(a); defer alts.deinit(a);
+    var fold = false;
+    var ascii = false;
+    if !(try px_collect_alts(a, nodes, n, 0, false, var alts, var fold, var ascii)) { return; }
+    if alts.len() < 2 or alts.len() > 64 { return; }
+    var shortest: i64 = 64;
+    for 0..alts.len() |i| { if alts.at(i) |item| { shortest = minimum(shortest, item.len()); } }
+    if shortest <= best_min { return; }
+    best.clear(a);
+    for 0..alts.len() |i| { if alts.at(i) |item| { try add_text(a, var best, item.as_bytes()); } }
+    best_min = shortest;
+    best_fold = fold;
+    best_ascii = ascii;
+    return;
+}
+
+fn px_use_inner_alts(a: Allocator, var px: Px, nodes: array::Array<PxNode>, root: i64) -> Failure!void {
+    if px.chunk_prefilter != 0 or px.pref_alts.len() > 0 { return; }
+    var alts = array::new_alloc<string::String>(a); defer alts.deinit(a);
+    var shortest: i64 = 0;
+    var fold = false;
+    var ascii = false;
+    try px_inner_alts(a, nodes, root, 0, var alts, var shortest, var fold, var ascii);
+    if alts.len() < 2 { return; }
+    for 0..alts.len() |i| { if alts.at(i) |item| { try add_text(a, var px.pref_alts, item.as_bytes()); } }
+    if alts.len() == 2 and !fold { px.pref_multi = build_multi_pair_strings(px.pref_alts, fold); }
+    else { px.pref_teddy = build_teddy_strings(a, px.pref_alts, fold); }
+    if px.pref_multi.count < 2 and !px.pref_teddy.active {
+        px.pref_alts.clear(a);
+        return;
+    }
+    px.pref_alts_ascii = ascii;
+    px.chunk_prefilter = 4;
+    px.pref_needs_ascii = ascii;
+    return;
+}
+
+fn px_unit_len(s: []u8, pos: i64, uni: bool) -> i64 {
+    if !uni or s[pos] < 0x80 { return 1; }
+    return maximum(1, utf8_decode_at(s, pos).len);
+}
+
+fn px_pike_consumes(items: []PxItem, inst: PxInst, s: []u8, pos: i64) -> bool {
+    let op = inst.op;
+    if op == px_op_char {
+        let b = s[pos];
+        if b < 0x80 or (inst.y & px_f_uni) == 0 {
+            return cast<i64>(b) == inst.x or ((inst.y & px_f_fold) != 0 and b < 0x80 and cast<i64>(lower(b)) == inst.z);
+        }
+        let d = px_unit(s, pos, true);
+        let c = cast<i64>(d.cp);
+        return d.cp != cast<u32>(px_invalid_cp) and (c == inst.x or ((inst.y & px_f_fold) != 0 and cast<i64>(simple_case_fold(d.cp)) == inst.z));
+    }
+    if op == px_op_class {
+        let d = px_unit(s, pos, (inst.z & px_f_uni) != 0);
+        return d.cp != cast<u32>(px_invalid_cp) and px_class_has(items, inst.x, inst.y, inst.z, d.cp);
+    }
+    if op == px_op_any {
+        let d = px_unit(s, pos, (inst.y & px_f_uni) != 0);
+        return d.cp != cast<u32>(px_invalid_cp) and ((d.cp != 10 and (d.cp != 13 or (inst.y & px_f_crlf) == 0)) or (inst.y & px_f_dotall) != 0);
+    }
+    return false;
+}
+
+fn px_pike_add(a: Allocator, code: []PxInst, var st: PxState, s: []u8, pos: i64, pc0: i64, start: i64, to_next: bool) -> Failure!void {
+    st.pk_stack.clear(a);
+    try st.pk_stack.push_alloc(a, PxThread { pc: pc0, start: start });
+    while st.pk_stack.pop() |t| {
+        if st.pk_seen.get_or_panic(t.pc) == st.pk_gen { continue; }
+        try st.pk_seen.set(t.pc, st.pk_gen);
+        let inst = code[t.pc];
+        let op = inst.op;
+        if op == px_op_split {
+            try st.pk_stack.push_alloc(a, PxThread { pc: inst.y, start: start });
+            try st.pk_stack.push_alloc(a, PxThread { pc: inst.x, start: start });
+        } else if op == px_op_jmp {
+            try st.pk_stack.push_alloc(a, PxThread { pc: inst.x, start: start });
+        } else if op == px_op_save or op == px_op_regset or op == px_op_regchk {
+            try st.pk_stack.push_alloc(a, PxThread { pc: t.pc + 1, start: start });
+        } else if op == px_op_assert {
+            if px_assert(s, pos, inst.x, inst.y) or ((inst.y & px_f_nul) != 0 and (pos == st.chunk0 or pos == st.chunk1)) {
+                try st.pk_stack.push_alloc(a, PxThread { pc: t.pc + 1, start: start });
+            }
+        } else if to_next {
+            try st.pk_next.push_alloc(a, t);
+        } else {
+            try st.pk_active.push_alloc(a, t);
+        }
+    }
+    return;
+}
+
+fn px_pike_skip(px: Px, s: []u8, at: i64, use_chunk: bool, var hit: i64) -> i64 {
+    let n = mem::len(s);
+    var next = at;
+    if px.pike and use_chunk and px.max_bytes >= 0 and (px.chunk_prefilter == 3 or px.chunk_prefilter == 4) {
+        if hit < at { hit = px_chunk_hit(px, s, at); }
+        if hit >= n { return -1; }
+        next = maximum(at, hit - px.max_bytes);
+    } else if use_chunk and (px.chunk_prefilter == 1 or px.chunk_prefilter == 2) {
+        next = px_chunk_hit(px, s, at);
+        if next >= n { return -1; }
+        return next;
+    }
+    if px.prefilter {
+        while next < n and !has_bit(px.first, s[next]) { next = next + 1; }
+        if next >= n { return -1; }
+    }
+    return next;
+}
+
+fn px_pike_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64, skip_first: bool, use_chunk: bool) -> Failure!?Span {
+    let n = mem::len(s);
+    let code = px.code.as_slice();
+    let items = px.items.as_slice();
+    let uni = px.uni;
+    while st.pk_seen.len() < px.code.len() { try st.pk_seen.push_alloc(a, 0); }
+    st.pk_active.clear(a);
+    st.pk_next.clear(a);
+    st.pk_gen = st.pk_gen + 1;
+    var at = from;
+    var skip = !skip_first;
+    var hit: i64 = -1;
+    var found_start: i64 = -1;
+    var found_end: i64 = -1;
+    while at <= n {
+        if found_start < 0 {
+            if skip and st.pk_active.len() == 0 {
+                let next = px_pike_skip(px, s, at, use_chunk, var hit);
+                if next < 0 { return null; }
+                if next != at { at = next; st.pk_gen = st.pk_gen + 1; }
+            }
+            skip = true;
+            try px_pike_add(a, code, var st, s, at, 0, at, false);
+        }
+        var step: i64 = 0;
+        if at < n { step = px_unit_len(s, at, uni); }
+        st.pk_next.clear(a);
+        st.pk_gen = st.pk_gen + 1;
+        var i = 0;
+        while i < st.pk_active.len() {
+            let t = st.pk_active.get_or_panic(i);
+            let inst = code[t.pc];
+            if inst.op == px_op_match { found_start = t.start; found_end = at; break; }
+            if at < n and px_pike_consumes(items, inst, s, at) {
+                try px_pike_add(a, code, var st, s, at + step, t.pc + 1, t.start, true);
+            }
+            i = i + 1;
+        }
+        st.pk_active.clear(a);
+        if st.pk_next.len() == 0 and found_start >= 0 { break; }
+        if at >= n { break; }
+        for 0..st.pk_next.len() |j| { try st.pk_active.push_alloc(a, st.pk_next.get_or_panic(j)); }
+        at = at + step;
+    }
+    if found_start < 0 { return null; }
+    if st.slots.len() >= 2 {
+        try st.slots.set(0, found_start);
+        try st.slots.set(1, found_end);
+    }
+    return Span { start: found_start, end: found_end };
+}
+
+fn px_fill_groups(a: Allocator, px: Px, var st: PxState, s: []u8, span: Span) -> Failure!void {
+    if !st.pk_used or px.groups <= 1 { return; }
+    try px_prepare(a, px, var st);
+    let _ = try px_exec(a, px, var st, s, 0, span.start, span.end);
+    return;
+}

@@ -13,6 +13,7 @@ struct Regex {
     prefix_fold: bool, required_fold: bool,
     prefix_alts: array::Array<string::String>, prefix_multi: MultiPair, prefix_teddy: Teddy, chunk_prefilter: i64,
     class_run_min: i64, class_run_ascii_only: bool, class_run_lo: [16]u8, class_run_hi: [16]u8,
+    max_len: i64, inner_alts: array::Array<string::String>, inner_multi: MultiPair, inner_teddy: Teddy,
 }
 struct Span { start: i64, end: i64 }
 struct ThreadState { pc: i64, start: i64 }
@@ -22,7 +23,7 @@ struct Vm {
 }
 
 pub fn (move self: Parser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
-pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); self.prefix.deinit(a); self.required.deinit(a); self.prefix_alts.deinit(a); return; }
+pub fn (move self: Regex) deinit(a: Allocator) -> void { self.code.deinit(a); self.prefix.deinit(a); self.required.deinit(a); self.prefix_alts.deinit(a); self.inner_alts.deinit(a); return; }
 pub fn (move self: Vm) deinit(a: Allocator) -> void { self.active.deinit(a); self.next.deinit(a); self.stack.deinit(a); self.seen.deinit(a); return; }
 fn vm_new(a: Allocator) -> Vm {
     return Vm { active: array::new_alloc<ThreadState>(a), next: array::new_alloc<ThreadState>(a), stack: array::new_alloc<ThreadState>(a), seen: array::new_alloc<i64>(a), generation: 0 };
@@ -226,6 +227,7 @@ fn regex_new(a: Allocator) -> Regex {
         prefix_fold: false, required_fold: false,
         prefix_alts: array::new_alloc<string::String>(a), prefix_multi: multi_pair_empty(), prefix_teddy: teddy_empty(), chunk_prefilter: 0,
         class_run_min: 0, class_run_ascii_only: false, class_run_lo: [16]u8{}, class_run_hi: [16]u8{},
+        max_len: 0, inner_alts: array::new_alloc<string::String>(a), inner_multi: multi_pair_empty(), inner_teddy: teddy_empty(),
     };
 }
 fn unwrap_empty_concat(nodes: array::Array<RNode>, n: i64) -> i64 {
@@ -282,7 +284,10 @@ fn regex_add(a: Allocator, var regex: Regex, pattern: []u8, fold: bool, whole: b
     defer p.deinit(a);
     let root = try parse_alt(a, var p);
     if p.at != mem::len(pattern) { return AppError::InvalidRegex; }
+    let first_pattern = regex.start < 0;
     try extract_literals(a, var regex, p.nodes, root);
+    let size = node_max_len(p.nodes, root, 0);
+    if first_pattern or size < 0 or regex.max_len < 0 { regex.max_len = size; } else { regex.max_len = maximum(regex.max_len, size); }
     detect_class_run(var regex, p.nodes, root, whole, words);
     var next = try emit(a, var regex, Op::Accept, 0, 0, [4]u64{});
     if whole { next = try emit(a, var regex, Op::End, next, 0, [4]u64{}); }
@@ -352,10 +357,19 @@ fn regex_find(a: Allocator, regex: Regex, var vm: Vm, bytes: []u8, from: i64) ->
     while vm.seen.len() < regex.code.len() { try vm.seen.push_alloc(a, 0); }
     vm.active.clear(a); vm.next.clear(a); vm.generation = vm.generation + 1;
     var at = from;
+    var hit: i64 = -1;
+    let window = regex_window(regex);
     var found: ?Span = null;
     while at <= mem::len(bytes) {
         if found == null {
-            if vm.active.len() == 0 { at = regex_candidate(regex, bytes, at); }
+            if vm.active.len() == 0 {
+                if window {
+                    if hit < at { hit = regex_required_hit(regex, bytes, at); }
+                    if hit >= mem::len(bytes) { return null; }
+                    at = maximum(at, hit - regex.max_len);
+                }
+                at = regex_candidate(regex, bytes, at);
+            }
             try closure(a, regex, var vm, ThreadState { pc: regex.start, start: at }, bytes, at, false);
         }
         vm.next.clear(a); vm.generation = vm.generation + 1;
