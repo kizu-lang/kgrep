@@ -15,7 +15,7 @@ printf 'one\ntwo\n' | kgrep two -
 ```
 
 Release `v0.2.4` builds cleanly with official Kizu `v0.36.1` and passes
-**918/918 ripgrep differential parity tests** plus **1,982,657 Wave-1
+**921/921 ripgrep differential parity tests** plus **1,982,657 Wave-1
 Unicode 16.0 / text-encoding / 5-format decompression checks**. The
 [compatibility limits](#compatibility-limits) below are part of its contract;
 kgrep is **not** a 100% drop-in replacement for ripgrep, PCRE2, or
@@ -287,7 +287,7 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-On macOS arm64, `v0.2.4` passed **914 fixture and 4 repository parity cases**
+On macOS arm64, `v0.2.4` passed **917 fixture and 4 repository parity cases**
 against ripgrep 15.2.0, including timestamp sorting and raw hostname hyperlink
 output with `HOSTNAME` unset. The Wave-1 suite covers Unicode 16.0 properties,
 case folding and word boundaries, UTF-16/Latin-1/Windows-1252 transcoding and
