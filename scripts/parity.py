@@ -20,8 +20,8 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ["--no-config", "--color", "never", "--no-heading", "--sort", "path"]
 CASES = []
-def case(name, *args, stdin=None, symlink=False, native_rg=True, posix_only=False):
-    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg, posix_only=posix_only))
+def case(name, *args, stdin=None, symlink=False, native_rg=True, posix_only=False, budget=None, repeat=1):
+    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg, posix_only=posix_only, budget=budget, repeat=repeat))
 
 for name, flags in [
     ("literal", []), ("numbers", ["-n"]), ("filename", ["-H"]), ("no-filename", ["-I"]),
@@ -531,6 +531,92 @@ for name, flags in [
     ("p1-invert-max-count-only", ["-v", "-m1", "-c", "hit", "p1/ctx.txt"]),
 ]: case(name, *flags)
 
+BT_ALPHA = ".{0,40}alpha_marker.{0,40}"
+BT_ALTS = ".{0,60}(alpha_marker|beta_token|gamma_symbol|delta_flag).{0,60}"
+for name, flags in [
+    ("bt-alpha-only", ["-a", "-o", BT_ALPHA, "bt/blob.bin"]),
+    ("bt-alpha-only-offset", ["-a", "-o", "-b", BT_ALPHA, "bt/blob.bin"]),
+    ("bt-alpha-count", ["-a", "--count-matches", BT_ALPHA, "bt/blob.bin"]),
+    ("bt-alpha-lines", ["-a", "-c", BT_ALPHA, "bt/blob.bin"]),
+    ("bt-alpha-binary", ["-l", BT_ALPHA, "bt/blob.bin"]),
+    ("bt-alpha-binary-tail", ["-l", "tail alpha_marker", "bt/blob.bin"]),
+    ("bt-without-binary", ["--files-without-match", BT_ALPHA, "bt/miss.bin"]),
+    ("bt-without-binary-nul", ["--files-without-match", "tail", "bt/nul.bin", "bt/blob.bin"]),
+    ("bt-alts-only", ["-a", "-o", BT_ALTS, "bt/blob.bin"]),
+    ("bt-alts-only-offset", ["-a", "-o", "-b", BT_ALTS, "bt/blob.bin"]),
+    ("bt-alts-count", ["-a", "--count-matches", BT_ALTS, "bt/blob.bin"]),
+    ("bt-alts-ascii-only", ["-a", "-o", "-b", BT_ALTS, "bt/nul.bin"]),
+    ("bt-alpha-ascii-only", ["-a", "-o", "-b", BT_ALPHA, "bt/nul.bin"]),
+    ("bt-close-alpha", ["-a", "-o", "-b", BT_ALPHA, "bt/close.bin"]),
+    ("bt-close-alts", ["-a", "-o", "-b", BT_ALTS, "bt/close.bin"]),
+    ("bt-close-short", ["-a", "-o", "-b", ".{0,12}(alpha_marker|beta_token|gamma_symbol|delta_flag).{0,12}", "bt/close.bin"]),
+    ("bt-close-class", ["-a", "-o", "-b", "[a-z]{0,20}_(marker|token|symbol|flag)", "bt/close.bin"]),
+    ("bt-miss-alpha", ["-a", "-o", BT_ALPHA, "bt/miss.bin"]),
+    ("bt-miss-alts", ["-a", "-c", BT_ALTS, "bt/miss.bin"]),
+    ("bt-bounded-only", ["-o", "-b", "a.{0,50}b", "bt/long.txt"]),
+    ("bt-bounded-count", ["--count-matches", "a.{0,50}b", "bt/long.txt"]),
+    ("bt-bounded-lazy", ["-o", "-b", "a.{0,50}?b", "bt/long.txt"]),
+    ("bt-bounded-class", ["-o", "-b", "a[^b]{0,50}b", "bt/long.txt"]),
+    ("bt-bounded-nested", ["-c", "(?:a.{0,8}){1,6}b", "bt/long.txt"]),
+    ("bt-word-blob", ["-a", "-w", "-o", "-b", ".{0,8}gamma_symbol", "bt/blob.bin"]),
+    ("bt-word-close", ["-a", "-w", "-o", "-b", "alpha_marker|beta_token|gamma_symbol|delta_flag", "bt/close.bin"]),
+    ("bt-word-invalid", ["-a", "-w", "-o", "-b", "gamma_symbol|ab|cd", "bt/word.bin"]),
+    ("bt-word-invalid-bounded", ["-a", "-w", "-o", "-b", ".{0,3}gamma_symbol.?", "bt/word.bin"]),
+    ("bt-word-invalid-bytes", ["-a", "-w", "--no-unicode", "-o", "-b", "gamma_symbol", "bt/word.bin"]),
+    ("bt-not-boundary-invalid", ["-a", "-o", "-b", r"\Bcd|\Bmma", "bt/word.bin"]),
+    ("bt-half-boundary-invalid", ["-a", "-o", "-b", r"\b{start-half}[a-z]+\b{end-half}", "bt/word.bin"]),
+]: case(name, *flags, budget=10.0)
+case("bt-dfa-grow-parallel", "--sort", "none", "-j", "16", "-a", "-c", "a.{0,50}b", "bt/nul.bin", budget=10.0, repeat=40)
+case("bt-dfa-grow-parallel-only", "--sort", "none", "-j", "8", "-a", "-o", "-b", "a.{0,50}b", "bt/nul.bin", budget=10.0, repeat=8)
+case("bt-alts-parallel-only", "--sort", "none", "-j", "4", "-a", "-o", "-b", BT_ALTS, "bt/blob.bin", budget=10.0, repeat=4)
+
+def bt_noise(seed, size):
+    out = bytearray()
+    counter = 0
+    while len(out) < size:
+        out += hashlib.sha256(f"{seed}:{counter}".encode()).digest()
+        counter += 1
+    return bytes(out[:size]).replace(b"\n", b"\x00")
+
+def bt_fixture(write):
+    words = [b"alpha_marker", b"beta_token", b"gamma_symbol", b"delta_flag"]
+    parts = [b"\x00" * (2 * 1024 * 1024 + 4096)]
+    for i in range(48):
+        parts.append(bt_noise(f"pre{i}", 40 + i * 7))
+        parts.append(words[i % 4])
+        parts.append("\u00e9\u20ac\U0001f600".encode() if i % 3 == 0 else bt_noise(f"post{i}", 5 + i % 50))
+        parts.append(b"\x00" * (1000 + i * 997))
+        parts.append(bt_noise(f"bad{i}", 300 + i * 11))
+    parts.append(b"\x00" * (1024 * 1024))
+    parts.append(b"\ntail alpha_marker line\n")
+    write("bt/blob.bin", b"".join(parts))
+    nul = [b"\x00" * (2 * 1024 * 1024 + 7)]
+    for i in range(24):
+        nul.append(b"xx " + words[(i * 3) % 4] + b" y" * (i % 5) + b"\x00" * (500 + i * 301) + b"\x01\x7f" * (i % 7))
+    nul.append(b"\x00" * 65536 + b"\n")
+    write("bt/nul.bin", b"".join(nul))
+    close = [b"\x00" * 4096]
+    for i in range(400):
+        close.append(words[i % 4])
+        close.append(bt_noise(f"gap{i}", 10 + (i * 7) % 21))
+        if i % 9 == 0:
+            close.append("\u00fc\u65e5\u672c".encode())
+    close.append(b"\x00" * 4096 + b"\n")
+    write("bt/close.bin", b"".join(close))
+    write("bt/miss.bin", b"\x00" * (3 * 1024 * 1024) + bt_noise("miss", 256 * 1024) + b"alpha_marke\x00beta_toke" + b"\x00" * 4096)
+    long_lines = [
+        b"a" * (512 * 1024) + b"b\n",
+        "\u00e9".encode() + b"a" * (1024 * 1024) + b"x" * 60 + b"ab\n",
+        "\u00e9".encode() + b"".join(b"a" + b"x" * (i % 70) + b"b" + b"z" * 9 for i in range(300)) + b"\n",
+        b"".join(b"a" + b"x" * (i % 70) + b"b" + b"z" * 9 for i in range(300)) + b"\n",
+    ]
+    write("bt/long.txt", b"".join(long_lines))
+    write("bt/word.bin", b"\n".join([
+        b"gamma_symbol\xff", b"\x00gamma_symbol\x00", b"\xffgamma_symbol", b"\xff gamma_symbol\xff gamma_symbol",
+        b"x\xc3gamma_symbol", b"\xe2\x82gamma_symbol!", b"gamma_symbol\xc3\xa9", b"\xc3\xa9gamma_symbol",
+        b"\xff\xffab gamma_symbol\xff", b"ab\xffcd ab-cd", b"\xe2\x82\xacab\xe2\x82", b"",
+    ]))
+
 def fixture(root):
     def write(name, data):
         path = root / name
@@ -767,6 +853,7 @@ def fixture(root):
     write("p1/ctx.txt", "a\nhit\nb\nc\nhit\nd\ne\nhit\n")
     write("p1/bin/big", b"hit\n" + b"x" * 100000 + b"\0\nhit\n")
     write("p1/bin/t.txt", "hit\n")
+    bt_fixture(write)
     linked = True
     try:
         (root / "links/alias").symlink_to("plain")
@@ -1018,10 +1105,21 @@ def main():
                 code, output, _ = run(rg, flags, root, entry["stdin"])
                 goldens[name] = dict(code=code, stdout=base64.b64encode(normalized(output, flags, root)).decode())
                 continue
+            started = time.monotonic()
             code, output, error = run(binary, flags, root, entry["stdin"])
+            elapsed = time.monotonic() - started
             actual = normalized(output, flags, root)
             expected = platform_expected(base64.b64decode(goldens[name]["stdout"]), flags, root)
             ok = code == goldens[name]["code"] and actual == expected
+            if entry["budget"] is not None and elapsed > entry["budget"]:
+                ok = False
+                print("SLOW", name, f"{elapsed:.2f}s", "budget", entry["budget"])
+            for _ in range(entry["repeat"] - 1):
+                again, again_output, again_error = run(binary, flags, root, entry["stdin"])
+                if again != code or again_output != output:
+                    ok = False
+                    print("UNSTABLE", name, "exit", again, again_error[:200])
+                    break
             if rg and (entry["native_rg"] or os.name != "nt"):
                 refcode, reference, _ = run(rg, flags, root, entry["stdin"])
                 ok = ok and code == refcode and actual == normalized(reference, flags, root)

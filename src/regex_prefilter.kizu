@@ -168,6 +168,16 @@ fn extract_literals(a: Allocator, var regex: Regex, nodes: array::Array<RNode>, 
         regex.prefix_multi = multi_pair_empty();
         regex.prefix_teddy = teddy_empty();
     }
+    regex.inner_alts.clear(a);
+    regex.inner_multi = multi_pair_empty();
+    regex.inner_teddy = teddy_empty();
+    if regex.start < 0 and regex.required.len() < 2 and regex.prefix.len() == 0 and regex.prefix_alts.len() == 0 {
+        var shortest: i64 = 0;
+        var fold = false;
+        try inner_alts_walk(a, nodes, root, 0, var regex.inner_alts, var shortest, var fold);
+        if regex.inner_alts.len() == 2 and !fold { regex.inner_multi = build_multi_pair_strings(regex.inner_alts, fold); }
+        else if regex.inner_alts.len() >= 2 { regex.inner_teddy = build_teddy_strings(a, regex.inner_alts, fold); }
+    }
     regex.prefix_pair = prefilter_pair(regex.prefix.as_bytes());
     regex.required_pair = prefilter_pair(regex.required.as_bytes());
     return;
@@ -249,4 +259,86 @@ fn regex_class_run_hit(regex: Regex, bytes: []u8, from: i64) -> i64 {
 
 fn regex_class_run_hit_fused(regex: Regex, bytes: []u8, from: i64) -> FusedResult {
     return class_run_scan_fused(regex.class_run_lo.as_bytes(), regex.class_run_hi.as_bytes(), regex.class_run_min, bytes, from);
+}
+
+fn branch_required(a: Allocator, nodes: array::Array<RNode>, node: i64, var alts: array::Array<string::String>, var any_fold: bool) -> Failure!bool {
+    let value = nodes.get_or_panic(node);
+    if value.kind == RKind::Alt {
+        if !(try branch_required(a, nodes, value.left, var alts, var any_fold)) { return false; }
+        return branch_required(a, nodes, value.right, var alts, var any_fold);
+    }
+    if alts.len() >= 64 { return false; }
+    var p = string::new_alloc(a); defer p.deinit(a);
+    var p_fold = false;
+    var open = true;
+    var cur = string::new_alloc(a); defer cur.deinit(a);
+    var cur_fold = false;
+    var best = string::new_alloc(a); defer best.deinit(a);
+    var best_fold = false;
+    try required_walk(a, nodes, node, var p, var p_fold, var open, var cur, var cur_fold, var best, var best_fold);
+    try save_required(a, var cur, var cur_fold, var best, var best_fold);
+    if best.len() < 2 { return false; }
+    if best_fold { any_fold = true; }
+    try add_text(a, var alts, best.as_bytes());
+    return true;
+}
+
+fn inner_alts_walk(a: Allocator, nodes: array::Array<RNode>, node: i64, depth: i64, var best: array::Array<string::String>, var best_min: i64, var best_fold: bool) -> Failure!void {
+    if depth > 256 { return; }
+    let value = nodes.get_or_panic(node);
+    if value.kind == RKind::Concat {
+        try inner_alts_walk(a, nodes, value.left, depth + 1, var best, var best_min, var best_fold);
+        try inner_alts_walk(a, nodes, value.right, depth + 1, var best, var best_min, var best_fold);
+        return;
+    }
+    if value.kind == RKind::Repeat and value.lo > 0 {
+        try inner_alts_walk(a, nodes, value.left, depth + 1, var best, var best_min, var best_fold);
+        return;
+    }
+    if value.kind != RKind::Alt { return; }
+    var alts = array::new_alloc<string::String>(a); defer alts.deinit(a);
+    var fold = false;
+    if !(try branch_required(a, nodes, node, var alts, var fold)) { return; }
+    if alts.len() < 2 or alts.len() > 64 { return; }
+    var shortest: i64 = 64;
+    for 0..alts.len() |i| { if alts.at(i) |item| { shortest = minimum(shortest, item.len()); } }
+    if shortest <= best_min { return; }
+    best.clear(a);
+    for 0..alts.len() |i| { if alts.at(i) |item| { try add_text(a, var best, item.as_bytes()); } }
+    best_min = shortest;
+    best_fold = fold;
+    return;
+}
+
+fn node_max_len(nodes: array::Array<RNode>, node: i64, depth: i64) -> i64 {
+    if depth > 4096 { return -1; }
+    let value = nodes.get_or_panic(node);
+    if value.kind == RKind::Class { return 1; }
+    if value.kind == RKind::Concat or value.kind == RKind::Alt {
+        let left = node_max_len(nodes, value.left, depth + 1);
+        let right = node_max_len(nodes, value.right, depth + 1);
+        if left < 0 or right < 0 { return -1; }
+        if value.kind == RKind::Alt { return maximum(left, right); }
+        if left + right > 1000000 { return -1; }
+        return left + right;
+    }
+    if value.kind == RKind::Repeat {
+        let child = node_max_len(nodes, value.left, depth + 1);
+        if child == 0 or value.hi == 0 { return 0; }
+        if child < 0 or value.hi < 0 or child * value.hi > 1000000 { return -1; }
+        return child * value.hi;
+    }
+    return 0;
+}
+
+fn regex_window(regex: Regex) -> bool {
+    return regex.max_len >= 0 and (regex.required.len() > 0 or regex.inner_multi.count >= 2 or regex.inner_teddy.active);
+}
+
+fn regex_required_hit(regex: Regex, bytes: []u8, from: i64) -> i64 {
+    if regex.required.len() >= 2 or (regex.required.len() == 1 and regex.inner_multi.count < 2 and !regex.inner_teddy.active) {
+        return scan_literal_prefilter(bytes, from, regex.required.as_bytes(), regex.required_pair, regex.required_fold);
+    }
+    if regex.inner_teddy.active { return teddy_scan_strings(regex.inner_teddy, regex.inner_alts, bytes, from); }
+    return multi_pair_scan_strings(regex.inner_multi, regex.inner_alts, bytes, from);
 }

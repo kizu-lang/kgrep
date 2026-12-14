@@ -11,6 +11,7 @@ const px_f_ext = 32;
 const px_f_crlf = 64;
 const px_f_nul = 128;
 const px_f_set = 256;
+const px_f_utf8_word = 512;
 
 const px_n_empty = 0;
 const px_n_lit = 1;
@@ -42,6 +43,7 @@ const px_op_regchk = 13;
 
 const px_invalid_cp = 0x110000;
 const px_step_limit = 20000000;
+const px_pike_budget = 8;
 
 struct PxNode { kind: i64, a: i64, b: i64, lo: i64, hi: i64, flags: i64 }
 struct PxItem { kind: i64, lo: i64, hi: i64, neg: bool }
@@ -62,8 +64,12 @@ struct Px {
     pref_alts_ascii: bool,
     chunk_prefilter: i64,
     pref_needs_ascii: bool,
+    pike: bool, max_bytes: i64,
 }
-struct PxState { slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64, chunk0: i64, chunk1: i64 }
+struct PxState {
+    slots: array::Array<i64>, stack: array::Array<PxFrame>, steps: i64, limit: i64, chunk0: i64, chunk1: i64,
+    pk_active: array::Array<PxThread>, pk_next: array::Array<PxThread>, pk_stack: array::Array<PxThread>, pk_seen: array::Array<i64>, pk_gen: i64, pk_used: bool,
+}
 struct PxParser {
     at: i64, flags: i64, pcre: bool, allow_fancy: bool, fixed: bool,
     nodes: array::Array<PxNode>, depth: i64, groups: i64, fancy: bool, max_ref: i64,
@@ -75,7 +81,11 @@ pub fn (move self: Px) deinit(a: Allocator) -> void {
     self.pref_prefix.deinit(a); self.pref_required.deinit(a); self.pref_alts.deinit(a);
     return;
 }
-pub fn (move self: PxState) deinit(a: Allocator) -> void { self.slots.deinit(a); self.stack.deinit(a); return; }
+pub fn (move self: PxState) deinit(a: Allocator) -> void {
+    self.slots.deinit(a); self.stack.deinit(a);
+    self.pk_active.deinit(a); self.pk_next.deinit(a); self.pk_stack.deinit(a); self.pk_seen.deinit(a);
+    return;
+}
 pub fn (move self: PxParser) deinit(a: Allocator) -> void { self.nodes.deinit(a); return; }
 
 fn px_new(a: Allocator) -> Px {
@@ -92,10 +102,14 @@ fn px_new(a: Allocator) -> Px {
         pref_alts_ascii: false,
         chunk_prefilter: 0,
         pref_needs_ascii: false,
+        pike: false, max_bytes: -1,
     };
 }
 fn px_state_new(a: Allocator) -> PxState {
-    return PxState { slots: array::new_alloc<i64>(a), stack: array::new_alloc<PxFrame>(a), steps: 0, chunk0: -1, chunk1: -1 };
+    return PxState {
+        slots: array::new_alloc<i64>(a), stack: array::new_alloc<PxFrame>(a), steps: 0, limit: px_step_limit, chunk0: -1, chunk1: -1,
+        pk_active: array::new_alloc<PxThread>(a), pk_next: array::new_alloc<PxThread>(a), pk_stack: array::new_alloc<PxThread>(a), pk_seen: array::new_alloc<i64>(a), pk_gen: 0, pk_used: false,
+    };
 }
 
 fn px_node(a: Allocator, var p: PxParser, kind: i64, left: i64, right: i64, lo: i64, hi: i64, flags: i64) -> Failure!i64 {
@@ -895,6 +909,15 @@ fn px_unit(s: []u8, pos: i64, uni: bool) -> Utf8Decoded {
     if d.len == 1 { return Utf8Decoded { cp: cast<u32>(px_invalid_cp), len: 1 }; }
     return d;
 }
+fn px_decode_last(s: []u8, pos: i64) -> u32 {
+    var start = pos - 1;
+    let limit = maximum(0, pos - 4);
+    while start > limit and (s[start] & 0xC0) == 0x80 { start = start - 1; }
+    if s[start] < 0x80 { return cast<u32>(s[start]); }
+    let d = utf8_decode_at(s[0..pos], start);
+    if d.len == 1 { return cast<u32>(px_invalid_cp); }
+    return d.cp;
+}
 fn px_word_before(s: []u8, pos: i64, uni: bool) -> bool {
     if pos <= 0 { return false; }
     if !uni or s[pos - 1] < 0x80 { return word(s[pos - 1]); }
@@ -924,8 +947,22 @@ fn px_assert(s: []u8, pos: i64, kind: i64, flags: i64) -> bool {
     if kind == 3 { return pos == n; }
     if kind == 8 { return pos == n or (pos == n - 1 and s[pos] == '\n'); }
     let uni = (flags & px_f_uni) != 0;
-    let left = px_word_before(s, pos, uni);
-    let right = px_word_after(s, pos, uni);
+    var left = false;
+    var right = false;
+    if uni and (flags & px_f_utf8_word) != 0 {
+        var before = cast<u32>(0);
+        if pos > 0 { before = px_decode_last(s, pos); }
+        var after = cast<u32>(0);
+        if pos < n { after = px_unit(s, pos, true).cp; }
+        let invalid = cast<u32>(px_invalid_cp);
+        if (kind == 5 or kind == 6) and before == invalid { return false; }
+        if (kind == 5 or kind == 7) and after == invalid { return false; }
+        left = pos > 0 and before != invalid and is_word(before);
+        right = pos < n and after != invalid and is_word(after);
+    } else {
+        left = px_word_before(s, pos, uni);
+        right = px_word_after(s, pos, uni);
+    }
     if kind == 4 { return left != right; }
     if kind == 5 { return left == right; }
     if kind == 6 { return !left; }
@@ -988,7 +1025,7 @@ fn px_exec(a: Allocator, px: Px, var st: PxState, s: []u8, pc0: i64, pos0: i64, 
     var pos = pos0;
     while true {
         st.steps = st.steps + 1;
-        if st.steps > px_step_limit { return AppError::BacktrackLimit; }
+        if st.steps > st.limit { return AppError::BacktrackLimit; }
         let inst = code[pc];
         let op = inst.op;
         var ok = true;
@@ -1580,11 +1617,15 @@ fn px_build(a: Allocator, var px: Px, patterns: array::Array<string::String>, fi
     px_analyze(var px, p.nodes, fixed);
     px.required = px_required(p.nodes, root, 0);
     try px_extract_prefilter(a, var px, p.nodes, root);
+    try px_use_inner_alts(a, var px, p.nodes, root);
+    px.max_bytes = px_max_bytes(p.nodes, root, px.uni);
     let _ = try px_emit(a, var px, px_op_save, 0, 0, 0);
     try px_compile_node(a, var px, p.nodes, root, 0);
     let _ = try px_emit(a, var px, px_op_save, 1, 0, 0);
     let _ = try px_emit(a, var px, px_op_match, 0, 0, 0);
     try px_first_set(a, var px);
+    if !pcre { try px_strict_words(var px); }
+    px.pike = px_pike_eligible(px);
     let size = px_len(p.nodes, root, 0);
     if size.lo == 0 { px.prefilter = false; }
     px.active = true;
@@ -1598,12 +1639,14 @@ fn px_prepare(a: Allocator, px: Px, var st: PxState) -> Failure!void {
         try st.slots.set(1, -1);
         st.stack.clear(a);
         st.steps = 0;
+        st.limit = px_step_limit;
         return;
     }
     while st.slots.len() < total { try st.slots.push_alloc(a, -1); }
     for 0..total |i| { try st.slots.set(i, -1); }
     st.stack.clear(a);
     st.steps = 0;
+    st.limit = px_step_limit;
     return;
 }
 fn px_find_opts(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64, skip_first_pref: bool) -> Failure!?Span {
@@ -1616,19 +1659,25 @@ fn px_find_opts(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64, skip_
         if px_chunk_hit(px, s, 0) >= n { return null; }
     }
     try px_prepare(a, px, var st);
+    st.pk_used = false;
+    if !px.pike { return px_back_find(a, px, var st, s, from, skip_first_pref, use_chunk); }
+    st.limit = px_pike_budget * (n - from) + 4096;
+    if px_back_find(a, px, var st, s, from, skip_first_pref, use_chunk) |found| { return found; } else |_| {}
+    st.pk_used = true;
+    return px_pike_find(a, px, var st, s, from, skip_first_pref, use_chunk);
+}
+fn px_back_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64, skip_first_pref: bool, use_chunk: bool) -> Failure!?Span {
+    let n = mem::len(s);
     let uni = px.uni;
-    let use_prefix_jump = use_chunk and (px.chunk_prefilter == 1 or px.chunk_prefilter == 2);
     var skip_pref = skip_first_pref;
+    var hit: i64 = -1;
     var at = from;
     while at <= n {
         if skip_pref {
             skip_pref = false;
-        } else if use_prefix_jump {
-            at = px_chunk_hit(px, s, at);
-            if at >= n { return null; }
-        } else if px.prefilter {
-            while at < n and !has_bit(px.first, s[at]) { at = at + 1; }
-            if at >= n { return null; }
+        } else {
+            at = px_pike_skip(px, s, at, use_chunk, var hit);
+            if at < 0 { return null; }
         }
         st.stack.clear(a);
         let r = try px_exec(a, px, var st, s, 0, at, -1);
@@ -1640,6 +1689,16 @@ fn px_find_opts(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64, skip_
 }
 fn px_find(a: Allocator, px: Px, var st: PxState, s: []u8, from: i64) -> Failure!?Span {
     return px_find_opts(a, px, var st, s, from, false);
+}
+fn px_strict_words(var px: Px) -> Failure!void {
+    for 0..px.code.len() |i| {
+        var inst = px.code.get_or_panic(i);
+        if inst.op == px_op_assert and inst.x >= 4 and inst.x != 8 {
+            inst.y = inst.y | px_f_utf8_word;
+            try px.code.set(i, inst);
+        }
+    }
+    return;
 }
 fn px_nul_lines(var px: Px) -> Failure!void {
     for 0..px.code.len() |i| {

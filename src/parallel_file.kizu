@@ -574,10 +574,10 @@ fn pf_worker_run(handle: Io, a: Allocator, ctx: PfCtx, id: i64) -> Failure!void 
         let need_ascii = ctx.matcher.px_mode == 1 or (!ctx.matcher.literal and ctx.matcher.regex.class_run_min > 0 and ctx.matcher.regex.class_run_ascii_only) or (can_fuse_px and ctx.matcher.px.pref_needs_ascii);
         var buf = array::new_alloc<u8>(a); defer buf.deinit(a);
         try fill_zero_bytes(a, var buf, 266240);
-        var vm = vm_new(a); defer vm.deinit(a);
-        var dfa = dfa_new(a); defer dfa.deinit(a);
-        var px_st = px_state_new(a); defer px_st.deinit(a);
-        var spans = array::new_alloc<Span>(a); defer spans.deinit(a);
+        var vm = vm_new(qalloc); defer vm.deinit(qalloc);
+        var dfa = dfa_new(qalloc); defer dfa.deinit(qalloc);
+        var px_st = px_state_new(qalloc); defer px_st.deinit(qalloc);
+        var spans = array::new_alloc<Span>(qalloc); defer spans.deinit(qalloc);
         var pos = chunk_start;
         var used: i64 = 0;
         var processed: i64 = 0;

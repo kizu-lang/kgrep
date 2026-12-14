@@ -14,8 +14,8 @@ kgrep --sort path -C2 'TODO|FIXME' .
 printf 'one\ntwo\n' | kgrep two -
 ```
 
-Release `v0.2.3` builds cleanly with official Kizu `v0.36.1` and passes
-**887/887 ripgrep differential parity tests** plus **1,982,657 Wave-1
+Release `v0.2.4` builds cleanly with official Kizu `v0.36.1` and passes
+**921/921 ripgrep differential parity tests** plus **1,982,657 Wave-1
 Unicode 16.0 / text-encoding / 5-format decompression checks**. The
 [compatibility limits](#compatibility-limits) below are part of its contract;
 kgrep is **not** a 100% drop-in replacement for ripgrep, PCRE2, or
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/kizu-lang/kgrep/main/install.sh | s
 ```
 
 The shell installer verifies the release archive against `SHA256SUMS.txt`
-and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.3` to pin a version or
+and installs to `~/.local/bin`. Set `KGREP_VERSION=v0.2.4` to pin a version or
 `KGREP_INSTALL_DIR` to change the destination. Linux x86-64 selects the v3
 build only when the required CPU flags are present; `KGREP_CPU=baseline`
 forces the baseline build. macOS arm64 and Linux arm64 are also supported.
@@ -48,7 +48,7 @@ inspected first. Checksums share the release distribution channel.
 
 Measured on **AMD Ryzen 7 9700X (8 cores / 16 threads), Linux 6.6.87 (NixOS
 WSL2), warm page cache, `hyperfine` medians (25 runs, 5 warmups)**.
-These measurements are the `v0.2.0` baseline. Release `v0.2.3` was
+These measurements are the `v0.2.0` baseline. Release `v0.2.4` was
 verified for output parity against ripgrep 15.2.0.
 
 Binaries compared:
@@ -211,7 +211,10 @@ Built with official **Kizu `v0.36.1`** (`0 unsafe`, `0 C`, `0` external dependen
   falling back to the VM on pathological state blowup). Literal-prefix,
   case-folded prefix, 2–64 way prefix alternation, and required-inner-literal
   extraction drive chunk-wide `u8x32` / hardware Teddy prefiltering across
-  256 KiB buffers, jumping straight into the DFA on prefix hits.
+  256 KiB buffers, jumping straight into the DFA on prefix hits. For patterns
+  with a bounded match length, the VM starts threads only inside the window
+  that can reach the next required literal or inner literal alternation, so
+  `.{0,40}needle.{0,40}` stays linear and fast on multi-MiB binary lines.
 - **Lock-Free Root Ignore & 8-Bucket $O(1)$ `.gitignore` Index**: Unsorted
   `ReadDir` preserves `d_type` entry kinds and observes `.git`, `.gitignore`,
   `.ignore`, and `.rgignore` in the same pass, avoiding failed probes on
@@ -234,7 +237,12 @@ Built with official **Kizu `v0.36.1`** (`0 unsafe`, `0 C`, `0` external dependen
   regular files under `-l`, `-q`, and `--files-without-match` skip `fstat`.
 - **Pure-Kizu `-P`, Encodings & Archives**: `-P` compiles to a pure-Kizu
   backtracking bytecode VM; literals extracted across positive lookaheads and
-  alternations drive the same SIMD chunk prefilters before the VM runs.
+  alternations drive the same SIMD chunk prefilters before the VM runs. The
+  same bytecode serves Unicode-sensitive default-engine patterns on non-ASCII
+  lines. Programs without lookaround, backreferences, atomic groups, or `\R` run the
+  backtracker under a step budget proportional to the remaining input and fall
+  back to a UTF-8-aware PikeVM over the same bytecode, so they never hit the
+  backtracking limit.
   UTF-16/Latin-1/Windows-1252 transcoding and gzip/bzip2/xz/zstd/lz4
   decompression are pure Kizu and run in memory.
 - **Contiguous Output & Sorted Mode**: A 64 KiB per-worker output batch buffer
@@ -279,7 +287,7 @@ Unsorted worker tests separately compare line multisets and verify that
 large output batches preserve contiguous file blocks. Windows expectations
 account for native separators, filename color, and binary JSON behavior.
 
-On macOS arm64, `v0.2.3` passed **883 fixture and 4 repository parity cases**
+On macOS arm64, `v0.2.4` passed **917 fixture and 4 repository parity cases**
 against ripgrep 15.2.0, including timestamp sorting and raw hostname hyperlink
 output with `HOSTNAME` unset. The Wave-1 suite covers Unicode 16.0 properties,
 case folding and word boundaries, UTF-16/Latin-1/Windows-1252 transcoding and
@@ -337,7 +345,10 @@ ldd .artifacts/kgrep
   65,535 code points), numbered and named captures and backreferences, atomic
   groups `(?>...)`, possessive quantifiers, `\R`, `\0`, `(?#...)`, and inline
   `(?imsxu)` flags. A 20,000,000-step backtracking guard exits 2 on
-  pathological superlinear backtracking. PCRE2 recursion/subroutines,
+  pathological superlinear backtracking; it applies only to patterns that use
+  lookaround, backreferences, atomic groups, possessive quantifiers, or `\R`,
+  or that mix `(?-u)` byte items with Unicode items. All other patterns, with or
+  without `-P`, run in linear time. PCRE2 recursion/subroutines,
   conditionals, backtracking verbs such as `(*SKIP)`/`(*FAIL)`, `\K`, and `\G`
   are not implemented.
 - `-E`/`--encoding` and BOM sniffing use a pure-Kizu transcoder supporting
