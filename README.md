@@ -297,11 +297,12 @@ multi-threaded `File.read_at` single-file parity across output modes,
 indexed ignore precedence, hidden-directory negation, globstar, sorted
 directory order, symlink loops, buffer-level binary detection, CRLF,
 `--null-data`, multiline `-U`, `-P` lookaround and backreferences, empty input,
-final newline absence, stdin, context, DFA cache flushing and thrash fallback,
-reads spanning 256 KiB boundaries, and closed-pipe output (stdout pipes
-closed before launch or after one line, for a small file, a 200,000-line
-parallel `File.read_at` file, and a 16-file parallel walk) with exit status
-compared against ripgrep. Results and output SHA-256 hashes are
+final newline absence, stdin, named pipes and `/dev/fd/N` process substitution
+(including multi-chunk input), `/dev/null`, broken symlinks, context, DFA
+cache flushing and thrash fallback, reads spanning 256 KiB boundaries, and
+closed-pipe output (stdout pipes closed before launch or after one line, for a
+small file, a 200,000-line parallel `File.read_at` file, and a 16-file parallel
+walk) with exit status compared against ripgrep. Results and output SHA-256 hashes are
 written to `.artifacts/parity.json`.
 
 Manual byte-identical comparison:

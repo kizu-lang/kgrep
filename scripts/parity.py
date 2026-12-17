@@ -15,13 +15,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ["--no-config", "--color", "never", "--no-heading", "--sort", "path"]
 CASES = []
-def case(name, *args, stdin=None, symlink=False, native_rg=True, posix_only=False, budget=None, repeat=1):
-    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg, posix_only=posix_only, budget=budget, repeat=repeat))
+def case(name, *args, stdin=None, symlink=False, native_rg=True, posix_only=False, budget=None, repeat=1, pipes=()):
+    CASES.append(dict(name=name, args=list(args), stdin=stdin, symlink=symlink, native_rg=native_rg, posix_only=posix_only or bool(pipes), budget=budget, repeat=repeat, pipes=dict(pipes)))
 
 for name, flags in [
     ("literal", []), ("numbers", ["-n"]), ("filename", ["-H"]), ("no-filename", ["-I"]),
@@ -116,6 +117,88 @@ case("json-count", "--json", "-c", "foo", "tree")
 case("count-json", "-c", "--json", "foo", "tree")
 case("json-heading", "--json", "--heading", "foo", "tree")
 case("empty-pattern-file", "-f", "empty", "tree")
+
+PIPE_SMALL = b"+hi\nno\nhello world\n+again\nHELLO there\nworld hello\n"
+PIPE_LARGE = b"".join((b"needle %06d hello\n" if i % 997 == 0 else b"filler line %06d padding text\n") % i for i in range(16000)) + b"tail needle"
+PIPE_BINARY = b"hello one\n\x00binary hello\nhello two\n"
+FD = "/dev/fd/63"
+for name, flags in [
+    ("plain", ["hello"]), ("numbers", ["-n", "hello"]), ("only", ["-o", "hello"]), ("count", ["-c", "hello"]),
+    ("list", ["-l", "hello"]), ("without", ["--files-without-match", "hello"]), ("invert", ["-v", "hello"]),
+    ("ignore-case", ["-i", "hello"]), ("word", ["-w", "hello"]), ("line", ["-x", "hello world"]), ("max", ["-m1", "hello"]),
+    ("filename", ["-H", "hello"]), ("no-filename", ["-I", "hello"]), ("fixed", ["-F", "+"]), ("multiline", ["-U", r"hi\nno"]),
+    ("regex", ["-n", "^\\+[a-z]+$"]), ("pike", ["-o", "(?:w|h)[a-z]{3,}"]), ("quiet", ["-q", "hello"]),
+    ("context", ["-n", "-C1", "again"]), ("byte-offset", ["-b", "-o", "hello"]), ("json", ["--json", "hello"]),
+]:
+    case(f"fifo-{name}", *flags, "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+    case(f"devfd-{name}", *flags, FD, pipes=[(FD, PIPE_SMALL)])
+case("devfd-plus", "^\\+", FD, pipes=[(FD, PIPE_SMALL)])
+case("fifo-empty", "hello", "fifo/empty", pipes=[("fifo/empty", b"")])
+case("fifo-empty-count", "-c", "hello", "fifo/empty", pipes=[("fifo/empty", b"")])
+case("fifo-empty-without", "--files-without-match", "hello", "fifo/empty", pipes=[("fifo/empty", b"")])
+case("devfd-empty", "-n", "", FD, pipes=[(FD, b"")])
+case("devstdin", "-n", "foo", "/dev/stdin", stdin="foo\nbar\nfoo foo\n", posix_only=True)
+case("devstdin-mix", "-c", "foo", "/dev/stdin", "no-final", stdin="foo\nbar\nfoo foo\n", posix_only=True)
+case("fifo-no-final", "-n", "needle", "fifo/nofinal", pipes=[("fifo/nofinal", b"first\nneedle")])
+case("fifo-crlf", "-n", "foo$", "fifo/crlf", pipes=[("fifo/crlf", b"foo\r\nbar\r\nfoo\n")])
+for name, flags in [
+    ("plain", ["needle"]), ("numbers", ["-n", "needle"]), ("count", ["-c", "needle"]), ("count-matches", ["--count-matches", "e"]),
+    ("only", ["-n", "-o", "needle [0-9]+"]), ("invert-count", ["-v", "-c", "filler"]), ("list", ["-l", "tail needle"]),
+    ("max", ["-n", "-m3", "needle"]), ("offset", ["-n", "-b", "needle"]), ("context", ["-n", "-C1", "needle 0159"]),
+    ("regex", ["-c", "needle [0-9]{6} h"]), ("fold", ["-i", "-c", "NEEDLE"]), ("word", ["-w", "-c", "needle"]),
+    ("empty", ["-c", ""]), ("multiline", ["-U", "-c", r"hello\nfiller"]),
+]:
+    case(f"fifo-large-{name}", *flags, "fifo/large", pipes=[("fifo/large", PIPE_LARGE)])
+    case(f"devfd-large-{name}", *flags, FD, pipes=[(FD, PIPE_LARGE)])
+case("fifo-binary", "hello", "fifo/bin", pipes=[("fifo/bin", PIPE_BINARY)])
+case("fifo-binary-count", "-c", "hello", "fifo/bin", pipes=[("fifo/bin", PIPE_BINARY)])
+case("fifo-binary-text", "-a", "-n", "hello", "fifo/bin", pipes=[("fifo/bin", PIPE_BINARY)])
+case("devfd-binary", "hello", FD, pipes=[(FD, PIPE_BINARY)])
+case("devfd-binary-text", "-a", "-o", "hello", FD, pipes=[(FD, PIPE_BINARY)])
+case("fifo-mix-file", "-n", "hello", "fifo/small", "no-final", "tree/b.txt", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-mix-dir", "-n", "foo", "tree", "fifo/small", pipes=[("fifo/small", PIPE_SMALL + b"foo\n")])
+case("fifo-mix-two", "-c", "hello", "fifo/a", "fifo/b", pipes=[("fifo/a", PIPE_SMALL), ("fifo/b", PIPE_LARGE)])
+case("fifo-mix-no-filename", "-I", "hello", "fifo/small", "tree/b.txt", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-mix-list", "-l", "hello", "fifo/small", "tree", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-mix-missing", "hello", "fifo/small", "missing", pipes=[("fifo/small", PIPE_SMALL)])
+case("devfd-mix-file", "-n", "foo", FD, "no-final", pipes=[(FD, PIPE_SMALL + b"foo\n")])
+case("devfd-mix-dir-count", "-c", "foo", FD, "tree", pipes=[(FD, PIPE_SMALL + b"foo\n")])
+case("devfd-stdin-mix", "-n", "foo", FD, "-", stdin="foo stdin\n", pipes=[(FD, b"foo pipe\n")])
+case("fifo-files", "--files", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-zip", "-z", "hello", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-gzip", "-z", "-c", "foo", "fifo/c.gz", pipes=[("fifo/c.gz", gzip.compress(b"foo\nbar\nfoo foo\n", mtime=0))])
+case("fifo-encoding", "-E", "utf-16le", "-c", "foo", "fifo/u16", pipes=[("fifo/u16", "foo\nbar\nfoo\n".encode("utf-16-le"))])
+case("fifo-bom", "-n", "foo", "fifo/bom", pipes=[("fifo/bom", b"\xef\xbb\xbffoo bar\nbaz foo\n")])
+case("fifo-null-data", "--null-data", "-c", "foo", "fifo/nul", pipes=[("fifo/nul", b"foo\0bar\0foo\0")])
+case("fifo-replace", "-r", "X", "hello", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-sort", "--sort", "path", "-c", "hello", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-threads", "-j4", "-n", "needle 0159", "fifo/large", pipes=[("fifo/large", PIPE_LARGE)])
+case("fifo-max-filesize", "--max-filesize", "10", "hello", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-passthru", "--passthru", "-n", "hello", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+case("fifo-stats", "--stats", "hello", "fifo/small", pipes=[("fifo/small", PIPE_SMALL)])
+for name, flags in [
+    ("devnull", ["foo", "/dev/null"]), ("devnull-count", ["-c", "foo", "/dev/null"]), ("devnull-without", ["--files-without-match", "foo", "/dev/null"]),
+    ("devnull-mix", ["-H", "foo", "/dev/null", "no-final"]), ("devnull-invert", ["-v", "-c", "x", "/dev/null"]), ("devnull-empty", ["-c", "", "/dev/null"]),
+]: case(name, *flags, posix_only=True)
+for name, flags in [
+    ("link-file", ["-n", "foo", "edge-links/file"]), ("link-dir", ["-n", "foo", "edge-links/dir"]),
+    ("link-broken", ["foo", "edge-links/broken"]), ("link-walk", ["-n", "foo", "edge-links"]),
+    ("link-walk-follow", ["-L", "-n", "foo", "edge-links"]), ("link-files-follow", ["-L", "--files", "edge-links"]),
+    ("link-mix", ["-c", "foo", "edge-links/file", "edge-links/broken", "no-final"]),
+]: case(name, *flags, symlink=True, posix_only=True)
+for name, flags in [
+    ("mixed-missing-first", ["-n", "foo", "missing", "no-final"]), ("mixed-missing-middle", ["-c", "foo", "no-final", "missing", "crlf"]),
+    ("mixed-missing-list", ["-l", "foo", "missing", "tree/b.txt"]), ("mixed-missing-quiet", ["-q", "foo", "missing", "no-final"]),
+    ("mixed-missing-nomatch", ["absent_needle", "missing", "no-final"]),
+    ("empty-pattern-count", ["-c", "", "no-final"]), ("empty-pattern-line", ["-n", "-x", "", "tree/b.txt"]),
+    ("empty-pattern-word", ["-n", "-w", "", "tree/b.txt"]), ("empty-pattern-invert", ["-v", "-c", "", "tree/b.txt"]),
+    ("empty-pattern-empty-file", ["-c", "", "empty"]), ("empty-pattern-or", ["-n", "-e", "", "-e", "foo", "no-final"]),
+    ("no-final-only", ["-o", "foo", "no-final"]), ("no-final-count", ["-c", "o", "no-final"]), ("no-final-invert", ["-v", "foo", "no-final"]),
+    ("no-final-before", ["-n", "-B1", "foo", "no-final"]), ("no-final-dollar", ["-n", "foo$", "no-final"]),
+    ("empty-pattern-word-none", ["-n", "-w", "", "tree/a.rs"]), ("empty-pattern-word-count", ["-c", "-w", "", "tree/b.txt"]),
+    ("empty-pattern-word-fixed", ["-F", "-n", "-w", "", "tree/b.txt", "tree/a.rs"]),
+    ("no-final-passthru", ["--passthru", "foo", "no-final"]), ("no-final-multi", ["-H", "-n", "o", "no-final", "no-final"]),
+]: case(name, *flags)
 
 case("parent-anchored", "--files", "parent/nest")
 case("parent-disabled", "--files", "--no-ignore-parent", "parent/nest")
@@ -858,6 +941,10 @@ def fixture(root):
     try:
         (root / "links/alias").symlink_to("plain")
         (root / "links/cycle").symlink_to(".", target_is_directory=True)
+        (root / "edge-links").mkdir()
+        (root / "edge-links/file").symlink_to("../links/plain")
+        (root / "edge-links/dir").symlink_to("../tree/a", target_is_directory=True)
+        (root / "edge-links/broken").symlink_to("../missing-target")
     except OSError:
         linked = False
     return linked
@@ -925,11 +1012,54 @@ def platform_expected(data, flags, root):
     return data
 
 
-def run(binary, args, cwd, stdin=None):
+def feed(path, data):
+    try:
+        with open(path, "wb") as sink:
+            sink.write(data)
+    except (BrokenPipeError, OSError):
+        pass
+
+
+def run(binary, args, cwd, stdin=None, pipes=None):
     env = dict(os.environ, LC_ALL="C", RIPGREP_CONFIG_PATH="", NO_COLOR="1", KGREP_BYPASS="1")
     env.pop("HOSTNAME", None)
-    result = subprocess.run([str(binary), *BASE, *args], cwd=cwd, input=(stdin or "").encode(), capture_output=True, env=env, timeout=90)
-    return result.returncode, result.stdout, result.stderr
+    if not pipes:
+        result = subprocess.run([str(binary), *BASE, *args], cwd=cwd, input=(stdin or "").encode(), capture_output=True, env=env, timeout=90)
+        return result.returncode, result.stdout, result.stderr
+    writers, fifos, inherited = [], [], []
+    for name, data in pipes.items():
+        if name.startswith("/dev/fd/"):
+            number = int(name[len("/dev/fd/"):])
+            read_end, write_end = os.pipe()
+            os.dup2(read_end, number)
+            os.close(read_end)
+            inherited.append(number)
+            writers.append(threading.Thread(target=feed, args=(write_end, data)))
+        else:
+            path = Path(cwd) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists(): path.unlink()
+            os.mkfifo(path)
+            fifos.append(path)
+            writers.append(threading.Thread(target=feed, args=(path, data)))
+    try:
+        process = subprocess.Popen([str(binary), *BASE, *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, pass_fds=inherited)
+    finally:
+        for number in inherited: os.close(number)
+    for writer in writers: writer.daemon = True; writer.start()
+    stdout, stderr = process.communicate((stdin or "").encode(), timeout=90)
+    for path, writer in zip(fifos, writers):
+        while writer.is_alive():
+            try:
+                os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            writer.join(timeout=0.05)
+    for writer in writers: writer.join(timeout=30)
+    for path in fifos:
+        path.unlink()
+        if not any(path.parent.iterdir()): path.parent.rmdir()
+    return process.returncode, stdout, stderr
 
 
 def timestamp_cases(root, linked):
@@ -1102,11 +1232,11 @@ def main():
             if args.record_goldens:
                 if name in goldens: continue
                 assert rg, "rg required to record independent expectations"
-                code, output, _ = run(rg, flags, root, entry["stdin"])
+                code, output, _ = run(rg, flags, root, entry["stdin"], entry["pipes"])
                 goldens[name] = dict(code=code, stdout=base64.b64encode(normalized(output, flags, root)).decode())
                 continue
             started = time.monotonic()
-            code, output, error = run(binary, flags, root, entry["stdin"])
+            code, output, error = run(binary, flags, root, entry["stdin"], entry["pipes"])
             elapsed = time.monotonic() - started
             actual = normalized(output, flags, root)
             expected = platform_expected(base64.b64decode(goldens[name]["stdout"]), flags, root)
@@ -1115,13 +1245,13 @@ def main():
                 ok = False
                 print("SLOW", name, f"{elapsed:.2f}s", "budget", entry["budget"])
             for _ in range(entry["repeat"] - 1):
-                again, again_output, again_error = run(binary, flags, root, entry["stdin"])
+                again, again_output, again_error = run(binary, flags, root, entry["stdin"], entry["pipes"])
                 if again != code or again_output != output:
                     ok = False
                     print("UNSTABLE", name, "exit", again, again_error[:200])
                     break
             if rg and (entry["native_rg"] or os.name != "nt"):
-                refcode, reference, _ = run(rg, flags, root, entry["stdin"])
+                refcode, reference, _ = run(rg, flags, root, entry["stdin"], entry["pipes"])
                 ok = ok and code == refcode and actual == normalized(reference, flags, root)
             if not ok:
                 failures.append(name)

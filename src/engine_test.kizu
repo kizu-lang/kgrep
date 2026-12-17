@@ -126,6 +126,21 @@ test "Aho Corasick preserves leftmost pattern priority" {
     else { testing::fail("missing Aho match"); }
 }
 
+test "word empty literal never matches past the final line terminator" {
+    let a = mem::page_allocator();
+    var options = options_new(a); defer options.deinit(a);
+    options.word = true;
+    try add_patterns(a, var options, "", false);
+    let matcher = try make_matcher(a, options); defer matcher.deinit(a);
+    var vm = vm_new(a); defer vm.deinit(a);
+    if try matcher_find(a, matcher, var vm, "a\nb\n", 0) |_| { testing::fail("phantom match after final newline"); }
+    if try matcher_find(a, matcher, var vm, "a\n\nb\n", 0) |span| { testing::expect(span.start == 2 and span.end == 2); }
+    else { testing::fail("missing empty line match"); }
+    if try matcher_find(a, matcher, var vm, "a\n\nb\n", 3) |_| { testing::fail("phantom match after final newline"); }
+    if try matcher_find(a, matcher, var vm, "", 0) |span| { testing::expect(span.start == 0 and span.end == 0); }
+    else { testing::fail("missing empty input match"); }
+}
+
 test "lazy DFA agrees with ordered VM for all short binary inputs" {
     let a = mem::page_allocator();
     var regex = regex_new(a); defer regex.deinit(a);
