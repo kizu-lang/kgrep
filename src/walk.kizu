@@ -673,7 +673,7 @@ fn prepare_root_options(handle: Io, task_alloc: Allocator, store_alloc: Allocato
             task.context_id = cur;
             task.in_repo = ig_store_is_repo(store, cur);
         }
-    } else if metadata.kind != fs::EntryKind::File { return AppError::InvalidOption; }
+    }
     return move task;
 }
 fn prepare_root(handle: Io, task_alloc: Allocator, store_alloc: Allocator, shared: Shared, path: []u8, var store: IgStore) -> Failure!LocalTask {

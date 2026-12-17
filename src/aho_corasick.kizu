@@ -325,6 +325,7 @@ fn make_matcher(a: Allocator, options: Options) -> Failure!Matcher {
 fn allowed_span(matcher: Matcher, bytes: []u8, span: Span) -> bool {
     if matcher.whole and (span.start != 0 or span.end != mem::len(bytes)) { return false; }
     if matcher.words {
+        if span.start == mem::len(bytes) and span.start > 0 and bytes[span.start - 1] == '\n' { return false; }
         if span.start > 0 and word(bytes[span.start - 1]) { return false; }
         if span.end < mem::len(bytes) and word(bytes[span.end]) { return false; }
     }
